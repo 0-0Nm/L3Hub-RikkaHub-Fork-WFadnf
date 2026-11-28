@@ -1,0 +1,126 @@
+name: A355 APK
+
+# A355: unsigned githubRelease from source; no signing or release publishing.
+
+on:
+  push:
+    branches:
+      - 'a-release-v3.2.14-355'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: a355-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Unsigned githubRelease APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      # :terminal / :workspace 带 CMake，AGP 配置阶段需要 NDK 28.2.13676358
+      - name: Cache NDK
+        uses: actions/cache@v4
+        with:
+          path: /usr/local/lib/android/sdk/ndk/28.2.13676358
+          key: ndk-28.2.13676358-ubuntu
+
+      - name: Validate NDK
+        run: |
+          ndk=/usr/local/lib/android/sdk/ndk/28.2.13676358
+          if [ -e "$ndk" ] && { [ ! -f "$ndk/source.properties" ] || \
+             [ ! -x "$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" ]; }; then
+            echo "缓存里的 NDK 不完整，删掉重新下载"
+            rm -rf "$ndk"
+          fi
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: web-ui/pnpm-lock.yaml
+
+      - name: Install web-ui deps
+        working-directory: web-ui
+        run: pnpm install --frozen-lockfile
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: false
+
+      - name: Build unsigned release APK
+        env:
+          ANDROID_HOME: /usr/local/lib/android/sdk
+          ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+          WITH_WEB_UI: '1'
+        run: |
+          set -euo pipefail
+          chmod +x gradlew tools/build-apk.sh
+          mkdir -p dist
+          VARIANT=release WITH_WEB_UI=1 ./tools/build-apk.sh
+          dir="app/build/outputs/apk/github/release"
+          mapfile -t apks < <(ls "$dir"/*.apk)
+          if [ "${#apks[@]}" -ne 1 ]; then
+            echo "期望恰好 1 个 APK，实际 ${#apks[@]} 个：${apks[*]:-无}" >&2
+            exit 1
+          fi
+          cp "${apks[0]}" "dist/a355-arm64-v8a-unsigned.apk"
+          ( cd dist && sha256sum a355-arm64-v8a-unsigned.apk > a355-arm64-v8a-unsigned.apk.sha256 )
+          ls -l dist
+
+      - name: Verify package, version, label, merged providers and native ABI
+        env:
+          ANDROID_HOME: /usr/local/lib/android/sdk
+        run: |
+          set -euo pipefail
+          build_tools=$(ls -d "$ANDROID_HOME/build-tools/"*/ | sort -V | tail -1)
+          apk=dist/a355-arm64-v8a-unsigned.apk
+          "$build_tools/aapt" dump badging "$apk" > "$RUNNER_TEMP/a355.badging"
+          "$build_tools/aapt" dump xmltree "$apk" AndroidManifest.xml > "$RUNNER_TEMP/a355.manifest"
+          python3 - "$RUNNER_TEMP/a355.badging" "$RUNNER_TEMP/a355.manifest" "$apk" <<'PYVERIFY'
+          from pathlib import Path
+          import re, sys, zipfile
+          badging = Path(sys.argv[1]).read_text(encoding='utf-8').splitlines()
+          manifest = Path(sys.argv[2]).read_text(encoding='utf-8')
+          pkg = 'com.greed.l3hub'
+          label = 'GREED L3B'
+          wanted = {'name': pkg, 'versionCode': '355', 'versionName': 'L.3.2.14.153-a.355'}
+          rows = [r for r in badging if r.startswith('package: ')]
+          if len(rows) != 1:
+              sys.exit('Missing or ambiguous package metadata')
+          attrs = dict(re.findall(r"([\w.-]+)='([^']*)'", rows[0]))
+          if any(attrs.get(k) != v for k, v in wanted.items()):
+              sys.exit('Package/version mismatch: ' + rows[0])
+          if f"application-label:'{label}'" not in badging:
+              sys.exit('Application label mismatch')
+          suffixes = ('fileprovider', 'documents', 'androidx-startup', 'floatingx.app.init')
+          authorities = re.findall(r'^\s*A: android:authorities(?:\(0x[0-9a-fA-F]+\))?="([^"]+)"', manifest, re.M)
+          if sorted(authorities) != sorted(f'{pkg}.{s}' for s in suffixes):
+              sys.exit('Merged provider authorities mismatch: ' + repr(authorities))
+          with zipfile.ZipFile(sys.argv[3]) as archive:
+              abis = {p.split('/')[1] for p in archive.namelist() if re.fullmatch(r'lib/[^/]+/[^/]+\.so', p)}
+          if abis != {'arm64-v8a'}:
+              sys.exit('Native ABI mismatch: ' + repr(abis))
+          print('Verified', wanted, label, sorted(authorities), sorted(abis))
+          PYVERIFY
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: A355-unsigned-apk
+          path: dist/*
+          if-no-files-found: error
