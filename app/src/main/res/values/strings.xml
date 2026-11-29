@@ -2238,6 +2238,14 @@
   <string name="assistant_page_allowed_sub_agents_dialog_desc">Pick the sub-agents this assistant may dispatch to. Leave all unchecked to allow every sub-agent.</string>
   <string name="chat_task_tree_button">Task tree</string>
   <string name="task_tree_title">Task tree</string>
+  <string name="task_tree_sort_oldest">Oldest first; switch to newest first</string>
+  <string name="task_tree_sort_newest">Newest first; switch to oldest first</string>
+  <string name="todo_sort_original">Original order; move active tasks first</string>
+  <string name="todo_sort_open_first">Active tasks first; restore original order</string>
+  <string name="task_list_jump_bottom">Jump to bottom</string>
+  <string name="task_list_auto_jump_enable">Turn on automatic jump to bottom</string>
+  <string name="task_list_auto_jump_disable">Turn off automatic jump to bottom</string>
+  <string name="task_list_auto_jump_locked">Automatic jump to bottom is on</string>
   <string name="task_tree_empty">No sub-agent tasks yet. Enable "Dispatch sub-agents" in the assistant\'s local tools and mark another assistant as a sub-agent</string>
   <string name="task_tree_open">Open conversation</string>
   <string name="task_tree_tools">Tool calls</string>

@@ -9,11 +9,14 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -33,6 +36,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -68,6 +72,9 @@ import me.rerere.rikkahub.data.model.addTodo
 import me.rerere.rikkahub.data.model.removeTodoAt
 import me.rerere.rikkahub.data.model.setTodoStatusAt
 import me.rerere.rikkahub.data.model.toggleTodoCompletedAt
+import me.rerere.rikkahub.data.model.todoDisplayIndices
+import me.rerere.rikkahub.ui.components.ui.TaskListControlButtons
+import me.rerere.rikkahub.ui.components.ui.rememberAutoJumpPreference
 import me.rerere.rikkahub.ui.terminal.Switch
 import me.rerere.rikkahub.ui.theme.adaptiveShape
 import kotlin.math.roundToInt
@@ -120,6 +127,19 @@ internal fun ConversationTodoCard(
     var adding by remember { mutableStateOf(false) }
     val hasTodos = todos.isNotEmpty()
     val editable = onTodosChange != null
+    var openFirst by remember { mutableStateOf(false) }
+    val autoJump = rememberAutoJumpPreference("checklist_auto_jump_bottom")
+    val todoListScrollState = rememberScrollState()
+    val displayIndices = remember(todos, openFirst) {
+        todoDisplayIndices(todos.map { it.status }, openFirst)
+    }
+    LaunchedEffect(expanded, openFirst, autoJump.locked, todos) {
+        if (expanded && autoJump.locked && todos.isNotEmpty()) {
+            // One jump per open/lock/content change, never a per-frame force-scroll loop.
+            withFrameNanos { }
+            todoListScrollState.scrollTo(todoListScrollState.maxValue)
+        }
+    }
     val completed = todos.count { it.status == TodoStatus.COMPLETED }
     val cancelled = todos.count { it.status == TodoStatus.CANCELLED }
     // 取消掉的项不进分母：用户取消了不该做的事，进度条不该因此永远差一格
@@ -189,6 +209,20 @@ internal fun ConversationTodoCard(
                         color = MaterialTheme.colorScheme.secondary,
                     )
                 }
+                if (expanded && hasTodos) {
+                    TaskListControlButtons(
+                        enabled = true,
+                        sortSelected = openFirst,
+                        sortDescription = stringResource(
+                            if (openFirst) R.string.todo_sort_open_first else R.string.todo_sort_original
+                        ),
+                        onSortClick = { openFirst = !openFirst },
+                        autoJump = autoJump,
+                        onJumpBottom = {
+                            todoListScrollState.animateScrollTo(todoListScrollState.maxValue)
+                        },
+                    )
+                }
             }
             AnimatedVisibility(visible = expanded) {
                 Column(
@@ -196,16 +230,25 @@ internal fun ConversationTodoCard(
                     verticalArrangement = Arrangement.spacedBy(1.dp),
                 ) {
                     if (hasTodos) {
-                        todos.forEachIndexed { index, item ->
-                            TodoRow(
-                                item = item,
-                                editable = editable,
-                                onToggle = { onTodosChange?.invoke(todos.toggleTodoCompletedAt(index)) },
-                                onSetStatus = { status ->
-                                    onTodosChange?.invoke(todos.setTodoStatusAt(index, status))
-                                },
-                                onRemove = { onTodosChange?.invoke(todos.removeTodoAt(index)) },
-                            )
+                        Column(
+                            verticalArrangement = Arrangement.spacedBy(1.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 320.dp)
+                                .verticalScroll(todoListScrollState),
+                        ) {
+                            displayIndices.forEach { index ->
+                                val item = todos[index]
+                                TodoRow(
+                                    item = item,
+                                    editable = editable,
+                                    onToggle = { onTodosChange?.invoke(todos.toggleTodoCompletedAt(index)) },
+                                    onSetStatus = { status ->
+                                        onTodosChange?.invoke(todos.setTodoStatusAt(index, status))
+                                    },
+                                    onRemove = { onTodosChange?.invoke(todos.removeTodoAt(index)) },
+                                )
+                            }
                         }
                         if (editable) {
                             TodoAddRow(

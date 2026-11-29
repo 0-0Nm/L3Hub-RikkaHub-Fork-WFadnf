@@ -2240,6 +2240,14 @@ mDNS 地址：使用 .local 主机名，同一网络中的其他设备可通过�
   <string name="assistant_page_allowed_sub_agents_dialog_desc">勾选这个助手允许派发的子代理；全部不勾选表示不限制</string>
   <string name="chat_task_tree_button">任务树</string>
   <string name="task_tree_title">任务树</string>
+  <string name="task_tree_sort_oldest">当前由旧到新，点按切换为由新到旧</string>
+  <string name="task_tree_sort_newest">当前由新到旧，点按切换为由旧到新</string>
+  <string name="todo_sort_original">当前为原始顺序，点按将待办和进行中移到前面</string>
+  <string name="todo_sort_open_first">当前待办优先，点按恢复原始顺序</string>
+  <string name="task_list_jump_bottom">跳到底部</string>
+  <string name="task_list_auto_jump_enable">开启自动跳到底部</string>
+  <string name="task_list_auto_jump_disable">关闭自动跳到底部</string>
+  <string name="task_list_auto_jump_locked">已开启自动跳到底部</string>
   <string name="task_tree_empty">暂无子代理任务。请在助手的本地工具中开启「派发子代理」，并将另一助手设为子代理</string>
   <string name="task_tree_open">打开会话</string>
   <string name="task_tree_tools">工具调用</string>

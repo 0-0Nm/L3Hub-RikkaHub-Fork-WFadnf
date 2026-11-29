@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
@@ -63,10 +64,13 @@ import me.rerere.rikkahub.data.ai.subagent.SUB_AGENT_STATE_FAILED
 import me.rerere.rikkahub.data.ai.subagent.SUB_AGENT_STATE_RUNNING
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.model.Conversation
+import me.rerere.rikkahub.data.model.orderTaskTree
 import me.rerere.rikkahub.ui.components.message.ConversationTodoCard
 import me.rerere.rikkahub.data.repository.ConversationRepository
 import me.rerere.rikkahub.service.ChatService
 import me.rerere.rikkahub.ui.components.ui.GlassSheetShape
+import me.rerere.rikkahub.ui.components.ui.TaskListControlButtons
+import me.rerere.rikkahub.ui.components.ui.rememberAutoJumpPreference
 import me.rerere.rikkahub.ui.components.ui.glassOverlayAlpha
 import me.rerere.rikkahub.ui.context.LocalSettings
 import me.rerere.rikkahub.utils.JsonInstantPretty
@@ -171,7 +175,26 @@ internal fun SubAgentTaskTree(
         }
     }
 
-    val flat = remember(tree) { tree?.let(::flattenTree).orEmpty() }
+    var newestFirst by remember(conversationId) { mutableStateOf(false) }
+    val autoJump = rememberAutoJumpPreference("task_tree_auto_jump_bottom")
+    val taskListState = rememberLazyListState()
+    val orderedTree = remember(tree, newestFirst) {
+        tree?.let { root ->
+            orderTaskTree(
+                root = root,
+                newestFirst = newestFirst,
+                children = { it.children },
+                rebuild = { node, children -> node.copy(children = children) },
+                createdAt = { it.conversation.createAt },
+            )
+        }
+    }
+    val flat = remember(orderedTree) { orderedTree?.let(::flattenTree).orEmpty() }
+    LaunchedEffect(conversationId, autoJump.locked, flat.size, newestFirst) {
+        if (autoJump.locked && flat.isNotEmpty()) {
+            taskListState.scrollToItem(flat.lastIndex, scrollOffset = Int.MAX_VALUE / 4)
+        }
+    }
     var selectedId by remember(conversationId) { mutableStateOf(conversationId) }
     val selected = flat.firstOrNull { it.node.conversation.id == selectedId } ?: flat.firstOrNull()
     // 工具明细只为选中的会话加载：树里存的是不带消息的摘要
@@ -191,11 +214,35 @@ internal fun SubAgentTaskTree(
     }
     Column(modifier = modifier) {
         if (showTitle) {
-            Text(
-                text = stringResource(R.string.task_tree_title),
-                style = MaterialTheme.typography.titleMedium,
-                modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp),
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 20.dp, end = 12.dp, top = 6.dp, bottom = 6.dp),
+            ) {
+                Text(
+                    text = stringResource(R.string.task_tree_title),
+                    style = MaterialTheme.typography.titleMedium,
+                    modifier = Modifier.weight(1f),
+                )
+                TaskListControlButtons(
+                    enabled = flat.isNotEmpty(),
+                    sortSelected = newestFirst,
+                    sortDescription = stringResource(
+                        if (newestFirst) R.string.task_tree_sort_newest else R.string.task_tree_sort_oldest
+                    ),
+                    onSortClick = { newestFirst = !newestFirst },
+                    autoJump = autoJump,
+                    onJumpBottom = {
+                        if (flat.isNotEmpty()) {
+                            taskListState.animateScrollToItem(
+                                flat.lastIndex,
+                                scrollOffset = Int.MAX_VALUE / 4,
+                            )
+                        }
+                    },
+                )
+            }
         }
         Box(modifier = Modifier.fillMaxWidth().weight(1f)) {
             if (flat.isEmpty()) {
@@ -214,6 +261,7 @@ internal fun SubAgentTaskTree(
             } else {
                 Row(modifier = Modifier.fillMaxSize()) {
                     LazyColumn(
+                        state = taskListState,
                         modifier = Modifier
                             .width(140.dp)
                             .fillMaxHeight(),
