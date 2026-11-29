@@ -31,6 +31,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -75,6 +76,7 @@ import me.rerere.rikkahub.data.model.toggleTodoCompletedAt
 import me.rerere.rikkahub.data.model.todoDisplayIndices
 import me.rerere.rikkahub.ui.components.ui.TaskListControlButtons
 import me.rerere.rikkahub.ui.components.ui.rememberAutoJumpPreference
+import me.rerere.rikkahub.ui.components.ui.rememberTaskSortPreferences
 import me.rerere.rikkahub.ui.terminal.Switch
 import me.rerere.rikkahub.ui.theme.adaptiveShape
 import kotlin.math.roundToInt
@@ -127,7 +129,8 @@ internal fun ConversationTodoCard(
     var adding by remember { mutableStateOf(false) }
     val hasTodos = todos.isNotEmpty()
     val editable = onTodosChange != null
-    var openFirst by remember { mutableStateOf(false) }
+    val sort = rememberTaskSortPreferences().checklistOpenFirst
+    val openFirst by sort.selected.collectAsState()
     val autoJump = rememberAutoJumpPreference("checklist_auto_jump_bottom")
     val todoListScrollState = rememberScrollState()
     val displayIndices = remember(todos, openFirst) {
@@ -216,7 +219,7 @@ internal fun ConversationTodoCard(
                         sortDescription = stringResource(
                             if (openFirst) R.string.todo_sort_open_first else R.string.todo_sort_original
                         ),
-                        onSortClick = { openFirst = !openFirst },
+                        onSortClick = sort::toggle,
                         autoJump = autoJump,
                         onJumpBottom = {
                             todoListScrollState.animateScrollTo(todoListScrollState.maxValue)

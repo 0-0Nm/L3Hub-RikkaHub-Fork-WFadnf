@@ -71,6 +71,7 @@ import me.rerere.rikkahub.service.ChatService
 import me.rerere.rikkahub.ui.components.ui.GlassSheetShape
 import me.rerere.rikkahub.ui.components.ui.TaskListControlButtons
 import me.rerere.rikkahub.ui.components.ui.rememberAutoJumpPreference
+import me.rerere.rikkahub.ui.components.ui.rememberTaskSortPreferences
 import me.rerere.rikkahub.ui.components.ui.glassOverlayAlpha
 import me.rerere.rikkahub.ui.context.LocalSettings
 import me.rerere.rikkahub.utils.JsonInstantPretty
@@ -175,7 +176,8 @@ internal fun SubAgentTaskTree(
         }
     }
 
-    var newestFirst by remember(conversationId) { mutableStateOf(false) }
+    val sort = rememberTaskSortPreferences().treeNewestFirst
+    val newestFirst by sort.selected.collectAsState()
     val autoJump = rememberAutoJumpPreference("task_tree_auto_jump_bottom")
     val taskListState = rememberLazyListState()
     val orderedTree = remember(tree, newestFirst) {
@@ -231,7 +233,7 @@ internal fun SubAgentTaskTree(
                     sortDescription = stringResource(
                         if (newestFirst) R.string.task_tree_sort_newest else R.string.task_tree_sort_oldest
                     ),
-                    onSortClick = { newestFirst = !newestFirst },
+                    onSortClick = sort::toggle,
                     autoJump = autoJump,
                     onJumpBottom = {
                         if (flat.isNotEmpty()) {

@@ -36,6 +36,26 @@ import me.rerere.rikkahub.R
 
 private const val TASK_LIST_PREFERENCES = "task_list_controls"
 
+// Each visible copy observes the same choices; only the first access after process start reads disk.
+private object TaskSortPreferenceOwner {
+    private var instance: TaskSortPreferences? = null
+
+    @Synchronized
+    fun get(context: Context): TaskSortPreferences = instance ?: run {
+        val preferences = context.getSharedPreferences(TASK_LIST_PREFERENCES, Context.MODE_PRIVATE)
+        TaskSortPreferences(
+            read = { key -> preferences.getBoolean(key, false) },
+            write = { key, value -> preferences.edit().putBoolean(key, value).apply() },
+        ).also { instance = it }
+    }
+}
+
+@Composable
+internal fun rememberTaskSortPreferences(): TaskSortPreferences {
+    val app = LocalContext.current.applicationContext
+    return remember(app) { TaskSortPreferenceOwner.get(app) }
+}
+
 /** Small per-surface preference; independent keys prevent one list locking the other. */
 internal class AutoJumpPreference internal constructor(
     private val preferences: android.content.SharedPreferences,
