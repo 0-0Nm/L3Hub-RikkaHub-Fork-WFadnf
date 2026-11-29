@@ -45,7 +45,7 @@ internal class AutoJumpPreference internal constructor(
     var locked by mutableStateOf(initiallyLocked)
         private set
 
-    fun setLocked(value: Boolean) {
+    fun updateLocked(value: Boolean) {
         locked = value
         preferences.edit().putBoolean(key, value).apply()
     }
@@ -123,7 +123,7 @@ internal fun TaskListControlButtons(
                     enabled = enabled,
                     onClickLabel = jumpDescription,
                     onLongClickLabel = longClickLabel,
-                    onLongClick = { autoJump.setLocked(!autoJump.locked) },
+                    onLongClick = { autoJump.updateLocked(!autoJump.locked) },
                     onClick = {
                         scope.launch {
                             jumpActive = true
