@@ -59,10 +59,20 @@ import me.rerere.rikkahub.data.ai.subagent.SUB_AGENT_NOTICE_FRAMING
 import me.rerere.rikkahub.data.ai.subagent.SUB_AGENT_STATE_COMPLETED
 import me.rerere.rikkahub.data.ai.subagent.SUB_AGENT_STATE_FAILED
 import me.rerere.rikkahub.data.ai.subagent.SUB_AGENT_STATE_RUNNING
+import me.rerere.rikkahub.data.ai.subagent.SUB_AGENT_STATE_STOPPED
+import me.rerere.rikkahub.data.ai.subagent.SUB_AGENT_STATE_WAITING_APPROVAL
+import me.rerere.rikkahub.data.ai.subagent.PendingSubAgentFailureNotice
+import me.rerere.rikkahub.data.ai.subagent.SubAgentClaim
+import me.rerere.rikkahub.data.ai.subagent.SubAgentFailureNoticeBatch
 import me.rerere.rikkahub.data.ai.subagent.SubAgentResultStore
+import me.rerere.rikkahub.data.ai.subagent.SubAgentWakeBatch
 import me.rerere.rikkahub.data.ai.subagent.SubAgentWaits
 import me.rerere.rikkahub.data.ai.subagent.subAgentLabel
+import me.rerere.rikkahub.data.ai.subagent.SubAgentRoundDisposition
+import me.rerere.rikkahub.data.ai.subagent.classifySubAgentRound
+import me.rerere.rikkahub.data.ai.subagent.formatSubAgentRoundFailure
 import me.rerere.rikkahub.data.ai.subagent.formatSubAgentRoundResult
+import me.rerere.rikkahub.data.ai.subagent.settleSubAgentClaims
 import me.rerere.rikkahub.data.ai.subagent.formatSubAgentResults
 import me.rerere.rikkahub.data.ai.tools.InvalidMcpServerNamesException
 import me.rerere.rikkahub.data.ai.tools.TODO_UPDATE_TOOL_NAME
@@ -393,14 +403,12 @@ class ChatService(
                 // 回报失败不能拖住这个会话后面的排队消息和缓冲结果
                 Log.w(TAG, "report sub agent round failed: ${session.id}", e)
             }
-            // 这一轮里交给 await_sub_agent 的那几份，正常结束就算真的送到了（账当场已经 -1）；
-            // 被打断的话工具输出可能压根没写进会话，把正文退回待回传，让这一份照常补投
-            val claims = takeClaims(session.id)
-            if (cause != null) {
-                claims.forEach { claim ->
-                    subAgentResultStore.append(session.id, claim.conversationId, claim.text)
-                }
-            }
+            // finishGeneration 已先把工具输出落库。通知 claim 正常结束时才确认；
+            // 异常时通知保留原稳定 ID，普通结果才退回普通队列，不会被 recordAbort 欠账压住。
+            settleSubAgentClaims(subAgentResultStore, session.id, takeClaims(session.id), cause)
+            // 已纳入实际请求却没有首个有效输出的唤醒，在普通完成/失败/取消后关闭，绝不自动循环。
+            // 进程强杀不会执行这里，PENDING 才会在下次启动按持久计数最多恢复一次。
+            subAgentResultStore.discardWakeIntentIds(session.id, takeAttemptedSubAgentWakes(session.id))
             // 先压缩再处理收件箱：压缩任务结束时会再回到这里
             if (cause == null && launchAutoCompressIfNeeded(session) != null) {
                 flushSubAgentResults(session.id)
@@ -863,68 +871,80 @@ class ChatService(
     private suspend fun reportSubAgentRound(session: ConversationSession, cause: Throwable?) {
         val conversation = session.state.value
         val parentConversationId = conversation.parentConversationId ?: return
-        // 停止和中途出错都只留下半截回复，不把半截内容当成「子代理完成」
-        if (cause != null) {
-            setSubAgentState(session, SUB_AGENT_STATE_FAILED)
-            // 异常中止：没有结果可回传，记一笔欠账，抵掉下一次正常结尾的自动回传
-            subAgentResultStore.recordAbort(parentConversationId, session.id)
-            failSubAgentWaiter(
-                session,
-                if (cause is CancellationException) "it was stopped" else "generation failed",
-            )
-            return
-        }
         val answer = conversation.currentMessages
             .lastOrNull { it.role == MessageRole.ASSISTANT }
             ?.toText()
             ?.trim()
             .orEmpty()
-        if (conversation.isAwaitingToolApproval || answer.isBlank()) {
-            setSubAgentState(session, SUB_AGENT_STATE_FAILED)
-            // 卡在审批上没人会点、回复又是空的：这一轮同样没有结果可回传，按异常中止记账
-            subAgentResultStore.recordAbort(parentConversationId, session.id)
-            failSubAgentWaiter(
-                session,
-                if (conversation.isAwaitingToolApproval) {
-                    "it is waiting for a tool approval nobody will answer"
-                } else {
-                    "it produced no text"
-                },
-            )
-            return
+        when (classifySubAgentRound(cause, conversation.isAwaitingToolApproval, answer.isBlank())) {
+            SubAgentRoundDisposition.CANCELLED -> {
+                setSubAgentState(session, SUB_AGENT_STATE_STOPPED)
+                subAgentResultStore.recordAbort(parentConversationId, session.id)
+                notifySubAgentNoResult(session, parentConversationId, "it was cancelled before producing a result")
+                return
+            }
+            SubAgentRoundDisposition.FAILED -> {
+                setSubAgentState(session, SUB_AGENT_STATE_FAILED)
+                subAgentResultStore.recordAbort(parentConversationId, session.id)
+                notifySubAgentNoResult(session, parentConversationId, "generation failed")
+                return
+            }
+            SubAgentRoundDisposition.AWAITING_APPROVAL -> {
+                // 待审批不是终止，也不记 abort：用户批准后正常完成仍应回传这一轮。
+                setSubAgentState(session, SUB_AGENT_STATE_WAITING_APPROVAL)
+                notifySubAgentNoResult(
+                    session,
+                    parentConversationId,
+                    "it is still waiting for a tool approval; this is not a terminal failure",
+                )
+                return
+            }
+            SubAgentRoundDisposition.EMPTY_RESULT -> {
+                setSubAgentState(session, SUB_AGENT_STATE_FAILED)
+                subAgentResultStore.recordAbort(parentConversationId, session.id)
+                notifySubAgentNoResult(session, parentConversationId, "it produced no text")
+                return
+            }
+            SubAgentRoundDisposition.COMPLETED -> Unit
         }
         setSubAgentState(session, SUB_AGENT_STATE_COMPLETED)
-        // 每轮开头都会追加一条用户消息，用它数这是第几轮：父会话靠这个数区分同一个子代理的多条结果。
-        // 压缩检查点存的是一段摘要，角色同样是 USER，但它不是谁说的话，不能算进轮次，
-        // 否则子代理会话压过一次之后 round 会跳号
         val round = conversation.currentMessages.count { message ->
             message.role == MessageRole.USER && !message.isContextCheckpoint
         }
-        // 每一轮正常结尾都要回传，用户手动拉起的那一轮也算：父会话那边看到的是同一条子代理任务
         val assistantName = subAgentLabel(settingsStore.awaitLoaded().getStoredAssistantOf(conversation))
         val result = formatSubAgentRoundResult(assistantName, session.id, round, answer)
-        // 先叫醒等待者：有人接走就说明这一份已经通过 await_sub_agent 回传给父会话了。
-        // 这一轮的账是「+1 之后当场 -1」，所以不进队列、流式结尾也不会再当通知送第二遍；
-        // 父回合在这之后被打断（工具输出没落库）时，按这条记录把结果退回待回传
         val awaited = subAgentWaits.complete(session.id, result)
         val handedOver = awaited && rememberClaim(parentConversationId, session.id, result)
         if (!handedOver) {
-            // 没人接走；或者父回合刚好收尾、这次等待其实没落到会话里——照常入队，流式结尾回传
-            deliverSubAgentResult(
-                parentConversationId = parentConversationId,
-                childConversationId = session.id,
-                result = result,
-            )
+            deliverSubAgentResult(parentConversationId, session.id, result)
         }
     }
 
-    /** 子代理没跑出结果：叫醒工具调用里的等待者，让他别再干等 */
-    private fun failSubAgentWaiter(session: ConversationSession, reason: String) {
-        subAgentWaits.complete(
-            session.id,
-            "Sub-agent conversation ${session.id} ended without a result: $reason. Do not wait for it again.",
-        )
+    /**
+     * 无正文结局/待审批提示：先给通知一个稳定 ID 并落盘，再叫醒等待者。
+     * 等待者接走不代表已经消费；父回合 finishGeneration 落库后才确认这份通知。
+     * 没人接走时直接持久化为可见 Notice，不为了通知在后台开模型轮次。
+     */
+    private suspend fun notifySubAgentNoResult(
+        session: ConversationSession,
+        parentConversationId: Uuid,
+        reason: String,
+    ) {
+        val assistantName = subAgentLabel(settingsStore.awaitLoaded().getStoredAssistantOf(session.state.value))
+        val text = formatSubAgentRoundFailure(assistantName, session.id, reason)
+        val notice = PendingSubAgentFailureNotice(session.id.toString(), text)
+        if (!subAgentResultStore.appendFailureNotice(parentConversationId, notice)) {
+            // 这种存储失败无法提供重启保证；不能用内存叫醒冒充可靠投递。
+            Log.e(TAG, "sub agent notice: durable queue write failed for $parentConversationId")
+        }
+        val awaited = failSubAgentWaiter(session, text)
+        if (awaited && rememberClaim(parentConversationId, session.id, text, Uuid.parse(notice.id))) return
+        flushSubAgentResults(parentConversationId)
     }
+
+    /** 子代理没跑出结果：叫醒工具调用里的等待者；返回有没有等待者接走这份回执 */
+    private fun failSubAgentWaiter(session: ConversationSession, text: String): Boolean =
+        subAgentWaits.complete(session.id, text)
 
     /** 改任务树上的状态；会话被回收或还没加载时只记一条日志，不影响对话本身 */
     private suspend fun setSubAgentState(session: ConversationSession, state: String) {
@@ -935,7 +955,7 @@ class ChatService(
             // 角标事件在真实落库后发射：消费方按序号只消费一次，按子会话 ID 去重计数。
             // 每次发射同步落进 subAgentRoundEventsSnapshot：角标作用域重建（UI 后台才订阅、
             // 切根 flatMapLatest 重启）时从快照恢复，不靠无 replay 的 SharedFlow
-            if (session.state.value.parentConversationId != null) {
+            if (session.state.value.parentConversationId != null && state != SUB_AGENT_STATE_WAITING_APPROVAL) {
                 val rootId = resolveRootConversationId(session.id) ?: return
                 val event = SubAgentRoundEvent(
                     childId = session.id,
@@ -1017,11 +1037,30 @@ class ChatService(
         taken
     }
 
-    /** 一次交接：哪条子会话的哪一份结果（父回合被打断时按它退回队列） */
-    private data class SubAgentClaim(val conversationId: Uuid, val text: String)
-
     // 这一轮生成里交给 await_sub_agent 的那几份：正常结束就算送到，被打断就退回待回传
     private val claimedInRound = mutableMapOf<Uuid, MutableSet<SubAgentClaim>>()
+
+    /** 本进程内已受理自动轮次或已纳入实际 StepRequest 的唤醒；进程死亡时故意不保存这张内存表。 */
+    private val attemptedSubAgentWakes = mutableMapOf<Uuid, MutableSet<Uuid>>()
+
+    private fun rememberAttemptedSubAgentWakes(conversationId: Uuid, ids: Collection<Uuid>) {
+        if (ids.isEmpty()) return
+        synchronized(attemptedSubAgentWakes) {
+            attemptedSubAgentWakes.getOrPut(conversationId) { mutableSetOf() }.addAll(ids)
+        }
+    }
+
+    private fun unrememberAttemptedSubAgentWakes(conversationId: Uuid, ids: Collection<Uuid>) {
+        if (ids.isEmpty()) return
+        synchronized(attemptedSubAgentWakes) {
+            val attempted = attemptedSubAgentWakes[conversationId] ?: return@synchronized
+            attempted.removeAll(ids.toSet())
+            if (attempted.isEmpty()) attemptedSubAgentWakes.remove(conversationId)
+        }
+    }
+
+    private fun takeAttemptedSubAgentWakes(conversationId: Uuid): Set<Uuid> =
+        synchronized(attemptedSubAgentWakes) { attemptedSubAgentWakes.remove(conversationId) }.orEmpty()
 
     /**
      * 记一笔「这一份已经交给父会话」，返回能不能记。
@@ -1030,13 +1069,17 @@ class ChatService(
      * 这里要么在取走之前记上（那一轮被打断时会把它退回队列），要么看到回合已经结束、改成入队。
      * 不这样的话，一份结果可能落在结账之后，既没人接管、也不会补投。
      */
-    private fun rememberClaim(parentConversationId: Uuid, childConversationId: Uuid, text: String): Boolean =
-        synchronized(claimedInRound) {
+    private fun rememberClaim(
+        parentConversationId: Uuid,
+        childConversationId: Uuid,
+        text: String,
+        noticeId: Uuid? = null,
+    ): Boolean = synchronized(claimedInRound) {
             if (sessionManager.get(parentConversationId)?.isGenerating != true) {
                 return@synchronized false
             }
             claimedInRound.getOrPut(parentConversationId) { mutableSetOf() }
-                .add(SubAgentClaim(childConversationId, text))
+                .add(SubAgentClaim(childConversationId, text, noticeId))
             true
         }
 
@@ -1053,7 +1096,10 @@ class ChatService(
     private suspend fun resumePendingSubAgentResults() {
         subAgentResultStore.listAll().forEach { conversationId ->
             try {
-                flushSubAgentResults(conversationId)
+                // 在启动恢复前持久化计数；即使紧接着再次被 kill，也不会超过一次恢复。
+                val recoverable = subAgentResultStore.markWakeRecovery(conversationId)
+                // 第二次及以后启动 recoverable 为空：只补可见状态，不再自动恢复同一唤起。
+                flushSubAgentResults(conversationId, recoverable.ids.toSet())
             } catch (e: CancellationException) {
                 // AppScope 被取消时别再把剩下的会话跑一遍、每个记一条 warn
                 throw e
@@ -1063,7 +1109,12 @@ class ChatService(
         }
     }
 
-    private suspend fun flushSubAgentResults(conversationId: Uuid) {
+    private suspend fun flushSubAgentResults(
+        conversationId: Uuid,
+        allowedWakeIds: Set<Uuid>? = null,
+    ) {
+        // 异常提示不依赖打开会话、队列恢复或模型可用性；先形成持久可见节点。
+        flushSubAgentFailureNotices(conversationId, allowedWakeIds)
         // 同一会话同一时刻只投递一批：投递期间新到的结果留到下一轮再合并
         synchronized(deliveringSubAgentResults) {
             if (!deliveringSubAgentResults.add(conversationId)) return
@@ -1117,6 +1168,51 @@ class ChatService(
             synchronized(deliveringSubAgentResults) { deliveringSubAgentResults.remove(conversationId) }
         }
     }
+
+    /** 空闲时先写持久节点，再按门卫尝试触达；活动轮次保留队列给生成注入钩子。 */
+    private suspend fun flushSubAgentFailureNotices(
+        conversationId: Uuid,
+        allowedWakeIds: Set<Uuid>? = null,
+    ) {
+        synchronized(deliveringSubAgentResults) {
+            if (!deliveringSubAgentResults.add(conversationId)) return
+        }
+        try {
+            val pending = subAgentResultStore.peekFailureNotices(conversationId)
+            val storedWakes = subAgentResultStore.peekWakeIntents(conversationId)
+            val wakes = if (allowedWakeIds == null) storedWakes else {
+                SubAgentWakeBatch(storedWakes.intents.filter { Uuid.parse(it.id) in allowedWakeIds })
+            }
+            if (pending.isEmpty && wakes.isEmpty) return
+            try {
+                withLoadedSession(conversationId, createIfMissing = false) { session ->
+                    // 运行中的请求使用轮次快照；通知与唤醒均保留，供工具间隙或本轮结束后处理。
+                    if (session.hasGenerationWork) return@withLoadedSession
+                    // 可见落库只确认 Notice 队列；wakes 仍为 PENDING，直到真实请求收到有效输出。
+                    persistSubAgentFailureNotices(session, pending)
+                    if (wakes.isEmpty) return@withLoadedSession
+                    // 门卫暂阻不会清意图；启动的是父会话自己的 runTurn，绝不重派原子代理任务。
+                    startSubAgentFailureNoticeTurn(session, wakes)
+                }
+            } catch (e: NotFoundException) {
+                subAgentResultStore.clear(conversationId)
+                return
+            }
+        } finally {
+            synchronized(deliveringSubAgentResults) { deliveringSubAgentResults.remove(conversationId) }
+        }
+    }
+
+    private suspend fun persistSubAgentFailureNotices(
+        session: ConversationSession,
+        pending: SubAgentFailureNoticeBatch,
+    ) = persistSubAgentFailureNotices(
+        session = session,
+        store = subAgentResultStore,
+        pending = pending,
+        title = context.getString(R.string.chat_message_sub_agent_notice_title),
+        framing = SUB_AGENT_NOTICE_FRAMING,
+    )
 
     /**
      * 会话没打开时能不能直接投递。
@@ -1431,22 +1527,31 @@ class ChatService(
      * 和 [flushSubAgentResults] 共用 [deliveringSubAgentResults] 这把锁：父会话刚空闲的
      * 那一瞬间，两条路会同时看到同一批结果。谁先拿到锁谁投，另一条看到已经被 commit 的空队列。
      *
-     * 代价是 commit 早于消息真正落库：这一步如果在中途失败，这一批就没了。窗口和
-     * [flushSubAgentResults] 的「已入队」窗口一样大，是已知的取舍。
+     * 失败/待审批提示已先落库，不经过下面的提前 commit。普通结果仍保留原有窗口：
+     * commit 早于消息真正落库，这次修订不对正常队列做无关大改。
      */
     private suspend fun ConversationSession.takeSubAgentNotices(): List<UIMessagePart.Notice> {
         synchronized(deliveringSubAgentResults) {
             if (!deliveringSubAgentResults.add(id)) return emptyList()
         }
         try {
+            // 先 update + flush，再 commit；持久节点由稳定 UIMessage.id 去重。
+            // 活动轮次的 target.history 是轮次开始时的快照，持久节点不会自动进入本次模型请求；
+            // 必须把同一批异常 Notice 作为注入部分交给 takeInjectionParts，落库不等于模型已读到。
+            val failures = subAgentResultStore.peekFailureNotices(id)
+            persistSubAgentFailureNotices(this, failures)
+            val failureNotices = subAgentFailureNoticeParts(
+                failures,
+                context.getString(R.string.chat_message_sub_agent_notice_title),
+            )
             val pending = subAgentResultStore.peekDeliverable(id)
-            if (pending.isEmpty) return emptyList()
+            if (pending.isEmpty) return failureNotices
             val notice = UIMessagePart.Notice(
                 title = context.getString(R.string.chat_message_sub_agent_notice_title),
                 text = SUB_AGENT_NOTICE_FRAMING + "\n" + formatSubAgentResults(pending.texts),
             )
             subAgentResultStore.commit(id, pending)
-            return listOf(notice)
+            return failureNotices + notice
         } finally {
             synchronized(deliveringSubAgentResults) { deliveringSubAgentResults.remove(id) }
         }
@@ -1593,6 +1698,71 @@ class ChatService(
         }
         session.setJob(job)
         return job
+    }
+
+    /**
+     * 空闲主会话的一次异常通知轮次：通知已经在 [persistSubAgentFailureNotices] 中落库，
+     * [runTurn] 会从最新会话状态取 target.history，因此模型请求包含该 Notice。
+     * 用户暂停且队列仍有消息、工具待审批、已有任务或上下文已满时不启动。
+     */
+    private fun startSubAgentFailureNoticeTurn(
+        session: ConversationSession,
+        wakes: SubAgentWakeBatch,
+    ) {
+        synchronized(session) {
+            val inbox = session.inbox.state.value
+            if (!canStartSubAgentFailureTurn(
+                    hasGenerationWork = session.hasGenerationWork,
+                    awaitingToolApproval = session.state.value.isAwaitingToolApproval,
+                    existsInDatabase = session.existsInDatabase,
+                    inboxPaused = inbox.paused,
+                    inboxQueuedMessages = inbox.messages.size,
+                    maxContextReached = session.maxContextReached(),
+                    autoCompressEnabled = autoCompressEnabled(session),
+                )
+            ) {
+                return
+            }
+            // 在 launch 前登记：普通取消即使发生在协程开始执行之前，也不会形成自动重启循环。
+            // 这不是确认；只有 StepRequest.onProviderOutput 才能把 PENDING 改为 ACKNOWLEDGED。
+            rememberAttemptedSubAgentWakes(session.id, wakes.ids)
+            val job = try {
+                launchGenerationJob(conversationId = session.id) {
+                try {
+                    // withLoadedSession 已完成读取；不在通知轮次里执行允许重建会话的初始化。
+                    val currentJob = currentCoroutineContext()[Job]
+                    // 门卫到 Job 真正运行之间仍可能有用户操作；重新检查，不抢跑用户队列。
+                    val latestInbox = session.inbox.state.value
+                    if (!canStartSubAgentFailureTurn(
+                            hasGenerationWork = currentJob == null || session.getJob() !== currentJob,
+                            awaitingToolApproval = session.state.value.isAwaitingToolApproval,
+                            existsInDatabase = session.existsInDatabase,
+                            inboxPaused = latestInbox.paused,
+                            inboxQueuedMessages = latestInbox.messages.size,
+                            maxContextReached = session.maxContextReached(),
+                            autoCompressEnabled = autoCompressEnabled(session),
+                        )
+                    ) {
+                        // 第二道门卫暂阻必须保留 PENDING，并撤销本进程的自动轮次受理标记。
+                        unrememberAttemptedSubAgentWakes(session.id, wakes.ids)
+                        return@launchGenerationJob
+                    }
+                    runTurn(session, origin = GenerationRunOrigin.NOTICE)
+                    _generationDoneFlow.emit(session.id)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    // 不把模型轮次失败改写成通知失败；可见通知已持久化，绝不自动重派。
+                    Log.w(TAG, "sub agent failure notice turn failed: ${session.id}", e)
+                    reportFailure(session, e, R.string.error_title_generation)
+                }
+                }
+            } catch (e: Exception) {
+                unrememberAttemptedSubAgentWakes(session.id, wakes.ids)
+                throw e
+            }
+            session.setJob(job)
+        }
     }
 
     private fun List<UIMessagePart.Notice>.toNoticeNode() =
@@ -1803,6 +1973,17 @@ class ChatService(
                         },
                         acknowledgeInjections = { guidanceIds ->
                             session.acknowledgeLiveGuidance(runId, guidanceIds)
+                        },
+                        subAgentWakesForRequest = { step ->
+                            val ids = subAgentWakeIdsForRequest(
+                                subAgentResultStore.peekWakeIntents(session.id),
+                                step.messages,
+                            )
+                            rememberAttemptedSubAgentWakes(session.id, ids)
+                            ids
+                        },
+                        acknowledgeSubAgentWakes = { ids ->
+                            subAgentResultStore.commitWakeIntentIds(session.id, ids.toSet())
                         },
                         pauseAfterTools = pause@{ message ->
                             if (!canCompress || compressionUseless) return@pause false
@@ -2692,6 +2873,37 @@ class ChatService(
     }
 }
 
+/** 活动轮次注入用：与持久 Notice 节点相同正文，不能省略或改成普通结果。 */
+internal fun subAgentFailureNoticeParts(
+    pending: SubAgentFailureNoticeBatch,
+    title: String,
+): List<UIMessagePart.Notice> = pending.notices.map { notice ->
+    UIMessagePart.Notice(
+        title = title,
+        text = SUB_AGENT_NOTICE_FRAMING + "\n" + notice.text,
+        id = Uuid.parse(notice.id),
+    )
+}
+
+/**
+ * 异常通知自动轮次门卫。暂停且队列为空是上一轮留下的状态，与既有结果投递规则一致；
+ * 只要仍有用户消息就优先等待用户队列。门卫只决定受理，不代表模型已经消费。
+ */
+internal fun canStartSubAgentFailureTurn(
+    hasGenerationWork: Boolean,
+    awaitingToolApproval: Boolean,
+    existsInDatabase: Boolean,
+    inboxPaused: Boolean,
+    inboxQueuedMessages: Int,
+    maxContextReached: Boolean,
+    autoCompressEnabled: Boolean,
+): Boolean {
+    if (hasGenerationWork || awaitingToolApproval || !existsInDatabase) return false
+    if (inboxQueuedMessages > 0) return false
+    if (maxContextReached && !autoCompressEnabled) return false
+    return true
+}
+
 /** 子代理一轮的结局事件（悬浮球角标用）：completed=false 表示失败/取消，不计成功 */
 data class SubAgentRoundEvent(
     val childId: Uuid,
@@ -2702,3 +2914,51 @@ data class SubAgentRoundEvent(
     val rootId: Uuid,
     val occurredAtMillis: Long,
 )
+
+/** 只绑定实际进入最终 StepRequest 的消息 ID；未展开进请求或后续新到的 ID 不得确认。 */
+internal fun subAgentWakeIdsForRequest(
+    pending: SubAgentWakeBatch,
+    requestMessages: List<UIMessage>,
+): List<Uuid> {
+    val requestIds = requestMessages.mapTo(HashSet()) { it.id }
+    return pending.ids.filter { it in requestIds }
+}
+
+/** 以通知稳定 UUID 作为 UIMessage.id，覆盖“节点已落库、队列未确认”的崩溃窗口。 */
+internal fun Conversation.withMissingSubAgentFailureNotices(
+    pending: SubAgentFailureNoticeBatch,
+    title: String,
+    framing: String,
+): Conversation {
+    val existingIds = messageNodes.flatMapTo(HashSet()) { node -> node.messages.map { it.id } }
+    val missing = pending.notices.filterNot { Uuid.parse(it.id) in existingIds }
+    if (missing.isEmpty()) return this
+    val nodes = missing.map { notice ->
+        UIMessage(
+            id = Uuid.parse(notice.id),
+            role = MessageRole.USER,
+            parts = listOf(
+                UIMessagePart.Notice(
+                    title = title,
+                    text = framing + "\n" + notice.text,
+                    id = Uuid.parse(notice.id),
+                )
+            ),
+        ).toMessageNode()
+    }
+    return copy(messageNodes = messageNodes + nodes)
+}
+
+/** 测试 seam：只有 flush 成功才确认队列；flush 抛错时通知仍可重放。 */
+internal suspend fun persistSubAgentFailureNotices(
+    session: ConversationSession,
+    store: SubAgentResultStore,
+    pending: SubAgentFailureNoticeBatch,
+    title: String,
+    framing: String,
+) {
+    if (pending.isEmpty) return
+    session.update { it.withMissingSubAgentFailureNotices(pending, title, framing) }
+    session.flush()
+    store.commitFailureNotices(session.id, pending)
+}

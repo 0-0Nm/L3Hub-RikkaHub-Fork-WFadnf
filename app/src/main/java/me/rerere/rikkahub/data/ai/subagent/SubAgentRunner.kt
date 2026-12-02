@@ -18,6 +18,8 @@ import kotlin.uuid.Uuid
 const val SUB_AGENT_STATE_RUNNING = "running"
 const val SUB_AGENT_STATE_COMPLETED = "completed"
 const val SUB_AGENT_STATE_FAILED = "failed"
+const val SUB_AGENT_STATE_STOPPED = "stopped"
+const val SUB_AGENT_STATE_WAITING_APPROVAL = "waiting_approval"
 
 private const val TAG = "SubAgentRunner"
 
@@ -194,6 +196,12 @@ class SubAgentRunner(
                 }
                 if (state == SUB_AGENT_STATE_FAILED) {
                     return "Sub-agent \"$name\" (conversation $childConversationId) ended without a result. Do not wait for it again."
+                }
+                if (state == SUB_AGENT_STATE_STOPPED) {
+                    return "Sub-agent \"$name\" (conversation $childConversationId) was cancelled before producing a result. Do not wait for it again."
+                }
+                if (state == SUB_AGENT_STATE_WAITING_APPROVAL) {
+                    return "Sub-agent \"$name\" (conversation $childConversationId) is still waiting for a tool approval; this is not a terminal failure. Do not wait for it again."
                 }
                 val round = latest.currentMessages.count { message ->
                     message.role == MessageRole.USER && !message.isContextCheckpoint

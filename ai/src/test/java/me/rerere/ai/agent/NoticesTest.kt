@@ -58,6 +58,7 @@ class NoticesTest {
 
         assertEquals(listOf("<notice>done</notice>", "<notice>other</notice>"), result.map { it.toText() })
         assertTrue(result.all { it.role == MessageRole.USER && it.isSynthetic })
+        assertEquals(listOf(notice.id, other.id), result.map { it.id })
     }
 
     @Test

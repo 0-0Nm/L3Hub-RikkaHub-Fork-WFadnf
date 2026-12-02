@@ -25,7 +25,7 @@ fun List<UIMessage>.expandNotices(): List<UIMessage> = flatMap { message ->
         message.parts.forEach { part ->
             if (part is UIMessagePart.Notice) {
                 flush()
-                add(UIMessage.user(part.text).copy(createdAt = message.createdAt, isSynthetic = true))
+                add(UIMessage.user(part.text).copy(id = part.id, createdAt = message.createdAt, isSynthetic = true))
             } else {
                 buffer.add(part)
             }

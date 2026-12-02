@@ -249,6 +249,9 @@ class ChatRequestFactory(
         acknowledgeInjections: suspend (List<Uuid>) -> Unit = { ids ->
             ids.forEach { acknowledgeInjection(it) }
         },
+        /** 返回实际进入本 StepRequest 的稳定唤醒 ID；回调在首个有效 provider 输出时按此快照确认。 */
+        subAgentWakesForRequest: suspend (StepRequest) -> List<Uuid> = { emptyList() },
+        acknowledgeSubAgentWakes: suspend (List<Uuid>) -> Unit = {},
         pauseAfterTools: (UIMessage) -> Boolean = { false },
         takePendingParts: suspend (UIMessage?) -> List<UIMessagePart> = { emptyList() },
         // 清单的开关、间隔和内容都按最新状态读：一轮可能跑很久，用户中途关掉插入要当步生效。
@@ -291,16 +294,24 @@ class ChatRequestFactory(
                 }
                 // Claim only as we assemble the request, after the suspending input preparation.
                 val injectedMessages = pendingInjections()
-                return if (injectedMessages.isEmpty()) {
+                val requestStep = if (injectedMessages.isEmpty()) {
                     projectedStep
                 } else {
-                    projectedStep.copy(
-                        messages = projectedStep.messages.withRequestInjections(injectedMessages),
-                        onProviderOutput = {
-                            acknowledgeInjections(injectedMessages.map { it.id }.distinct())
-                        },
-                    )
+                    projectedStep.copy(messages = projectedStep.messages.withRequestInjections(injectedMessages))
                 }
+                // 在输入转换、Notice 展开和请求级注入之后取快照；空输出、重试和后续新到通知均不混入这批。
+                val wakeIds = subAgentWakesForRequest(requestStep).distinct()
+                if (injectedMessages.isEmpty() && wakeIds.isEmpty()) return requestStep
+                val previousOnProviderOutput = requestStep.onProviderOutput
+                return requestStep.copy(
+                    onProviderOutput = {
+                        previousOnProviderOutput?.invoke()
+                        if (injectedMessages.isNotEmpty()) {
+                            acknowledgeInjections(injectedMessages.map { it.id }.distinct())
+                        }
+                        if (wakeIds.isNotEmpty()) acknowledgeSubAgentWakes(wakeIds)
+                    },
+                )
             }
 
             override suspend fun previewStep(message: UIMessage, newPartsFrom: Int) =

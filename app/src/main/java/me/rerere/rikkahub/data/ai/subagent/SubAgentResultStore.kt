@@ -22,10 +22,39 @@ private data class PendingSubAgentResult(
     val text: String,
 )
 
-/** 读出来的队列：条目按到达顺序，欠账按子会话 */
+/**
+ * 仍需真正触达父模型的通知意图。id 同时是 Notice.id 和可见 UIMessage.id。
+ * recoveryAttempts 只记录进程启动时的恢复，不记录普通失败/取消，也不表示原任务已失败。
+ */
+@Serializable
+internal enum class SubAgentWakeState {
+    PENDING,
+    ACKNOWLEDGED,
+    CLOSED,
+}
+
+@Serializable
+internal data class SubAgentWakeIntent(
+    val id: String,
+    val state: SubAgentWakeState = SubAgentWakeState.PENDING,
+    val recoveryAttempts: Int = 0,
+)
+
+/** 一条无人接走的已知失败回执：不进欠账，恢复后照样要投给父会话 */
+@Serializable
+internal data class PendingSubAgentFailureNotice(
+    val conversationId: String,
+    val text: String,
+    /** 同时作为持久 UIMessage.id；落库成功、队列确认前崩溃也不会重复追加 */
+    val id: String = Uuid.random().toString(),
+)
+
+/** 读出来的队列：条目按到达顺序，欠账按子会话，失败回执单独排队 */
 private class QueuedResults(
     val entries: MutableList<PendingSubAgentResult>,
     val holds: MutableMap<String, Int>,
+    val failureNotices: MutableList<PendingSubAgentFailureNotice>,
+    val wakeIntents: MutableList<SubAgentWakeIntent>,
 )
 
 /**
@@ -42,6 +71,21 @@ class SubAgentResultBatch internal constructor(
     val isEmpty: Boolean get() = texts.isEmpty()
 }
 
+/** 失败/非终态提示的独立快照；不与普通结果的欠账、受理式确认混在一起 */
+internal class SubAgentFailureNoticeBatch(
+    val notices: List<PendingSubAgentFailureNotice>,
+) {
+    val isEmpty: Boolean get() = notices.isEmpty()
+}
+
+/** 一次实际 StepRequest 纳入的唤醒快照；只有该快照的首个有效 provider 输出能确认它。 */
+internal class SubAgentWakeBatch(
+    val intents: List<SubAgentWakeIntent>,
+) {
+    val isEmpty: Boolean get() = intents.isEmpty()
+    val ids: List<Uuid> get() = intents.map { Uuid.parse(it.id) }
+}
+
 /**
  * 磁盘上的格式。
  *
@@ -56,6 +100,10 @@ internal data class PendingSubAgentResults(
     val results: List<String> = emptyList(),
     val conversationIds: List<String> = emptyList(),
     val holds: Map<String, Int> = emptyMap(),
+    /** 无回执的已知失败：始终可投递，投完就清，不改变正常结果的欠账 */
+    val failureNotices: List<PendingSubAgentFailureNotice> = emptyList(),
+    /** 可见落库与模型触达分开确认；旧文件没有此字段，不会凭空补造唤醒。 */
+    val wakeIntents: List<SubAgentWakeIntent> = emptyList(),
 )
 
 /**
@@ -106,6 +154,37 @@ class SubAgentResultStore(
             write(parentConversationId, queue)
         }
     }
+
+    /**
+     * 记一条无人接走的已知失败回执。
+     *
+     * 失败回执不走欠账：就算这条子会话正欠着下一次正常回传，回执也要先送到父会话。
+     * 落盘后由 [peekDeliverable]/[commit] 和正常结果走同一套两步投递。
+     */
+    internal suspend fun appendFailureNotice(
+        parentConversationId: Uuid,
+        notice: PendingSubAgentFailureNotice,
+    ): Boolean = withContext(dispatcher) {
+        fileMutex.withLock {
+            val queue = read(parentConversationId)
+            // 重试同一个稳定 ID 是幂等的；不同轮次即使正文相同也不能被合并。
+            // 可见通知与触达意图在同一次原子文件替换中落盘，不能先清意图再写 Notice。
+            if (queue.failureNotices.none { it.id == notice.id }) queue.failureNotices += notice
+            if (queue.wakeIntents.none { it.id == notice.id }) {
+                queue.wakeIntents += SubAgentWakeIntent(notice.id)
+            }
+            write(parentConversationId, queue)
+        }
+    }
+
+    internal suspend fun appendFailureNotice(
+        parentConversationId: Uuid,
+        childConversationId: Uuid,
+        text: String,
+    ): Boolean = appendFailureNotice(
+        parentConversationId,
+        PendingSubAgentFailureNotice(childConversationId.toString(), text),
+    )
 
     /** 子代理异常中止：记一笔欠账，抵掉它下一次正常结尾的自动回传 */
     suspend fun recordAbort(
@@ -179,6 +258,99 @@ class SubAgentResultStore(
         }
     }
 
+    /** 取出异常/待审批提示；普通结果的可投递性完全不受影响 */
+    internal suspend fun peekFailureNotices(parentConversationId: Uuid): SubAgentFailureNoticeBatch =
+        withContext(dispatcher) {
+            fileMutex.withLock {
+                SubAgentFailureNoticeBatch(read(parentConversationId).failureNotices.toList())
+            }
+        }
+
+    /** 可见节点落库只确认 failureNotices；绝不清除 wakeIntents。 */
+    internal suspend fun commitFailureNotices(parentConversationId: Uuid, batch: SubAgentFailureNoticeBatch) =
+        commitFailureNoticeIds(parentConversationId, batch.notices.map { Uuid.parse(it.id) }.toSet())
+
+    internal suspend fun commitFailureNoticeIds(parentConversationId: Uuid, ids: Set<Uuid>) = withContext(dispatcher) {
+        if (ids.isEmpty()) return@withContext
+        fileMutex.withLock {
+            val queue = read(parentConversationId)
+            val stableIds = ids.mapTo(HashSet()) { it.toString() }
+            queue.failureNotices.removeAll { it.id in stableIds }
+            write(parentConversationId, queue)
+            Unit
+        }
+    }
+
+    internal suspend fun peekWakeIntents(parentConversationId: Uuid): SubAgentWakeBatch =
+        withContext(dispatcher) {
+            fileMutex.withLock {
+                SubAgentWakeBatch(read(parentConversationId).wakeIntents.filter { it.state == SubAgentWakeState.PENDING })
+            }
+        }
+
+    /** 首个有效 provider 输出后的按批确认；不包含在这批里的新到意图保持待触达。 */
+    internal suspend fun commitWakeIntentIds(parentConversationId: Uuid, ids: Set<Uuid>) =
+        settleWakeIntentIds(parentConversationId, ids, acknowledge = true)
+
+    /**
+     * 已纳入实际请求、但本回合以正常结束/失败/取消且没有有效输出时，关闭这次自动唤起。
+     * 这不是把失联子任务判失败；只是禁止同一通知在普通回合结局后循环启动。
+     */
+    internal suspend fun discardWakeIntentIds(parentConversationId: Uuid, ids: Set<Uuid>) =
+        settleWakeIntentIds(parentConversationId, ids, acknowledge = false)
+
+    private suspend fun settleWakeIntentIds(parentConversationId: Uuid, ids: Set<Uuid>, acknowledge: Boolean) =
+        withContext(dispatcher) {
+            if (ids.isEmpty()) return@withContext
+            fileMutex.withLock {
+                val queue = read(parentConversationId)
+                val stableIds = ids.mapTo(HashSet()) { it.toString() }
+                val targetState = if (acknowledge) SubAgentWakeState.ACKNOWLEDGED else SubAgentWakeState.CLOSED
+                val updated = queue.wakeIntents.map { intent ->
+                    if (intent.id in stableIds && intent.state == SubAgentWakeState.PENDING) {
+                        intent.copy(state = targetState)
+                    } else {
+                        intent
+                    }
+                }
+                if (updated != queue.wakeIntents) {
+                    queue.wakeIntents.clear()
+                    queue.wakeIntents += updated
+                    write(parentConversationId, queue)
+                }
+                Unit
+            }
+        }
+
+    /**
+     * 每次进程启动最多给现存意图记一次恢复。计数先于启动落盘；再次被杀不会无限恢复。
+     * 返回的批次仅用于观察/测试，调用方仍须在门卫与真实请求处重新取快照。
+     */
+    internal suspend fun markWakeRecovery(parentConversationId: Uuid): SubAgentWakeBatch =
+        withContext(dispatcher) {
+            fileMutex.withLock {
+                val queue = read(parentConversationId)
+                val recoverableIds = queue.wakeIntents.filter {
+                    it.state == SubAgentWakeState.PENDING && it.recoveryAttempts == 0
+                }.mapTo(HashSet()) { it.id }
+                val recovered = queue.wakeIntents.map { intent ->
+                    if (intent.id in recoverableIds) {
+                        intent.copy(recoveryAttempts = 1)
+                    } else {
+                        intent
+                    }
+                }
+                if (recovered != queue.wakeIntents) {
+                    queue.wakeIntents.clear()
+                    queue.wakeIntents += recovered
+                    write(parentConversationId, queue)
+                }
+                SubAgentWakeBatch(queue.wakeIntents.filter {
+                    it.id in recoverableIds && it.state == SubAgentWakeState.PENDING
+                })
+            }
+        }
+
     /** 会话被删除：这批结果已经没有接收方了 */
     suspend fun clear(conversationId: Uuid) = withContext(dispatcher) {
         fileMutex.withLock {
@@ -199,14 +371,14 @@ class SubAgentResultStore(
 
     private fun read(conversationId: Uuid): QueuedResults {
         val file = file(conversationId)
-        if (!file.isFile) return QueuedResults(mutableListOf(), mutableMapOf())
+        if (!file.isFile) return QueuedResults(mutableListOf(), mutableMapOf(), mutableListOf(), mutableListOf())
         val stored = runCatching {
             JsonInstant.decodeFromString(PendingSubAgentResults.serializer(), file.readText())
         }.onFailure {
             // 解析失败意味着这一队结果一起没了，至少把丢掉的规模记下来
             Log.e(TAG, "read: dropping unreadable results of $conversationId (${file.length()} bytes)", it)
             file.delete()
-        }.getOrNull() ?: return QueuedResults(mutableListOf(), mutableMapOf())
+        }.getOrNull() ?: return QueuedResults(mutableListOf(), mutableMapOf(), mutableListOf(), mutableListOf())
 
         val entries = stored.results.mapIndexed { index, text ->
             PendingSubAgentResult(
@@ -216,11 +388,16 @@ class SubAgentResultStore(
         }.toMutableList()
         // 只保留正的欠账；老文件没有这一列，等于全是 0
         val holds = stored.holds.filterValues { it > 0 }.toMutableMap()
-        return QueuedResults(entries, holds)
+        return QueuedResults(
+            entries,
+            holds,
+            stored.failureNotices.toMutableList(),
+            stored.wakeIntents.toMutableList(),
+        )
     }
 
     private fun write(conversationId: Uuid, queue: QueuedResults): Boolean {
-        if (queue.entries.isEmpty() && queue.holds.isEmpty()) {
+        if (queue.entries.isEmpty() && queue.holds.isEmpty() && queue.failureNotices.isEmpty() && queue.wakeIntents.isEmpty()) {
             file(conversationId).delete()
             tempFile(conversationId).delete()
             return true
@@ -237,6 +414,8 @@ class SubAgentResultStore(
                         results = queue.entries.map { it.text },
                         conversationIds = queue.entries.map { it.conversationId },
                         holds = queue.holds.toMap(),
+                        failureNotices = queue.failureNotices.toList(),
+                        wakeIntents = queue.wakeIntents.toList(),
                     ),
                 )
             )

@@ -7,6 +7,7 @@ import kotlinx.serialization.json.JsonObject
 import me.rerere.ai.util.json
 import kotlin.time.Clock
 import kotlin.time.Instant
+import kotlin.uuid.Uuid
 
 @Serializable
 sealed class ToolApprovalState {
@@ -234,5 +235,7 @@ sealed class UIMessagePart {
         val title: String,
         val text: String,
         override var metadata: JsonObject? = null,
+        /** Stable provenance retained when the notice is expanded into an actual provider request. */
+        val id: Uuid = Uuid.random(),
     ) : UIMessagePart()
 }
