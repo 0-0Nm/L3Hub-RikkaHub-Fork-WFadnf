@@ -1,12 +1,15 @@
 package me.rerere.ai.agent
 
+import kotlinx.serialization.json.Json
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import kotlin.uuid.Uuid
 
 class NoticesTest {
     private val tool = UIMessagePart.Tool(
@@ -58,7 +61,43 @@ class NoticesTest {
 
         assertEquals(listOf("<notice>done</notice>", "<notice>other</notice>"), result.map { it.toText() })
         assertTrue(result.all { it.role == MessageRole.USER && it.isSynthetic })
-        assertEquals(listOf(notice.id, other.id), result.map { it.id })
+        assertTrue(result.all { it.createdAt == message.createdAt && it.id != message.id })
+        assertEquals(2, result.map { it.id }.distinct().size)
+    }
+
+    @Test
+    fun `ordinary notices keep value equality without an explicit ID`() {
+        val sameNotice = UIMessagePart.Notice(title = "done", text = "<notice>done</notice>")
+
+        assertNull(notice.id)
+        assertEquals(notice, sameNotice)
+        assertEquals(notice.hashCode(), sameNotice.hashCode())
+    }
+
+    @Test
+    fun `legacy notice JSON without an ID decodes as an ordinary notice`() {
+        val legacy = """{"type":"notice","title":"done","text":"<notice>done</notice>"}"""
+        val decoded = Json.decodeFromString(UIMessagePart.serializer(), legacy) as UIMessagePart.Notice
+
+        assertNull(decoded.id)
+        assertEquals(notice, decoded)
+    }
+
+    @Test
+    fun `explicit failure notice ID survives storage and every request expansion`() {
+        val wakeId = Uuid.parse("12345678-1234-4abc-8def-123456789abc")
+        val failure = UIMessagePart.Notice(title = "failed", text = "<notice>failed</notice>", id = wakeId)
+        val saved = Json.encodeToString(UIMessagePart.serializer(), failure)
+        val restored = Json.decodeFromString(UIMessagePart.serializer(), saved)
+        val history = listOf(UIMessage(role = MessageRole.USER, parts = listOf(notice, restored)))
+
+        repeat(2) {
+            val request = history.expandNotices()
+            assertEquals(listOf("<notice>done</notice>", "<notice>failed</notice>"), request.map { it.toText() })
+            assertEquals(wakeId, request[1].id)
+            assertTrue(request[1].isSynthetic)
+            assertTrue(request[0].id != wakeId)
+        }
     }
 
     @Test

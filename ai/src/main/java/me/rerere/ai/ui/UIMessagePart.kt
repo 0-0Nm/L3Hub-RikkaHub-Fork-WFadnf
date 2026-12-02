@@ -235,7 +235,7 @@ sealed class UIMessagePart {
         val title: String,
         val text: String,
         override var metadata: JsonObject? = null,
-        /** Stable provenance retained when the notice is expanded into an actual provider request. */
-        val id: Uuid = Uuid.random(),
+        /** Explicit provenance for notices that must be tracked in the provider request. */
+        val id: Uuid? = null,
     ) : UIMessagePart()
 }
