@@ -1046,7 +1046,7 @@ private fun ChatPageContent(
         Scaffold(
             modifier = Modifier.fillMaxSize(),
             topBar = {
-                AnimatedVisibility(
+                androidx.compose.animation.AnimatedVisibility(
                     visible = !chatTopBarHidden || topBarOverlayOpen,
                     enter = expandVertically(expandFrom = Alignment.Top) + fadeIn(),
                     exit = shrinkVertically(shrinkTowards = Alignment.Top) + fadeOut(),
