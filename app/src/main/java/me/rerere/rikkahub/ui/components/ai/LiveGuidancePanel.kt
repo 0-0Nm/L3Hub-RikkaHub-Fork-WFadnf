@@ -113,8 +113,8 @@ fun LiveGuidancePanel(
     val item = guidance ?: return
     var showDetails by remember(item.id) { mutableStateOf(false) }
     val persistent = item.mode == LiveGuidanceMode.PERSISTENT
-    val canChangeMode = item.runId != null && !item.finishLocked &&
-        item.delivery != LiveGuidanceDelivery.NOT_USED && !actionPending
+    val notUsed = item.delivery == LiveGuidanceDelivery.NOT_USED
+    val canChangeMode = item.runId != null && !item.finishLocked && !notUsed && !actionPending
     val target = item.actionTarget
     val swipeEligible = pendingSwipeAllowed && item.delivery == LiveGuidanceDelivery.WAITING
     val canSwipe = swipeEligible && !actionPending
@@ -129,6 +129,7 @@ fun LiveGuidancePanel(
         }
     )
     val cancelLabel = stringResource(R.string.chat_page_guidance_cancel)
+    val detailsLabel = stringResource(R.string.chat_page_guidance_details)
     val nextLabel = stringResource(R.string.chat_page_guidance_next_round)
     val releaseCancelLabel = stringResource(R.string.chat_page_guidance_release_cancel)
     val releaseNextLabel = stringResource(R.string.chat_page_guidance_release_next)
@@ -284,11 +285,18 @@ fun LiveGuidancePanel(
                     )
                     Text(item.content, style = MaterialTheme.typography.bodySmall,
                         maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    if (item.mode == LiveGuidanceMode.TEMPORARY && notUsed && !actionPending) {
+                        Text(
+                            text = stringResource(R.string.chat_page_guidance_next_round_hint, detailsLabel, nextLabel),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                 }
                 TextButton(
                     onClick = { showDetails = true },
                     modifier = Modifier.heightIn(min = 48.dp).testTag("live_guidance_details"),
-                ) { Text(stringResource(R.string.chat_page_guidance_details)) }
+                ) { Text(detailsLabel) }
             }
         }
     }
@@ -319,7 +327,7 @@ fun LiveGuidancePanel(
                 }
             },
             confirmButton = {
-                if (item.delivery == LiveGuidanceDelivery.NOT_USED || swipeEligible) {
+                if (notUsed || swipeEligible) {
                     TextButton(
                         onClick = {
                             if (swipeEligible) currentDispatch(target, LiveGuidanceSwipeAction.NEXT_MESSAGE)

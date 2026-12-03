@@ -13,6 +13,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -53,6 +54,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
@@ -280,32 +282,46 @@ internal fun SubAgentTaskTree(
                 }
             } else {
                 Row(modifier = Modifier.fillMaxSize()) {
-                    LazyColumn(
-                        state = taskListState,
-                        modifier = Modifier
-                            .width(140.dp)
-                            .fillMaxHeight(),
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        items(flat, key = { it.node.conversation.id }) { item ->
-                            val id = item.node.conversation.id
-                            val visible by remember(taskListState, id) {
-                                derivedStateOf {
-                                    val layout = taskListState.layoutInfo
-                                    layout.visibleItemsInfo.any {
-                                        it.key == id && it.offset < layout.viewportEndOffset &&
-                                            it.offset + it.size > layout.viewportStartOffset
+                    // Row measures the 1dp divider first, then splits the remaining width 30/70.
+                    BoxWithConstraints(modifier = Modifier.weight(0.3f).fillMaxHeight()) {
+                        val gutter = minOf(8.dp, maxOf(0.dp, (maxWidth - 48.dp) / 2f))
+                        val rowWidth = maxWidth - gutter * 2f
+                        // Reserve 32dp for the name after the 6dp dot and 4dp gap, when space allows.
+                        // Shrink fixed padding and compress the depth step before taking name space.
+                        val paddingBudget = maxOf(0.dp, rowWidth - 42.dp)
+                        val rowEndPadding = minOf(6.dp, paddingBudget / 2f)
+                        val rowStartPadding = minOf(8.dp, paddingBudget - rowEndPadding)
+                        val depthStep = minOf(
+                            10.dp,
+                            (paddingBudget - rowStartPadding - rowEndPadding) / MAX_TREE_DEPTH.toFloat(),
+                        )
+                        LazyColumn(
+                            state = taskListState,
+                            modifier = Modifier.fillMaxSize(),
+                            contentPadding = PaddingValues(horizontal = gutter, vertical = 8.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            items(flat, key = { it.node.conversation.id }) { item ->
+                                val id = item.node.conversation.id
+                                val visible by remember(taskListState, id) {
+                                    derivedStateOf {
+                                        val layout = taskListState.layoutInfo
+                                        layout.visibleItemsInfo.any {
+                                            it.key == id && it.offset < layout.viewportEndOffset &&
+                                                it.offset + it.size > layout.viewportStartOffset
+                                        }
                                     }
                                 }
+                                AgentRow(
+                                    item = item,
+                                    startPadding = rowStartPadding + depthStep * item.depth.toFloat(),
+                                    endPadding = rowEndPadding,
+                                    animateStatusDot = motionEnabled && visible,
+                                    assistantName = assistantNames[item.node.conversation.assistantId].orEmpty(),
+                                    selected = item.node.conversation.id == selected?.node?.conversation?.id,
+                                    onClick = { selectedId = item.node.conversation.id },
+                                )
                             }
-                            AgentRow(
-                                item = item,
-                                animateStatusDot = motionEnabled && visible,
-                                assistantName = assistantNames[item.node.conversation.assistantId].orEmpty(),
-                                selected = item.node.conversation.id == selected?.node?.conversation?.id,
-                                onClick = { selectedId = item.node.conversation.id },
-                            )
                         }
                     }
                     Box(
@@ -320,7 +336,7 @@ internal fun SubAgentTaskTree(
                             conversation = detail ?: selected.node.conversation,
                             assistantName = assistantNames[selected.node.conversation.assistantId].orEmpty(),
                             onOpen = { previewId = it },
-                            modifier = Modifier.weight(1f),
+                            modifier = Modifier.weight(0.7f),
                         )
                     }
                 }
@@ -379,6 +395,8 @@ private fun TaskNode.hasRunning(): Boolean =
 @Composable
 private fun AgentRow(
     item: FlatAgent,
+    startPadding: Dp,
+    endPadding: Dp,
     animateStatusDot: Boolean,
     assistantName: String,
     selected: Boolean,
@@ -397,8 +415,8 @@ private fun AgentRow(
     ) {
         Column(
             modifier = Modifier.padding(
-                start = (8 + item.depth * 10).dp,
-                end = 6.dp,
+                start = startPadding,
+                end = endPadding,
                 top = 6.dp,
                 bottom = 6.dp,
             ),
