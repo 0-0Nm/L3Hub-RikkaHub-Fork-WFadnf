@@ -1,5 +1,14 @@
 package me.rerere.rikkahub.ui.pages.chat
 
+import android.animation.ValueAnimator
+import android.database.ContentObserver
+import android.os.Handler
+import android.os.Looper
+import android.provider.Settings
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -18,7 +27,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -28,8 +36,10 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -38,12 +48,16 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.currentStateAsState
 import dev.chrisbanes.haze.HazeState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -180,6 +194,10 @@ internal fun SubAgentTaskTree(
     val newestFirst by sort.selected.collectAsState()
     val autoJump = rememberAutoJumpPreference("task_tree_auto_jump_bottom")
     val taskListState = rememberLazyListState()
+    val lifecycleState by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
+    val reducedMotion = LocalSettings.current.displaySetting.disableAnimations
+    val motionEnabled = rememberTaskDotAnimationsEnabled() && !reducedMotion &&
+        lifecycleState.isAtLeast(Lifecycle.State.STARTED)
     val orderedTree = remember(tree, newestFirst) {
         tree?.let { root ->
             orderTaskTree(
@@ -271,8 +289,19 @@ internal fun SubAgentTaskTree(
                         verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
                         items(flat, key = { it.node.conversation.id }) { item ->
+                            val id = item.node.conversation.id
+                            val visible by remember(taskListState, id) {
+                                derivedStateOf {
+                                    val layout = taskListState.layoutInfo
+                                    layout.visibleItemsInfo.any {
+                                        it.key == id && it.offset < layout.viewportEndOffset &&
+                                            it.offset + it.size > layout.viewportStartOffset
+                                    }
+                                }
+                            }
                             AgentRow(
                                 item = item,
+                                animateStatusDot = motionEnabled && visible,
                                 assistantName = assistantNames[item.node.conversation.assistantId].orEmpty(),
                                 selected = item.node.conversation.id == selected?.node?.conversation?.id,
                                 onClick = { selectedId = item.node.conversation.id },
@@ -350,6 +379,7 @@ private fun TaskNode.hasRunning(): Boolean =
 @Composable
 private fun AgentRow(
     item: FlatAgent,
+    animateStatusDot: Boolean,
     assistantName: String,
     selected: Boolean,
     onClick: () -> Unit,
@@ -375,10 +405,10 @@ private fun AgentRow(
             verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Box(
-                    modifier = Modifier
-                        .size(6.dp)
-                        .background(stateColor(conversation.subAgentState), CircleShape),
+                AgentStatusDot(
+                    state = conversation.subAgentState,
+                    color = stateColor(conversation.subAgentState),
+                    animate = animateStatusDot && conversation.parentConversationId != null,
                 )
                 Spacer(Modifier.width(4.dp))
                 Text(
@@ -620,6 +650,67 @@ private fun CodeBlock(text: String, maxLines: Int, emphasized: Boolean = false) 
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun rememberTaskDotAnimationsEnabled(): Boolean {
+    val resolver = LocalContext.current.contentResolver
+    // Settings can notify before WindowManager updates ValueAnimator's in-process scale.
+    fun readEnabled() =
+        Settings.Global.getFloat(resolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f) > 0f
+    var enabled by remember(resolver) { mutableStateOf(readEnabled()) }
+    DisposableEffect(resolver) {
+        val observer = object : ContentObserver(Handler(Looper.getMainLooper())) {
+            override fun onChange(selfChange: Boolean) {
+                enabled = readEnabled()
+            }
+        }
+        resolver.registerContentObserver(
+            Settings.Global.getUriFor(Settings.Global.ANIMATOR_DURATION_SCALE), false, observer,
+        )
+        enabled = readEnabled()
+        onDispose { resolver.unregisterContentObserver(observer) }
+    }
+    return enabled
+}
+
+@Composable
+private fun AgentStatusDot(state: String?, color: Color, animate: Boolean) {
+    val phase = remember { Animatable(0f) }
+    val opacity = remember { Animatable(0f) }
+    LaunchedEffect(state, animate) {
+        when {
+            !animate -> opacity.snapTo(0f)
+            state == SUB_AGENT_STATE_RUNNING -> {
+                while (true) {
+                    // Also honor effective platform suppression (e.g. battery saver) without requesting frames.
+                    if (!ValueAnimator.areAnimatorsEnabled()) {
+                        opacity.snapTo(0f)
+                        delay(250)
+                        continue
+                    }
+                    opacity.snapTo(1f)
+                    phase.snapTo(0f)
+                    phase.animateTo(1f, tween(1500, easing = LinearEasing))
+                }
+            }
+            state == SUB_AGENT_STATE_COMPLETED && ValueAnimator.areAnimatorsEnabled() ->
+                opacity.animateTo(0f, tween(180))
+            else -> opacity.snapTo(0f)
+        }
+    }
+    Canvas(Modifier.size(6.dp)) {
+        val core = size.minDimension / 2f
+        if (animate && (state == SUB_AGENT_STATE_RUNNING || state == SUB_AGENT_STATE_COMPLETED)) {
+            // Preserve the EdgeInbox radius ratio, without growing the layout slot.
+            val t = phase.value
+            val alpha = (100f / 255f) * (1f - t) * opacity.value
+            if (alpha > 0f) {
+                drawCircle(color.copy(alpha = color.alpha * alpha), core * (1f + (.56f / .43f) * t))
+            }
+        }
+        drawCircle(color, core)
     }
 }
 
