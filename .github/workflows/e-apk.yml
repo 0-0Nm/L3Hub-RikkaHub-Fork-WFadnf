@@ -72,7 +72,9 @@ jobs:
           set -euo pipefail
           chmod +x gradlew tools/build-apk.sh
           mkdir -p dist
-          VARIANT=release WITH_WEB_UI=1 ./tools/build-apk.sh
+          free -m
+          VARIANT=release WITH_WEB_UI=1 ./tools/build-apk.sh \
+            -Pkotlin.daemon.jvmargs=-Xmx3g --max-workers=2
           dir="app/build/outputs/apk/github/release"
           mapfile -t apks < <(ls "$dir"/*.apk)
           if [ "${#apks[@]}" -ne 1 ]; then
