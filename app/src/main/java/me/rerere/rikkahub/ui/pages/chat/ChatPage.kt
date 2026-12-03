@@ -10,6 +10,8 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -65,6 +67,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -79,11 +82,14 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.boundsInParent
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.foundation.layout.offset
 import androidx.compose.ui.unit.IntOffset
 import kotlin.math.roundToInt
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.Shape
@@ -425,6 +431,7 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null) {
                         currentChatModel = currentChatModel,
                         threePane = true,
                         sidebarOpen = sidebarOpen,
+                        drawerOpen = false,
                         onOpenSidebar = { sidebarOpen = !sidebarOpen },
                         chatWidth = chatWidth,
                         onChatResize = { delta ->
@@ -477,6 +484,7 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null) {
                     currentChatModel = currentChatModel,
                     threePane = false,
                     sidebarOpen = drawerOpen,
+                    drawerOpen = drawerOpen,
                     onOpenSidebar = { drawerOpen = true },
                     backgroundHazeState = backgroundHazeState,
                     errors = errors,
@@ -504,6 +512,7 @@ private fun ChatPageContent(
     // 横屏三栏：中间是聊天区，右栏是标签页式的看板（见 ChatSidePanel.kt）
     threePane: Boolean,
     sidebarOpen: Boolean,
+    drawerOpen: Boolean,
     onOpenSidebar: () -> Unit,
     // 中列宽度：横屏三栏时定宽，收起左栏时中列左移、右栏变宽；null 表示没有右栏，中列吃满全宽
     chatWidth: Dp? = null,
@@ -629,6 +638,43 @@ private fun ChatPageContent(
     var showBackgroundTasks by remember { mutableStateOf(false) }
     val backgroundTasks by vm.backgroundTasks.collectAsStateWithLifecycle()
     val messageQueue by vm.messageQueue.collectAsStateWithLifecycle()
+
+    var chatTopBarHidden by rememberSaveable(conversation.id.toString()) { mutableStateOf(false) }
+    var chatTopBarInteraction by remember { mutableIntStateOf(0) }
+    var chatTopBarPointerActive by remember { mutableStateOf(false) }
+    var chatModelFolderMenuOpen by remember { mutableStateOf(false) }
+    var chatPageMenuOpen by remember { mutableStateOf(false) }
+    var chatTopBarRestoreBounds by remember { mutableStateOf<Rect?>(null) }
+
+    val showChatTopBar = rememberUpdatedState {
+        chatTopBarHidden = false
+    }
+    val restartChatTopBarHideTimer = rememberUpdatedState {
+        chatTopBarHidden = false
+        chatTopBarInteraction++
+    }
+    val latestChatTopBarHidden = rememberUpdatedState(chatTopBarHidden)
+    val latestChatTopBarRestoreBounds = rememberUpdatedState(chatTopBarRestoreBounds)
+
+    val topBarOverlayOpen = drawerOpen || chatModelFolderMenuOpen || chatPageMenuOpen ||
+        showDetails || showFilesSheet || showTaskTree || showUsageSheet ||
+        showBackgroundTasks || busySendSnapshot != null ||
+        showCompressAndSendDialog || showCreateFolderDialog || showDeleteConfirm ||
+        (!threePane && chatModelListState.visible)
+
+    val revealChatTopBar = rememberUpdatedState {
+        chatTopBarHidden = false
+        chatTopBarInteraction++
+    }
+
+    LaunchedEffect(conversation.id, chatTopBarInteraction, topBarOverlayOpen, chatTopBarPointerActive) {
+        if (!chatTopBarHideDelayAllowed(chatTopBarPointerActive, topBarOverlayOpen)) {
+            chatTopBarHidden = false
+            return@LaunchedEffect
+        }
+        delay(3_000)
+        chatTopBarHidden = true
+    }
 
     val openPanes = remember(openPaneNames) {
         openPaneNames.mapNotNull { name -> ChatSidePane.entries.firstOrNull { it.name == name } }
@@ -1000,7 +1046,36 @@ private fun ChatPageContent(
         Scaffold(
             modifier = Modifier.fillMaxSize(),
             topBar = {
-                Column {
+                AnimatedVisibility(
+                    visible = !chatTopBarHidden || topBarOverlayOpen,
+                    enter = expandVertically(expandFrom = Alignment.Top) + fadeIn(),
+                    exit = shrinkVertically(shrinkTowards = Alignment.Top) + fadeOut(),
+                ) {
+                    Column(
+                        modifier = Modifier.pointerInput(Unit) {
+                            awaitEachGesture {
+                                var pointerStarted = false
+                                try {
+                                    awaitFirstDown(
+                                        requireUnconsumed = false,
+                                        pass = PointerEventPass.Initial,
+                                    )
+                                    pointerStarted = true
+                                    chatTopBarPointerActive = true
+                                    showChatTopBar.value()
+                                    do {
+                                        val event = awaitPointerEvent(PointerEventPass.Initial)
+                                    } while (event.changes.any { it.pressed })
+                                } finally {
+                                    if (pointerStarted) {
+                                        chatTopBarPointerActive = false
+                                    }
+                                    // Restart only after release/cancel, never while a drag is active.
+                                    restartChatTopBarHideTimer.value()
+                                }
+                            }
+                        },
+                    ) {
                     TopBar(
                         hazeState = backgroundHazeState,
                         settings = setting,
@@ -1012,6 +1087,9 @@ private fun ChatPageContent(
                         threePane = threePane,
                         sidebarOpen = sidebarOpen,
                         onOpenSidebar = onOpenSidebar,
+                        onInteraction = { revealChatTopBar.value() },
+                        onFolderMenuVisibilityChanged = { chatModelFolderMenuOpen = it },
+                        onPageMenuVisibilityChanged = { chatPageMenuOpen = it },
                         onNewChat = {
                             navigateToChatPage(navController)
                         },
@@ -1037,6 +1115,7 @@ private fun ChatPageContent(
                         detailsExpanded = showDetails,
                         onToggleDetails = { toggleDetailsPane() },
                     )
+                    }
                 }
             },
             bottomBar = {
@@ -1046,9 +1125,41 @@ private fun ChatPageContent(
             },
             containerColor = Color.Transparent,
         ) { innerPadding ->
-            Box(modifier = Modifier.fillMaxSize().onGloballyPositioned {
-                planHostOrigin = it.boundsInRoot().topLeft
-            }) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .onGloballyPositioned {
+                        planHostOrigin = it.boundsInRoot().topLeft
+                    }
+                    // Initial pass observes the gesture without consuming it; ChatList keeps its original scroll/pull handling.
+                    .pointerInput(Unit) {
+                        awaitEachGesture {
+                            val down = awaitFirstDown(
+                                requireUnconsumed = false,
+                                pass = PointerEventPass.Initial,
+                            )
+                            // Do not let the page observer race the hidden restore button's
+                            // clickable node. Its first touch remains entirely with that button.
+                            if (latestChatTopBarHidden.value &&
+                                latestChatTopBarRestoreBounds.value?.contains(down.position) == true
+                            ) {
+                                return@awaitEachGesture
+                            }
+
+                            chatTopBarPointerActive = true
+                            try {
+                                showChatTopBar.value()
+                                do {
+                                    val event = awaitPointerEvent(PointerEventPass.Initial)
+                                } while (event.changes.any { it.pressed })
+                            } finally {
+                                chatTopBarPointerActive = false
+                                // Restart only after release/cancel, never while a drag is active.
+                                restartChatTopBarHideTimer.value()
+                            }
+                        }
+                    },
+            ) {
                 if (currentMessages.isEmpty()) {
                     EmptyChatContent(
                         innerPadding = innerPadding,
@@ -1150,6 +1261,33 @@ private fun ChatPageContent(
                         emptyHero = null,
                         )
                 }
+                if (chatTopBarHidden && !topBarOverlayOpen) {
+                    Surface(
+                        onClick = { revealChatTopBar.value() },
+                        modifier = Modifier
+                            .onGloballyPositioned { chatTopBarRestoreBounds = it.boundsInParent() }
+                            .align(Alignment.TopEnd)
+                            .padding(
+                                top = 8.dp,
+                                end = adaptiveHorizontalPaddingValue(8.dp),
+                            )
+                            .size(TopBarButtonSize),
+                        shape = CircleShape,
+                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    ) {
+                        Box(
+                            modifier = Modifier.fillMaxSize(),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                HugeIcons.Menu03,
+                                contentDescription = stringResource(R.string.chat_page_show_controls),
+                                modifier = Modifier.size(TopBarButtonIconSize),
+                            )
+                        }
+                    }
+                }
+
                 // One joined background is drawn over the body and behind the transparent
                 // top-bar buttons. The pill's measured bounds own both position and right edge.
                 val anchor = planAnchor
@@ -1685,6 +1823,10 @@ private fun TurnChangesPane(
 private val TopBarButtonSize = 45.dp
 private val TopBarButtonIconSize = 22.5.dp
 
+/** Hiding may start only when no pointer is active and no overlay owns the top bar. */
+internal fun chatTopBarHideDelayAllowed(pointerActive: Boolean, overlayOpen: Boolean): Boolean =
+    !pointerActive && !overlayOpen
+
 @Composable
 private fun TopBar(
     hazeState: HazeState,
@@ -1697,6 +1839,9 @@ private fun TopBar(
     threePane: Boolean,
     sidebarOpen: Boolean,
     onOpenSidebar: () -> Unit,
+    onInteraction: () -> Unit,
+    onFolderMenuVisibilityChanged: (Boolean) -> Unit,
+    onPageMenuVisibilityChanged: (Boolean) -> Unit,
     showCapsuleBackground: Boolean,
     onNewChat: () -> Unit,
     onShowTaskTree: () -> Unit,
@@ -1738,6 +1883,8 @@ private fun TopBar(
                     onShowModelPicker = onShowModelPicker,
                     hazeState = hazeState,
                     modifier = Modifier.padding(start = 2.dp),
+                    onInteraction = onInteraction,
+                    onMenuVisibilityChanged = onFolderMenuVisibilityChanged,
                 )
             }
         },
@@ -1756,7 +1903,10 @@ private fun TopBar(
                     val navColor = MaterialTheme.colorScheme.surfaceContainerLow
                     // 横屏三栏里这是左栏的开合，竖屏还是把抽屉拉出来
                     Surface(
-                        onClick = onOpenSidebar,
+                        onClick = {
+                            onInteraction()
+                            onOpenSidebar()
+                        },
                         modifier = Modifier
                             .size(TopBarButtonSize)
                             .appButtonShadow(navShape, 2.dp)
@@ -1814,7 +1964,13 @@ private fun TopBar(
                 ) {
                     // 详情和任务树在横屏是右栏的标签页，顶栏不再重复两个入口
                     if (!threePane) {
-                        IconButton(onClick = onToggleDetails, modifier = Modifier.size(TopBarButtonSize)) {
+                        IconButton(
+                            onClick = {
+                                onInteraction()
+                                onToggleDetails()
+                            },
+                            modifier = Modifier.size(TopBarButtonSize),
+                        ) {
                             Icon(
                                 HugeIcons.Layers01,
                                 stringResource(R.string.chat_page_details_button),
@@ -1830,7 +1986,13 @@ private fun TopBar(
 
                         TopBarPillDivider()
 
-                        IconButton(onClick = onShowTaskTree, modifier = Modifier.size(TopBarButtonSize)) {
+                        IconButton(
+                            onClick = {
+                                onInteraction()
+                                onShowTaskTree()
+                            },
+                            modifier = Modifier.size(TopBarButtonSize),
+                        ) {
                             Icon(
                                 HugeIcons.Flowchart01,
                                 stringResource(R.string.chat_task_tree_button),
@@ -1841,7 +2003,13 @@ private fun TopBar(
                         TopBarPillDivider()
                     }
 
-                    IconButton(onClick = { onNewChat() }, modifier = Modifier.size(TopBarButtonSize)) {
+                    IconButton(
+                        onClick = {
+                            onInteraction()
+                            onNewChat()
+                        },
+                        modifier = Modifier.size(TopBarButtonSize),
+                    ) {
                         Icon(HugeIcons.PencilEdit01, "New Message", modifier = Modifier.size(TopBarButtonIconSize))
                     }
 
@@ -1852,6 +2020,8 @@ private fun TopBar(
                         onShowOverview = onShowOverview,
                         onExport = onExport,
                         onDelete = onDelete,
+                        onInteraction = onInteraction,
+                        onMenuVisibilityChanged = onPageMenuVisibilityChanged,
                     )
                 }
             }
@@ -1945,10 +2115,16 @@ private fun ChatModelFolderPill(
     onCreateFolder: () -> Unit,
     onShowModelPicker: () -> Unit,
     hazeState: HazeState,
+    onInteraction: () -> Unit,
+    onMenuVisibilityChanged: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val folder = folders.firstOrNull { it.id == folderId }
     var menuExpanded by remember { mutableStateOf(false) }
+
+    LaunchedEffect(menuExpanded) {
+        onMenuVisibilityChanged(menuExpanded)
+    }
 
     TopBarPill(
         settings = settings,
@@ -1959,7 +2135,10 @@ private fun ChatModelFolderPill(
             Row(
                 modifier = Modifier
                     .height(TopBarButtonSize)
-                    .clickable { menuExpanded = true }
+                    .clickable {
+                        onInteraction()
+                        menuExpanded = true
+                    }
                     .padding(start = 8.dp, end = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -1984,10 +2163,12 @@ private fun ChatModelFolderPill(
                 folders = folders,
                 selectedFolderId = folderId,
                 onSelect = { selected ->
+                    onInteraction()
                     menuExpanded = false
                     onSelectFolder(selected)
                 },
                 onCreateFolder = {
+                    onInteraction()
                     menuExpanded = false
                     onCreateFolder()
                 },
@@ -1999,7 +2180,10 @@ private fun ChatModelFolderPill(
         Row(
             modifier = Modifier
                 .height(TopBarButtonSize)
-                .clickable(onClick = onShowModelPicker)
+                .clickable {
+                    onInteraction()
+                    onShowModelPicker()
+                }
                 .padding(start = 6.dp, end = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -2192,8 +2376,14 @@ private fun ChatPageMenu(
     onShowOverview: () -> Unit,
     onExport: () -> Unit,
     onDelete: () -> Unit,
+    onInteraction: () -> Unit,
+    onMenuVisibilityChanged: (Boolean) -> Unit,
 ) {
     var expanded by remember { mutableStateOf(false) }
+
+    LaunchedEffect(expanded) {
+        onMenuVisibilityChanged(expanded)
+    }
 
     @Composable
     fun MenuItem(
@@ -2208,6 +2398,7 @@ private fun ChatPageMenu(
             text = { Text(text) },
             onClick = {
                 expanded = false
+                onInteraction()
                 onClick()
             },
             shape = MenuDefaults.itemShape(index = index, count = count).shape,
@@ -2223,7 +2414,13 @@ private fun ChatPageMenu(
     }
 
     Box {
-        IconButton(onClick = { expanded = true }, modifier = Modifier.size(TopBarButtonSize)) {
+        IconButton(
+            onClick = {
+                onInteraction()
+                expanded = true
+            },
+            modifier = Modifier.size(TopBarButtonSize),
+        ) {
             Icon(
                 HugeIcons.MoreVertical,
                 stringResource(R.string.more_options),

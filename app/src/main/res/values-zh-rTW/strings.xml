@@ -432,6 +432,7 @@
   <string name="model_list_search_placeholder">輸入模型名稱搜尋</string>
   <string name="model_list_select_model">選擇模型</string>
   <string name="more_options">更多選項</string>
+  <string name="chat_page_show_controls">顯示聊天控制</string>
   <string name="no_text_content_to_copy">暫無可複製的文字內容</string>
   <string name="notification_channel_chat_completed">聊天完成</string>
   <string name="notification_channel_chat_live_update">聊天生成進度</string>
