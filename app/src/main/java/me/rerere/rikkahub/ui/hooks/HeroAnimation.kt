@@ -214,6 +214,7 @@ fun Screen.heroKey(): String = when (this) {
     Screen.SettingPreferencesNotification -> "hero_setting_preferences_notification"
     Screen.SettingPreferencesGeneral -> "hero_setting_preferences_general"
     Screen.SettingPreferencesUI -> "hero_setting_preferences_ui"
+    Screen.SettingTaskRipple -> "hero_setting_task_ripple"
     Screen.SettingPreferencesNetwork -> "hero_setting_preferences_network"
     Screen.SettingProvider -> "hero_setting_provider"
     is Screen.SettingProviderDetail -> "hero_setting_provider_detail_$providerId"
