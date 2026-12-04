@@ -65,6 +65,10 @@ fun createTodoTools(
                                     put("type", "string")
                                     put("description", "Omit for a new item; pass back the id shown in the current list to keep it")
                                 })
+                                put("parentId", buildJsonObject {
+                                    put("type", "string")
+                                    put("description", "Parent's stable id for a child item. Preserve existing parentId; omit for a top-level item.")
+                                })
                                 put("status", buildJsonObject {
                                     put("type", "string")
                                     put("enum", TODO_STATUS_ENUM)
@@ -99,7 +103,8 @@ fun createTodoTools(
                     ?.trim()
                     ?.takeIf { it.isNotEmpty() }
                     ?: newTodoId()
-                TodoItem(content = content, status = obj.parseStatus(), id = id)
+                val parentId = obj["parentId"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+                TodoItem(content = content, status = obj.parseStatus(), id = id, parentId = parentId)
             }
             // 截断和丢弃都不能静默：模型以为自己写了 60 条，实际只存了 50 条，
             // 后面它就会按一张不存在的清单干活
@@ -148,9 +153,9 @@ private suspend fun writeTodos(
 ) {
     val chatService = runCatching { getKoin().get<me.rerere.rikkahub.service.ChatService>() }.getOrNull()
     if (chatService != null) {
-        chatService.updateTodos(conversationId, items)
+        chatService.updateTodos(conversationId, items, protectChildren = true)
     } else {
-        conversationRepository.updateTodos(conversationId, items)
+        conversationRepository.updateTodos(conversationId, items, protectChildren = true)
     }
 }
 
@@ -262,14 +267,31 @@ fun buildTodoPrompt(todos: List<TodoItem>): String = buildString {
 
 /** 清单的纯文本形式：一行一条，带状态标记 */
 private fun formatTodoLines(todos: List<TodoItem>): String = buildString {
-    todos.forEach { item ->
-        val mark = when (item.status) {
+    val roots = todos.filter { it.parentId == null }.mapNotNull { it.id }.toSet()
+    val children = todos.filter { it.parentId in roots }.groupBy { it.parentId }
+    fun appendTask(item: TodoItem, parentId: String? = null) {
+        val group = if (parentId == null) children[item.id].orEmpty() else emptyList()
+        val progress = group.filter { it.status != TodoStatus.CANCELLED }
+        val status = if (group.isEmpty()) item.status else when {
+            progress.isEmpty() -> TodoStatus.CANCELLED
+            progress.all { it.status == TodoStatus.COMPLETED } -> TodoStatus.COMPLETED
+            progress.any { it.status == TodoStatus.IN_PROGRESS } -> TodoStatus.IN_PROGRESS
+            else -> TodoStatus.PENDING
+        }
+        val mark = when (status) {
             TodoStatus.COMPLETED -> "[x]"
             TodoStatus.IN_PROGRESS -> "[>]"
             TodoStatus.PENDING -> "[ ]"
             TodoStatus.CANCELLED -> "[-]"
         }
         val id = item.id?.let { "$it " }.orEmpty()
-        appendLine("- $mark $id${item.content}")
+        val prefix = if (parentId == null) "" else "  "
+        val relation = parentId?.let { "(parentId=$it) " }.orEmpty()
+        appendLine("$prefix- $mark $id$relation${item.content}")
+    }
+    todos.filter { it.parentId !in roots }.forEach { item ->
+        appendTask(item)
+        val id = item.id
+        if (id != null) children[id].orEmpty().forEach { appendTask(it, id) }
     }
 }

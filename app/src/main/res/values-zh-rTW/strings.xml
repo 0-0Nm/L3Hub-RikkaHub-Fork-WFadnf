@@ -1986,6 +1986,8 @@
   <string name="assistant_page_memory_auto_compress_threshold_desc">WARN 為預警線，MAX 為硬上限；與觸發比例取先到者</string>
   <string name="assistant_page_sub_agent">設為子代理</string>
   <string name="assistant_page_sub_agent_desc">其他助手可透過 dispatch_sub_agent 工具將任務派發給該助手。子代理在獨立會話中執行，不共享當前上下文</string>
+  <string name="assistant_page_sub_agent_continuation">授權續派既有子代理會話</string>
+  <string name="assistant_page_sub_agent_continuation_desc">任務樹控制項允許父會話續派已結束子會話前，需要使用者授權；預設關閉。</string>
   <string name="backup_page_import_from_markdown">從 Markdown 匯入</string>
   <string name="backup_page_import_markdown_desc">從 .md 聊天記錄新建會話</string>
   <string name="backup_page_markdown_import_success">已匯入「%1$s」（%2$d 條訊息）</string>
@@ -2327,6 +2329,9 @@
   <string name="task_tree_state_failed">失敗</string>
   <string name="task_tree_state_running">進行中</string>
   <string name="task_tree_title">任務樹</string>
+  <string name="task_tree_continuation_toggle">允許目前父會話續派子會話</string>
+  <string name="task_tree_continuation_on">目前父會話已允許續派子會話</string>
+  <string name="task_tree_continuation_hint">此圖示只切換目前父會話的續派狀態；必須先取得使用者授權。</string>
   <string name="task_tree_tools">工具呼叫</string>
   <string name="workspace_detail_tool_approval_permission_hint">這些開關僅在「逐項確認」檔位生效；當前助手為「%1$s」，以該檔位為準</string>
   <string name="workspace_revert_nothing">無可還原的內容</string>

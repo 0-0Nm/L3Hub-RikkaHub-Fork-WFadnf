@@ -97,6 +97,7 @@ import me.rerere.rikkahub.data.model.LiveGuidanceActionTarget
 import me.rerere.rikkahub.data.model.LiveGuidanceDelivery
 import me.rerere.rikkahub.data.model.LiveGuidanceMode
 import me.rerere.rikkahub.data.model.TodoItem
+import me.rerere.rikkahub.data.model.preservesExistingTodoChildren
 import me.rerere.rikkahub.data.model.bindConfig
 import me.rerere.rikkahub.data.model.cancelInterruptedTools
 import me.rerere.rikkahub.data.model.deleteMessage
@@ -287,6 +288,7 @@ class ChatService(
         conversationId: Uuid,
         todos: List<TodoItem>,
         keepOwner: Boolean = false,
+        protectChildren: Boolean = false,
     ) {
         val session = sessionManager.get(conversationId)
         if (session == null) {
@@ -298,10 +300,13 @@ class ChatService(
             } else {
                 null
             }
-            conversationRepo.updateTodos(conversationId, todos, owner)
+            conversationRepo.updateTodos(conversationId, todos, owner, protectChildren = protectChildren)
             return
         }
         session.update { current ->
+            require(!protectChildren || current.todos.preservesExistingTodoChildren(todos)) {
+                "Todo hierarchy changed or is invalid. Preserve existing child IDs and their parentId; read the current list before retrying."
+            }
             // 清单跟着写下它的那条消息走：记住写入时的最后一个节点
             val ownerNodeId = if (keepOwner) {
                 current.todosOwnerNodeId
@@ -381,6 +386,8 @@ class ChatService(
         }
     }
 
+    private val settlingSubAgentRounds = ConcurrentHashMap.newKeySet<Uuid>()
+
     private fun onSessionGenerationFinished(
         session: ConversationSession,
         cause: Throwable?,
@@ -391,7 +398,10 @@ class ChatService(
         if (session.state.value.isAwaitingToolApproval) {
             session.inbox.failReplyWaiters(context.getString(R.string.chat_page_voice_tool_approval))
         }
-        appScope.launch {
+        // ConversationSession invokes this callback under the same monitor used by sendMessage.
+        val settlesChild = activity != SessionActivity.Compressing && session.state.value.parentConversationId != null
+        if (settlesChild) settlingSubAgentRounds.add(session.id)
+        val settleJob = appScope.launch {
             // 先回报这一轮（读到的还是刚跑完的状态），再放行下一条排队消息：
             // 否则新的一轮已经把用户消息追加进来，轮次和内容都会算错
             try {
@@ -417,6 +427,7 @@ class ChatService(
             dispatchInbox(session.id)
             flushSubAgentResults(session.id)
         }
+        if (settlesChild) settleJob.invokeOnCompletion { settlingSubAgentRounds.remove(session.id) }
     }
 
     // 保留 UI/Web 的入口，生命周期和状态查询统一交给 SessionManager。
@@ -750,6 +761,31 @@ class ChatService(
         )
     }
 
+    internal suspend fun sendSubAgentContinuationIfIdle(
+        parentId: Uuid,
+        childId: Uuid,
+        assistantId: Uuid,
+        content: List<UIMessagePart>,
+        isStillAllowed: () -> Boolean,
+        prepareWaiter: () -> Boolean,
+    ): Boolean = withLoadedSession(childId, createIfMissing = false) { session ->
+        val snapshot = session.state.value
+        if (childId in settlingSubAgentRounds ||
+            subAgentResultStore.hasUnsettledContinuationReceipt(parentId, childId)
+        ) return@withLoadedSession false
+        synchronized(session) {
+            val current = session.state.value
+            if (current !== snapshot || !session.existsInDatabase ||
+                current.parentConversationId != parentId || current.assistantId != assistantId ||
+                current.subAgentState !in setOf(SUB_AGENT_STATE_COMPLETED, SUB_AGENT_STATE_FAILED, SUB_AGENT_STATE_STOPPED) ||
+                session.hasGenerationWork || session.submittingMessage != null ||
+                current.isAwaitingToolApproval || session.inbox.state.value.items.isNotEmpty() ||
+                childId in settlingSubAgentRounds || !isStillAllowed() || !prepareWaiter()
+            ) return@synchronized false
+            sendMessage(childId, content, answer = true)
+        }
+    }
+
     fun sendMessage(
         conversationId: Uuid,
         content: List<UIMessagePart>,
@@ -871,7 +907,9 @@ class ChatService(
     private suspend fun reportSubAgentRound(session: ConversationSession, cause: Throwable?) {
         val conversation = session.state.value
         val parentConversationId = conversation.parentConversationId ?: return
-        val answer = conversation.currentMessages
+        val messages = conversation.currentMessages
+        val turnStart = messages.indexOfLast { it.role == MessageRole.USER && !it.isContextCheckpoint }
+        val answer = messages.asSequence().drop(turnStart + 1)
             .lastOrNull { it.role == MessageRole.ASSISTANT }
             ?.toText()
             ?.trim()

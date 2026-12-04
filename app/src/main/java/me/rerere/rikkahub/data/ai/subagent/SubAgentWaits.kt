@@ -20,6 +20,10 @@ class SubAgentWaits {
      * 不替换：替换出来的那句说明会被调用方当成子代理正文返回给模型，读起来像一份结果。
      * 两个等待本来也不该重叠——工具调用是串行的，真撞上说明该让先来的那个把结果带走。
      */
+    fun hasWaiter(childConversationId: Uuid): Boolean = synchronized(waiters) {
+        waiters.containsKey(childConversationId)
+    }
+
     fun register(childConversationId: Uuid): CompletableDeferred<String>? = synchronized(waiters) {
         if (waiters.containsKey(childConversationId)) {
             return@synchronized null

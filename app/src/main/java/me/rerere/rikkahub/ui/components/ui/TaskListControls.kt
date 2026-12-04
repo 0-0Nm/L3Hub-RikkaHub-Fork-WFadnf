@@ -31,6 +31,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.ArrowDown01
+import me.rerere.hugeicons.stroke.Flowchart01
 import me.rerere.hugeicons.stroke.Sorting01
 import me.rerere.rikkahub.R
 
@@ -89,6 +90,11 @@ internal fun rememberAutoJumpPreference(key: String): AutoJumpPreference {
 internal fun TaskListControlButtons(
     enabled: Boolean,
     sortSelected: Boolean,
+    showContinuation: Boolean = false,
+    continuationAvailable: Boolean = false,
+    continuationEnabled: Boolean = false,
+    continuationDescription: String = "",
+    onContinuationClick: () -> Unit = {},
     sortDescription: String,
     onSortClick: () -> Unit,
     autoJump: AutoJumpPreference,
@@ -120,6 +126,31 @@ internal fun TaskListControlButtons(
                 tint = when {
                     !enabled -> disabledTint
                     sortSelected -> MaterialTheme.colorScheme.primary
+                    else -> normalTint
+                },
+            )
+        }
+        if (showContinuation) Box(
+            modifier = Modifier
+                .size(28.dp)
+                .clip(CircleShape)
+                .semantics {
+                    contentDescription = continuationDescription
+                    if (continuationEnabled) stateDescription = continuationDescription
+                }
+                .clickable(
+                    enabled = true,
+                    onClick = onContinuationClick,
+                ),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = HugeIcons.Flowchart01,
+                contentDescription = null,
+                modifier = Modifier.size(16.dp),
+                tint = when {
+                    !continuationAvailable -> disabledTint
+                    continuationEnabled -> MaterialTheme.colorScheme.primary
                     else -> normalTint
                 },
             )

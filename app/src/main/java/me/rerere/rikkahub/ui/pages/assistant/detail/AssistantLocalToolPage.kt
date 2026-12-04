@@ -310,6 +310,13 @@ private fun AssistantLocalToolContent(
                 title = R.string.assistant_page_local_tools_sub_agent_title,
                 description = R.string.assistant_page_local_tools_sub_agent_desc,
             )
+            switchItem(
+                visible = assistant.localTools.contains(LocalToolOption.SubAgent) || assistant.isSubAgent,
+                checked = assistant.allowSubAgentContinuation,
+                onCheckedChange = { onUpdate(assistant.copy(allowSubAgentContinuation = it)) },
+                supportingContent = { Text(stringResource(R.string.assistant_page_sub_agent_continuation_desc)) },
+                headlineContent = { Text(stringResource(R.string.assistant_page_sub_agent_continuation)) },
+            )
             // 开了派发工具，或者它自己是子代理（子代理会话会自动拿到派发工具）时，
             // 这个范围都可能生效
             item(

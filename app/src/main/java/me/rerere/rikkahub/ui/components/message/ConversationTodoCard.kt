@@ -21,6 +21,7 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -70,6 +71,9 @@ import me.rerere.rikkahub.data.model.MAX_TODO_TEXT_CHARS
 import me.rerere.rikkahub.data.model.TodoItem
 import me.rerere.rikkahub.data.model.TodoStatus
 import me.rerere.rikkahub.data.model.addTodo
+import me.rerere.rikkahub.data.model.addTodoChild
+import me.rerere.rikkahub.data.model.childProgress
+import me.rerere.rikkahub.data.model.ensureTodoIds
 import me.rerere.rikkahub.data.model.removeTodoAt
 import me.rerere.rikkahub.data.model.setTodoStatusAt
 import me.rerere.rikkahub.data.model.toggleTodoCompletedAt
@@ -133,8 +137,22 @@ internal fun ConversationTodoCard(
     val openFirst by sort.selected.collectAsState()
     val autoJump = rememberAutoJumpPreference("checklist_auto_jump_bottom")
     val todoListScrollState = rememberScrollState()
+    var expandedParents by remember { mutableStateOf(emptySet<String>()) }
+    var addingChildFor by remember { mutableStateOf<String?>(null) }
+    val groupedIds = remember(todos) { todos.mapNotNull { it.parentId }.toSet() }
+    val leaves = remember(todos, groupedIds) { todos.filterNot { it.parentId == null && it.id in groupedIds } }
     val displayIndices = remember(todos, openFirst) {
-        todoDisplayIndices(todos.map { it.status }, openFirst)
+        todoDisplayIndices(todos.map { item ->
+            val id = item.id
+            if (item.parentId == null && id != null && id in groupedIds) {
+                val progress = todos.childProgress(id)
+                when {
+                    progress.isComplete -> TodoStatus.COMPLETED
+                    progress.total == 0 -> TodoStatus.CANCELLED
+                    else -> TodoStatus.PENDING
+                }
+            } else item.status
+        }, openFirst)
     }
     LaunchedEffect(expanded, openFirst, autoJump.locked, todos) {
         if (expanded && autoJump.locked && todos.isNotEmpty()) {
@@ -143,12 +161,12 @@ internal fun ConversationTodoCard(
             todoListScrollState.scrollTo(todoListScrollState.maxValue)
         }
     }
-    val completed = todos.count { it.status == TodoStatus.COMPLETED }
-    val cancelled = todos.count { it.status == TodoStatus.CANCELLED }
+    val completed = leaves.count { it.status == TodoStatus.COMPLETED }
+    val cancelled = leaves.count { it.status == TodoStatus.CANCELLED }
     // 取消掉的项不进分母：用户取消了不该做的事，进度条不该因此永远差一格
-    val countable = todos.size - cancelled
-    val current = todos.firstOrNull { it.status == TodoStatus.IN_PROGRESS }
-        ?: todos.firstOrNull { it.status == TodoStatus.PENDING }
+    val countable = leaves.size - cancelled
+    val current = leaves.firstOrNull { it.status == TodoStatus.IN_PROGRESS }
+        ?: leaves.firstOrNull { it.status == TodoStatus.PENDING }
     // 全做完和「剩下的都取消了」是两回事，别都说成「全部完成」
     val summary = when {
         expanded -> stringResource(R.string.chat_message_collapse_content)
@@ -240,17 +258,73 @@ internal fun ConversationTodoCard(
                                 .heightIn(max = 320.dp)
                                 .verticalScroll(todoListScrollState),
                         ) {
-                            displayIndices.forEach { index ->
+                            val roots = todos.filter { it.parentId == null }.mapNotNull { it.id }.toSet()
+                            val childrenByParent = displayIndices.filter { todos[it].parentId in roots }
+                                .groupBy { todos[it].parentId }
+                            displayIndices.filter { todos[it].parentId !in roots }.forEach { index ->
                                 val item = todos[index]
-                                TodoRow(
-                                    item = item,
-                                    editable = editable,
-                                    onToggle = { onTodosChange?.invoke(todos.toggleTodoCompletedAt(index)) },
-                                    onSetStatus = { status ->
-                                        onTodosChange?.invoke(todos.setTodoStatusAt(index, status))
-                                    },
-                                    onRemove = { onTodosChange?.invoke(todos.removeTodoAt(index)) },
-                                )
+                                val parentId = item.id
+                                val children = childrenByParent[parentId].orEmpty()
+                                val showChildren = parentId != null && parentId in expandedParents
+                                if (children.isNotEmpty() && parentId != null) {
+                                    val progress = todos.childProgress(parentId)
+                                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                        TextButton(
+                                            modifier = Modifier.weight(1f),
+                                            onClick = {
+                                                expandedParents = if (showChildren) expandedParents - parentId else expandedParents + parentId
+                                                if (showChildren && addingChildFor == parentId) addingChildFor = null
+                                            },
+                                        ) {
+                                            Text(stringResource(if (showChildren) R.string.todo_tree_collapse else R.string.todo_tree_expand, item.content))
+                                        }
+                                        Text(stringResource(R.string.todo_tree_progress, progress.completed, progress.total),
+                                            style = MaterialTheme.typography.labelSmall)
+                                    }
+                                    if (showChildren) children.forEach { childIndex ->
+                                        Box(Modifier.padding(start = 16.dp)) {
+                                            TodoRow(
+                                                item = todos[childIndex], editable = editable,
+                                                onToggle = { onTodosChange?.invoke(todos.toggleTodoCompletedAt(childIndex)) },
+                                                onSetStatus = { onTodosChange?.invoke(todos.setTodoStatusAt(childIndex, it)) },
+                                                onRemove = { onTodosChange?.invoke(todos.removeTodoAt(childIndex)) },
+                                            )
+                                        }
+                                    }
+                                } else {
+                                    TodoRow(
+                                        item = item, editable = editable,
+                                        onToggle = { onTodosChange?.invoke(todos.toggleTodoCompletedAt(index)) },
+                                        onSetStatus = { onTodosChange?.invoke(todos.setTodoStatusAt(index, it)) },
+                                        onRemove = { onTodosChange?.invoke(todos.removeTodoAt(index)) },
+                                    )
+                                }
+                                if (editable && item.parentId == null && (children.isEmpty() || showChildren)) {
+                                    val isAdding = addingChildFor == (parentId ?: "legacy:$index")
+                                    Column(Modifier.padding(start = 16.dp)) {
+                                        if (!isAdding) TextButton(
+                                            onClick = { addingChildFor = parentId ?: "legacy:$index" },
+                                            enabled = todos.size < MAX_TODO_ITEMS,
+                                        ) { Text(stringResource(R.string.todo_tree_add_child)) }
+                                        else TodoAddRow(
+                                            adding = true,
+                                            onAddingChange = { if (!it) addingChildFor = null },
+                                            full = todos.size >= MAX_TODO_ITEMS,
+                                            onAdd = { text ->
+                                                val withIds = todos.ensureTodoIds()
+                                                val id = withIds[index].id
+                                                if (id != null) {
+                                                    val updated = withIds.addTodoChild(id, text)
+                                                    if (updated != withIds) {
+                                                        expandedParents = expandedParents + id
+                                                        onTodosChange?.invoke(updated)
+                                                    }
+                                                }
+                                                addingChildFor = null
+                                            },
+                                        )
+                                    }
+                                }
                             }
                         }
                         if (editable) {

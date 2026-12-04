@@ -4,6 +4,7 @@ import kotlinx.serialization.json.Json
 import me.rerere.rikkahub.AppScope
 import me.rerere.rikkahub.data.ai.ChatRequestFactory
 import me.rerere.rikkahub.data.ai.heartbeat.HeartbeatScheduler
+import me.rerere.rikkahub.data.ai.subagent.SubAgentContinuationGate
 import me.rerere.rikkahub.data.ai.subagent.SubAgentRunner
 import me.rerere.rikkahub.data.ai.subagent.SubAgentWaits
 import me.rerere.rikkahub.data.ai.tools.ChatToolFactory
@@ -39,11 +40,16 @@ val appModule = module {
     }
 
     single {
+        SubAgentContinuationGate()
+    }
+
+    single {
         SubAgentRunner(
             settingsStore = get(),
             conversationRepository = get(),
             chatServiceProvider = { get() },
             subAgentWaits = get(),
+            continuationGate = get(),
         )
     }
 

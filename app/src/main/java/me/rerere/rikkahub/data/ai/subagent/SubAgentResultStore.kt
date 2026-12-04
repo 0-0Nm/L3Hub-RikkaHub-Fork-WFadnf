@@ -207,6 +207,17 @@ class SubAgentResultStore(
      *
      * @return 取到的正文；这条子会话没有待投递结果时返回 null
      */
+    internal suspend fun hasUnsettledContinuationReceipt(parentId: Uuid, childId: Uuid): Boolean =
+        withContext(dispatcher) {
+            fileMutex.withLock {
+                val queue = read(parentId)
+                val child = childId.toString()
+                queue.entries.any { it.conversationId == child } ||
+                    queue.failureNotices.any { it.conversationId == child } ||
+                    queue.wakeIntents.any { it.state == SubAgentWakeState.PENDING }
+            }
+        }
+
     suspend fun take(
         parentConversationId: Uuid,
         childConversationId: Uuid,

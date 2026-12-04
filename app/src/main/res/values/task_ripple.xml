@@ -1,0 +1,21 @@
+<resources>
+    <string name="task_ripple_title">Task tree ripple</string>
+    <string name="task_ripple_back">Back</string>
+    <string name="task_ripple_reset">Reset defaults</string>
+    <string name="task_ripple_preview">Live preview</string>
+    <string name="task_ripple_motion_off">Animations paused</string>
+    <string name="task_ripple_appearance">Colors and size</string>
+    <string name="task_ripple_core_color">Center color</string>
+    <string name="task_ripple_outer_color">Wave color</string>
+    <string name="task_ripple_theme">Follow theme</string>
+    <string name="task_ripple_core_link">Follow center</string>
+    <string name="task_ripple_core_size">Center diameter</string>
+    <string name="task_ripple_outer_size">Maximum wave diameter</string>
+    <string name="task_ripple_scale">Overall scale</string>
+    <string name="task_ripple_animation">Timing and fade</string>
+    <string name="task_ripple_cycle">Cycle length</string>
+    <string name="task_ripple_alpha">Starting opacity</string>
+    <string name="task_ripple_half">Halfway retention</string>
+    <string name="task_ripple_end">Fade out by</string>
+    <string name="task_ripple_apply">Apply HEX</string>
+</resources>

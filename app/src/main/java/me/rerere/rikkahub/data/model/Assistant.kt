@@ -20,6 +20,8 @@ data class Assistant(
     val name: String = "",
     // 标记为子代理：允许父会话通过 dispatch_sub_agent 把任务派发进来
     val isSubAgent: Boolean = false,
+    // User authorization for continuing an existing child conversation; default is deliberately off.
+    val allowSubAgentContinuation: Boolean = false,
     val avatar: Avatar = Avatar.Dummy,
     val useAssistantAvatar: Boolean = false, // 使用助手头像替代模型头像
     val tags: List<Uuid> = emptyList(),

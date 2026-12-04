@@ -1,0 +1,6 @@
+<resources>
+    <string name="todo_tree_expand">展开「%1$s」</string>
+    <string name="todo_tree_collapse">收起「%1$s」</string>
+    <string name="todo_tree_progress">%1$d/%2$d</string>
+    <string name="todo_tree_add_child">添加子任务</string>
+</resources>

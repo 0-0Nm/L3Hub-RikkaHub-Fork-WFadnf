@@ -3,6 +3,7 @@ package me.rerere.rikkahub.ui.pages.setting
 import android.content.Context
 import android.graphics.Typeface
 import android.net.Uri
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
@@ -35,6 +36,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -99,6 +101,21 @@ fun SettingPreferencesUIPage(embedded: Boolean = false, vm: SettingVM = koinView
     fun updateDisplaySetting(setting: DisplaySetting) {
         displaySetting = setting
         vm.updateSettings { it.copy(displaySetting = setting) }
+    }
+
+    var showTaskRipple by rememberSaveable { mutableStateOf(false) }
+    if (showTaskRipple) {
+        BackHandler { showTaskRipple = false }
+        TaskRipplePreferences(
+            settings = displaySetting.taskRipple,
+            reduceMotion = displaySetting.disableAnimations,
+            onBack = { showTaskRipple = false },
+            onChange = { value ->
+                displaySetting = displaySetting.copy(taskRipple = value)
+                vm.updateSettings { current -> current.copy(displaySetting = current.displaySetting.copy(taskRipple = value)) }
+            },
+        )
+        return
     }
 
     // 自定义字体回退链：优先用列表；旧配置只有单字体时退化为单元素列表
@@ -364,6 +381,9 @@ fun SettingPreferencesUIPage(embedded: Boolean = false, vm: SettingVM = koinView
                     supportingContent = { Text(stringResource(R.string.setting_display_page_disable_animations_desc)) },
                     headlineContent = { Text(stringResource(R.string.setting_display_page_disable_animations_title)) },
                 )
+                item(onClick = { showTaskRipple = true }) {
+                    Text(stringResource(R.string.task_ripple_title))
+                }
                 // 关掉动效以后这一项没有意义，直接收起来
                 if (!displaySetting.disableAnimations) {
                     AnimationSpeed.entries.forEach { speed ->

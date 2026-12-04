@@ -26,6 +26,7 @@ import me.rerere.rikkahub.data.files.FilesManager
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.MessageNode
 import me.rerere.rikkahub.data.model.TodoItem
+import me.rerere.rikkahub.data.model.preservesExistingTodoChildren
 import me.rerere.rikkahub.utils.JsonInstant
 import java.time.Instant
 import kotlin.uuid.Uuid
@@ -540,11 +541,31 @@ class ConversationRepository(
         conversationDAO.updateCustomSystemPrompt(conversationId.toString(), customSystemPrompt ?: "")
     }
 
-    suspend fun updateTodos(conversationId: Uuid, todos: List<TodoItem>, ownerNodeId: Uuid? = null) {
-        conversationDAO.updateTodos(
-            id = conversationId.toString(),
-            todos = encodeTodos(todos, ownerNodeId),
-        )
+    suspend fun updateTodos(
+        conversationId: Uuid,
+        todos: List<TodoItem>,
+        ownerNodeId: Uuid? = null,
+        protectChildren: Boolean = false,
+    ) {
+        val id = conversationId.toString()
+        database.withTransaction {
+            if (protectChildren) {
+                val row = requireNotNull(conversationDAO.getConversationById(id)) { "Conversation no longer exists" }
+                // Do not treat malformed stored JSON as an empty list for a guarded write.
+                val raw = row.todos.ifBlank { "[]" }.trim()
+                val array = if (raw.startsWith("{")) {
+                    val start = raw.indexOf('[')
+                    val end = raw.lastIndexOf(']')
+                    check(start >= 0 && end > start) { "Cannot read current todo hierarchy" }
+                    raw.substring(start, end + 1)
+                } else raw
+                val current = JsonInstant.decodeFromString<List<TodoItem>>(array)
+                require(current.preservesExistingTodoChildren(todos)) {
+                    "Todo hierarchy changed or is invalid. Preserve existing child IDs and their parentId; read the current list before retrying."
+                }
+            }
+            conversationDAO.updateTodos(id = id, todos = encodeTodos(todos, ownerNodeId))
+        }
     }
 
     suspend fun updateChatSuggestions(conversationId: Uuid, chatSuggestions: List<String>) {

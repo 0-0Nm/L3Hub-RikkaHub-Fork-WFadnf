@@ -22,6 +22,8 @@ data class TodoItem(
      * 老数据里没有这个字段（null），读出来照常显示；todo_write 或手动编辑会补上。
      */
     val id: String? = null,
+    /** Parent ID, null for legacy and top-level tasks. */
+    val parentId: String? = null,
 )
 
 @Serializable
@@ -117,4 +119,39 @@ fun List<TodoItem>.addTodo(content: String): List<TodoItem> {
     val text = content.trim().take(MAX_TODO_TEXT_CHARS)
     if (text.isEmpty() || size >= MAX_TODO_ITEMS) return this
     return (this + TodoItem(content = text, status = TodoStatus.PENDING, id = newTodoId())).ensureTodoIds()
+}
+
+
+internal data class TodoChildProgress(val completed: Int, val total: Int) {
+    val isComplete: Boolean get() = total > 0 && completed == total
+}
+
+internal fun List<TodoItem>.childProgress(parentId: String): TodoChildProgress {
+    val active = filter { it.parentId == parentId && it.status != TodoStatus.CANCELLED }
+    return TodoChildProgress(active.count { it.status == TodoStatus.COMPLETED }, active.size)
+}
+
+internal fun List<TodoItem>.addTodoChild(parentId: String, content: String): List<TodoItem> {
+    val text = content.trim().take(MAX_TODO_TEXT_CHARS)
+    if (text.isEmpty() || size >= MAX_TODO_ITEMS || parentId.isBlank()) return this
+    if (count { it.id == parentId && it.parentId == null } != 1 || count { it.id == parentId } != 1) return this
+    return (this + TodoItem(content = text, id = newTodoId(), parentId = parentId)).ensureTodoIds()
+}
+
+/** Reject a corrupt or ambiguous topology rather than silently flattening it. */
+internal fun List<TodoItem>.hasValidTodoTopology(): Boolean {
+    val ids = mapNotNull { it.id }
+    if (ids.any { it.isBlank() } || ids.toSet().size != ids.size) return false
+    val roots = filter { it.parentId == null }.mapNotNull { it.id }.toSet()
+    return size <= MAX_TODO_ITEMS && all { item ->
+        item.parentId == null || (!item.id.isNullOrBlank() && item.parentId in roots)
+    }
+}
+
+/** A legacy whole-list write must never clear, move or flatten an existing child. */
+internal fun List<TodoItem>.preservesExistingTodoChildren(replacement: List<TodoItem>): Boolean {
+    if (!replacement.hasValidTodoTopology()) return false
+    val byId = replacement.filter { it.id != null }.associateBy { it.id }
+    return all { item -> item.parentId == null ||
+        (item.id != null && byId[item.id]?.parentId == item.parentId) }
 }

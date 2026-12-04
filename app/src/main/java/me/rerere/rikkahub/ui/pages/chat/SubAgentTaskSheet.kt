@@ -39,6 +39,7 @@ import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -75,11 +76,14 @@ import me.rerere.hugeicons.stroke.ArrowDown01
 import me.rerere.hugeicons.stroke.ArrowUp01
 import me.rerere.hugeicons.stroke.Tools
 import me.rerere.rikkahub.R
+import me.rerere.rikkahub.data.ai.subagent.SubAgentContinuationGate
 import me.rerere.rikkahub.data.ai.subagent.SUB_AGENT_STATE_COMPLETED
 import me.rerere.rikkahub.data.ai.subagent.SUB_AGENT_STATE_FAILED
 import me.rerere.rikkahub.data.ai.subagent.SUB_AGENT_STATE_RUNNING
 import me.rerere.rikkahub.data.datastore.SettingsStore
+import me.rerere.rikkahub.data.datastore.TaskRippleSetting
 import me.rerere.rikkahub.data.model.Conversation
+import me.rerere.rikkahub.data.model.getAssistantOf
 import me.rerere.rikkahub.data.model.orderTaskTree
 import me.rerere.rikkahub.ui.components.message.ConversationTodoCard
 import me.rerere.rikkahub.data.repository.ConversationRepository
@@ -90,6 +94,8 @@ import me.rerere.rikkahub.ui.components.ui.rememberAutoJumpPreference
 import me.rerere.rikkahub.ui.components.ui.rememberTaskSortPreferences
 import me.rerere.rikkahub.ui.components.ui.glassOverlayAlpha
 import me.rerere.rikkahub.ui.context.LocalSettings
+import me.rerere.rikkahub.ui.context.LocalToaster
+import me.rerere.ui.toast.ToastType
 import me.rerere.rikkahub.utils.JsonInstantPretty
 import org.koin.compose.koinInject
 import kotlin.uuid.Uuid
@@ -171,10 +177,32 @@ internal fun SubAgentTaskTree(
     val chatService: ChatService = koinInject()
     val settingsStore: SettingsStore = koinInject()
     val settings by settingsStore.settingsFlow.collectAsState()
+    val continuationGate: SubAgentContinuationGate = koinInject()
+    val continuationByParent by continuationGate.enabledByParent.collectAsState()
+    val toaster = LocalToaster.current
+    val continuationHint = stringResource(R.string.task_tree_continuation_hint)
+    val context = LocalContext.current
     val assistantNames = remember(settings.assistants) {
         settings.assistants.associate { it.id to it.name }
     }
     var tree by remember { mutableStateOf<TaskNode?>(null) }
+    val parentAssistant = remember(settings.assistants, tree) {
+        tree?.conversation?.let { settings.getAssistantOf(it) }
+    }
+    val continuationAvailable = parentAssistant?.allowSubAgentContinuation == true
+    val continuationEnabled = continuationAvailable && continuationByParent[conversationId] == true
+    LaunchedEffect(conversationId, continuationAvailable) {
+        if (continuationAvailable) {
+            val prefs = context.applicationContext.getSharedPreferences(
+                "task_list_controls",
+                android.content.Context.MODE_PRIVATE,
+            )
+            if (!prefs.getBoolean("task_tree_continuation_hint_seen", false)) {
+                toaster.show(continuationHint, type = ToastType.Info)
+                prefs.edit().putBoolean("task_tree_continuation_hint_seen", true).apply()
+            }
+        }
+    }
     // 主会话还在生成时随时可能派发新的子代理；它停了我们才有理由停轮询
     val generating by chatService.getGenerationJobStateFlow(conversationId).collectAsState(initial = null)
 
@@ -250,6 +278,20 @@ internal fun SubAgentTaskTree(
                 TaskListControlButtons(
                     enabled = flat.isNotEmpty(),
                     sortSelected = newestFirst,
+                    showContinuation = true,
+                    continuationAvailable = continuationAvailable,
+                    continuationEnabled = continuationEnabled,
+                    continuationDescription = stringResource(
+                        if (continuationEnabled) R.string.task_tree_continuation_on
+                        else R.string.task_tree_continuation_toggle
+                    ),
+                    onContinuationClick = {
+                        if (continuationAvailable) {
+                            continuationGate.setEnabled(conversationId, !continuationEnabled)
+                        } else {
+                            toaster.show(continuationHint, type = ToastType.Info)
+                        }
+                    },
                     sortDescription = stringResource(
                         if (newestFirst) R.string.task_tree_sort_newest else R.string.task_tree_sort_oldest
                     ),
@@ -427,6 +469,7 @@ private fun AgentRow(
                     state = conversation.subAgentState,
                     color = stateColor(conversation.subAgentState),
                     animate = animateStatusDot && conversation.parentConversationId != null,
+                    config = LocalSettings.current.displaySetting.taskRipple,
                 )
                 Spacer(Modifier.width(4.dp))
                 Text(
@@ -694,10 +737,25 @@ private fun rememberTaskDotAnimationsEnabled(): Boolean {
 }
 
 @Composable
-private fun AgentStatusDot(state: String?, color: Color, animate: Boolean) {
+internal fun AgentStatusDot(
+    state: String?,
+    color: Color,
+    animate: Boolean,
+    config: TaskRippleSetting,
+    availableDiameterDp: Float = 14f,
+) {
+    val running = state == SUB_AGENT_STATE_RUNNING
+    val coreDp = config.coreDp.takeIf { it.isFinite() }?.coerceIn(4f, 8f) ?: TaskRippleMath.defaultCoreDp
+    val outerDp = config.outerDp.takeIf { it.isFinite() }?.coerceIn(coreDp, 36f) ?: TaskRippleMath.defaultOuterDp
+    val cycle = config.cycleMillis.coerceIn(800, 3000)
+    val scale = TaskRippleMath.effectiveScale(config.scaleEnabled, config.scalePercent, outerDp, availableDiameterDp)
+    val runningColor = config.coreColorRgb?.let { Color(it or 0xff000000.toInt()) } ?: color
+    val waveColor = config.outerColorRgb?.let { Color(it or 0xff000000.toInt()) } ?: runningColor
+    var lastWaveColor by remember { mutableStateOf(waveColor) }
+    SideEffect { if (running) lastWaveColor = waveColor }
     val phase = remember { Animatable(0f) }
     val opacity = remember { Animatable(0f) }
-    LaunchedEffect(state, animate) {
+    LaunchedEffect(state, animate, cycle) {
         when {
             !animate -> opacity.snapTo(0f)
             state == SUB_AGENT_STATE_RUNNING -> {
@@ -710,7 +768,7 @@ private fun AgentStatusDot(state: String?, color: Color, animate: Boolean) {
                     }
                     opacity.snapTo(1f)
                     phase.snapTo(0f)
-                    phase.animateTo(1f, tween(1500, easing = LinearEasing))
+                    phase.animateTo(1f, tween(cycle, easing = LinearEasing))
                 }
             }
             state == SUB_AGENT_STATE_COMPLETED && ValueAnimator.areAnimatorsEnabled() ->
@@ -719,16 +777,17 @@ private fun AgentStatusDot(state: String?, color: Color, animate: Boolean) {
         }
     }
     Canvas(Modifier.size(6.dp)) {
-        val core = size.minDimension / 2f
-        if (animate && (state == SUB_AGENT_STATE_RUNNING || state == SUB_AGENT_STATE_COMPLETED)) {
-            // Preserve the EdgeInbox radius ratio, without growing the layout slot.
+        if (animate && (running || state == SUB_AGENT_STATE_COMPLETED)) {
             val t = phase.value
-            val alpha = (100f / 255f) * (1f - t) * opacity.value
+            val alpha = TaskRippleMath.outerAlpha(t, config.startAlpha, config.halfwayRetention, config.fadeEnd) * opacity.value
             if (alpha > 0f) {
-                drawCircle(color.copy(alpha = color.alpha * alpha), core * (1f + (.56f / .43f) * t))
+                val tint = if (running) waveColor else lastWaveColor
+                val radius = (TaskRippleMath.diameterAt(t, coreDp, outerDp, scale) / 2f).dp.toPx()
+                drawCircle(tint.copy(alpha = tint.alpha * alpha), radius)
             }
         }
-        drawCircle(color, core)
+        val centerDiameter = if (running) coreDp * scale else TaskRippleMath.defaultCoreDp
+        drawCircle(if (running) runningColor else color, (centerDiameter / 2f).dp.toPx())
     }
 }
 

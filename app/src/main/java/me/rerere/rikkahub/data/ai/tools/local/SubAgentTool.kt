@@ -68,6 +68,10 @@ internal fun buildSubAgentTool(
                         put("type", "string")
                         put("description", "The task for the sub-agent. Must be self-contained and independently executable.")
                     })
+                    put("resume_conversation_id", buildJsonObject {
+                        put("type", "string")
+                        put("description", "Optional existing child conversation UUID from this parent. Omit to start a new conversation. Continuation requires both user permissions and an idle child; refusal never creates a new conversation.")
+                    })
                     put("wait", buildJsonObject {
                         put("type", "boolean")
                         put("description", "Default false: return at once and let the result be delivered later. Set true to block this call until the sub-agent finishes its first round and return that result directly; use it only when you cannot continue without the result.")
@@ -86,7 +90,13 @@ internal fun buildSubAgentTool(
             val task = obj["task"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
             val wait = obj["wait"]?.jsonPrimitive?.booleanOrNull ?: false
             val timeoutSeconds = obj["timeout_seconds"]?.jsonPrimitive?.intOrNull
+            val resumeField = obj["resume_conversation_id"]
+            val resumeId = (resumeField as? kotlinx.serialization.json.JsonPrimitive)
+                ?.takeIf { it.isString }?.contentOrNull?.trim()
+                ?.let { runCatching { Uuid.parse(it) }.getOrNull() }
             val result = when {
+                resumeField != null && resumeId == null ->
+                    "Invalid resume_conversation_id. No task was dispatched."
                 target.isEmpty() -> "Missing required parameter: assistant."
                 task.isEmpty() -> "Missing required parameter: task."
                 // 和 runner 用同一套匹配规则，避免工具层先一步否掉一个其实能派发的目标
@@ -98,6 +108,7 @@ internal fun buildSubAgentTool(
                     task = task,
                     wait = wait,
                     timeoutSeconds = timeoutSeconds ?: DEFAULT_SUB_AGENT_WAIT_SECONDS,
+                    resumeConversationId = resumeId,
                 )
             }
             listOf(UIMessagePart.Text(result))

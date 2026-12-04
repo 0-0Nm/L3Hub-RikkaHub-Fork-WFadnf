@@ -2229,6 +2229,8 @@
 
   <string name="assistant_page_sub_agent">Set as sub-agent</string>
   <string name="assistant_page_sub_agent_desc">Other assistants can dispatch tasks to it via the dispatch_sub_agent tool. Sub-agents run in isolated conversations and do not share the current context</string>
+  <string name="assistant_page_sub_agent_continuation">Authorize continuing existing sub-agent conversations</string>
+  <string name="assistant_page_sub_agent_continuation_desc">A task-tree control can continue a finished child only after user authorization. Off by default.</string>
   <string name="assistant_page_local_tools_sub_agent_title">Dispatch sub-agents</string>
   <string name="assistant_page_local_tools_sub_agent_desc">Allow the AI to hand self-contained tasks to assistants marked as sub-agents and wait for their results</string>
   <string name="assistant_page_allowed_sub_agents">Allowed sub-agents</string>
@@ -2239,6 +2241,9 @@
   <string name="assistant_page_allowed_sub_agents_dialog_desc">Pick the sub-agents this assistant may dispatch to. Leave all unchecked to allow every sub-agent.</string>
   <string name="chat_task_tree_button">Task tree</string>
   <string name="task_tree_title">Task tree</string>
+  <string name="task_tree_continuation_toggle">Allow this parent session to continue a child</string>
+  <string name="task_tree_continuation_on">Child continuation is allowed for this parent session</string>
+  <string name="task_tree_continuation_hint">This icon only changes continuation for the current parent session; user authorization is required.</string>
   <string name="task_tree_sort_oldest">Oldest first; switch to newest first</string>
   <string name="task_tree_sort_newest">Newest first; switch to oldest first</string>
   <string name="todo_sort_original">Original order; move active tasks first</string>

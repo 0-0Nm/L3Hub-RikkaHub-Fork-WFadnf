@@ -275,7 +275,22 @@ enum class MiuixPalette {
 }
 
 @Serializable
+data class TaskRippleSetting(
+    val coreColorRgb: Int? = null,
+    val outerColorRgb: Int? = null,
+    val coreDp: Float = 6f,
+    val outerDp: Float = 6f * (1f + 0.56f / 0.43f),
+    val cycleMillis: Int = 1500,
+    val startAlpha: Float = 100f / 255f,
+    val halfwayRetention: Float = 0.5f,
+    val fadeEnd: Float = 1f,
+    val scaleEnabled: Boolean = false,
+    val scalePercent: Int = 100,
+)
+
+@Serializable
 data class DisplaySetting(
+    val taskRipple: TaskRippleSetting = TaskRippleSetting(),
     val userAvatar: Avatar = Avatar.Dummy,
     val userNickname: String = "",
     val showUserAvatar: Boolean = true,

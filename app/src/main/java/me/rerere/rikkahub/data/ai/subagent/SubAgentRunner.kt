@@ -2,6 +2,8 @@ package me.rerere.rikkahub.data.ai.subagent
 
 import android.util.Log
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.ui.UIMessagePart
@@ -60,13 +62,31 @@ class SubAgentRunner(
     private val conversationRepository: ConversationRepository,
     private val chatServiceProvider: () -> ChatService,
     private val subAgentWaits: SubAgentWaits,
+    private val continuationGate: SubAgentContinuationGate,
 ) {
+    private val dispatchLocks = mutableMapOf<Uuid, Mutex>()
+
+    private fun lockFor(parentConversationId: Uuid): Mutex = synchronized(dispatchLocks) {
+        dispatchLocks.getOrPut(parentConversationId) { Mutex() }
+    }
     suspend fun dispatch(
         parentConversationId: Uuid,
         target: String,
         task: String,
         wait: Boolean = false,
         timeoutSeconds: Int = DEFAULT_SUB_AGENT_WAIT_SECONDS,
+        resumeConversationId: Uuid? = null,
+    ): String = lockFor(parentConversationId).withLock {
+        dispatchLocked(parentConversationId, target, task, wait, timeoutSeconds, resumeConversationId)
+    }
+
+    private suspend fun dispatchLocked(
+        parentConversationId: Uuid,
+        target: String,
+        task: String,
+        wait: Boolean,
+        timeoutSeconds: Int,
+        resumeConversationId: Uuid?,
     ): String {
         val settings = settingsStore.awaitLoaded()
         val parent = conversationRepository.getConversationById(parentConversationId)
@@ -90,6 +110,19 @@ class SubAgentRunner(
         val depth = depthOf(parentConversationId)
         if (depth >= MAX_DEPTH) {
             return "Sub-agent nesting is limited to three generations (main -> child -> grandchild), and this conversation is already the deepest one. Finish the task here instead of dispatching it again."
+        }
+
+        if (resumeConversationId != null) {
+            return resumeExistingChild(
+                settings = settings,
+                parent = parent,
+                dispatcher = dispatcher,
+                candidate = candidate,
+                childConversationId = resumeConversationId,
+                task = task,
+                wait = wait,
+                timeoutSeconds = timeoutSeconds,
+            )
         }
 
         val child = Conversation(
@@ -152,6 +185,90 @@ class SubAgentRunner(
         // 落地的那一份留在队里当兜底；父回合在这之后被掐断时认领会撤回，照常当通知补投。
         // 这里只负责把正文交回去
         return received
+    }
+
+    private suspend fun resumeExistingChild(
+        settings: me.rerere.rikkahub.data.datastore.Settings,
+        parent: Conversation,
+        dispatcher: Assistant,
+        candidate: Assistant,
+        childConversationId: Uuid,
+        task: String,
+        wait: Boolean,
+        timeoutSeconds: Int,
+    ): String {
+        if (!dispatcher.mayContinueSubAgent()) {
+            return "Continuing an existing sub-agent conversation is not authorized for the parent assistant."
+        }
+        if (!continuationGate.isEnabled(parent.id)) {
+            return "Continuing an existing sub-agent conversation is not enabled for this parent conversation."
+        }
+        val child = conversationRepository.getConversationById(childConversationId)
+            ?: return "Sub-agent conversation $childConversationId no longer exists, so it cannot be continued."
+        if (child.parentConversationId != parent.id) {
+            return "Conversation $childConversationId does not belong to this parent conversation, so it cannot be continued."
+        }
+        if (child.assistantId != candidate.id) {
+            return "Conversation $childConversationId belongs to a different sub-agent than the selected target."
+        }
+        when (child.subAgentState) {
+            SUB_AGENT_STATE_RUNNING -> return "Sub-agent conversation $childConversationId is already running; it was not overwritten."
+            SUB_AGENT_STATE_WAITING_APPROVAL -> return "Sub-agent conversation $childConversationId is waiting for approval; it was not overwritten."
+            SUB_AGENT_STATE_COMPLETED, SUB_AGENT_STATE_FAILED, SUB_AGENT_STATE_STOPPED -> Unit
+            else -> return "Sub-agent conversation $childConversationId is not in a resumable terminal state."
+        }
+
+        val chatService = chatServiceProvider()
+        var registeredWaiter: kotlinx.coroutines.CompletableDeferred<String>? = null
+        try {
+            val accepted = chatService.sendSubAgentContinuationIfIdle(
+                parentId = parent.id,
+                childId = child.id,
+                assistantId = child.assistantId,
+                content = listOf(UIMessagePart.Text(task)),
+                isStillAllowed = {
+                    val latest = settingsStore.settingsFlow.value
+                    val currentDispatcher = latest.getAssistantOf(parent)
+                    currentDispatcher.id == dispatcher.id && currentDispatcher.mayContinueSubAgent() &&
+                        continuationGate.isEnabled(parent.id) &&
+                        dispatchableSubAgents(currentDispatcher, latest.assistants).any { it.id == child.assistantId }
+                },
+                prepareWaiter = {
+                    if (wait) {
+                        registeredWaiter = subAgentWaits.register(child.id)
+                        registeredWaiter != null
+                    } else {
+                        !subAgentWaits.hasWaiter(child.id)
+                    }
+                },
+            )
+            if (!accepted) {
+                registeredWaiter?.let { subAgentWaits.unregister(child.id, it) }
+                return "Continuation was not accepted: the child is busy, has an older pending receipt or waiter, or permission changed. No new conversation was created."
+            }
+        } catch (e: CancellationException) {
+            registeredWaiter?.let { subAgentWaits.unregister(child.id, it) }
+            throw e
+        } catch (e: Exception) {
+            registeredWaiter?.let { subAgentWaits.unregister(child.id, it) }
+            return "Could not continue sub-agent conversation $childConversationId. Check its state before retrying."
+        }
+        val waiter = registeredWaiter
+
+        if (waiter == null) {
+            return "Continued sub-agent conversation ${child.id} in the same parent; the new round has its own result receipt."
+        }
+        val timeout = waitTimeout(timeoutSeconds)
+        val result = try {
+            withTimeoutOrNull(timeout) { waiter.await() }
+        } catch (e: CancellationException) {
+            subAgentWaits.unregister(child.id, waiter)
+            throw e
+        }
+        val received = result ?: if (waiter.isCompleted && !waiter.isCancelled) waiter.await() else null
+        if (received != null) return received
+        subAgentWaits.unregister(child.id, waiter)
+        return "Sub-agent conversation ${child.id} is still running after ${timeout.inWholeSeconds} seconds; its new-round receipt will be delivered separately."
     }
 
     /**

@@ -1,0 +1,21 @@
+<resources>
+    <string name="task_ripple_title">任务树涟漪</string>
+    <string name="task_ripple_back">返回</string>
+    <string name="task_ripple_reset">恢复默认</string>
+    <string name="task_ripple_preview">实时预览</string>
+    <string name="task_ripple_motion_off">动画已暂停</string>
+    <string name="task_ripple_appearance">颜色与尺寸</string>
+    <string name="task_ripple_core_color">中心点颜色</string>
+    <string name="task_ripple_outer_color">外圈颜色</string>
+    <string name="task_ripple_theme">跟随主题</string>
+    <string name="task_ripple_core_link">跟随中心点</string>
+    <string name="task_ripple_core_size">中心点直径</string>
+    <string name="task_ripple_outer_size">外圈最大直径</string>
+    <string name="task_ripple_scale">整体等比缩放</string>
+    <string name="task_ripple_animation">时长与淡出</string>
+    <string name="task_ripple_cycle">每轮时长</string>
+    <string name="task_ripple_alpha">起始不透明度</string>
+    <string name="task_ripple_half">半程保留量</string>
+    <string name="task_ripple_end">淡尽位置</string>
+    <string name="task_ripple_apply">应用色值</string>
+</resources>
