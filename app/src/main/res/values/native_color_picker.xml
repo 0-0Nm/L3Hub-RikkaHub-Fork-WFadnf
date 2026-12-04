@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="native_color_picker_presets">Presets</string>
+    <string name="native_color_picker_cancel">Cancel</string>
+    <string name="native_color_picker_apply">Apply</string>
+</resources>

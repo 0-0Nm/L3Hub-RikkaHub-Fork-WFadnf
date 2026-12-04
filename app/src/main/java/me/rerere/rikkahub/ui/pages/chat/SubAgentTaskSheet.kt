@@ -787,7 +787,13 @@ internal fun AgentStatusDot(
             }
         }
         val centerDiameter = if (running) coreDp * scale else TaskRippleMath.defaultCoreDp
-        drawCircle(if (running) runningColor else color, (centerDiameter / 2f).dp.toPx())
+        val terminalRgb = when (state) {
+            SUB_AGENT_STATE_COMPLETED -> config.completedColorRgb
+            SUB_AGENT_STATE_FAILED -> config.failedColorRgb
+            else -> null
+        }
+        val dotColor = if (running) runningColor else terminalRgb?.let { Color(it or 0xff000000.toInt()) } ?: color
+        drawCircle(dotColor, (centerDiameter / 2f).dp.toPx())
     }
 }
 

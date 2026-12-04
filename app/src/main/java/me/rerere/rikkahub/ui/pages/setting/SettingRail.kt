@@ -104,6 +104,7 @@ internal fun Screen.settingSection(): SettingSection? = when (this) {
     is Screen.SettingPreferencesNotification,
     is Screen.SettingPreferencesGeneral,
     is Screen.SettingPreferencesUI,
+    is Screen.SettingTaskRipple,
     is Screen.SettingPreferencesNetwork,
     is Screen.SettingTheme,
     is Screen.SettingPalette -> SettingSection.Preferences

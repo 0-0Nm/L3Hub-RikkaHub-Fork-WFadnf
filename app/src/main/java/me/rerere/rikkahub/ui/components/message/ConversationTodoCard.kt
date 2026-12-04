@@ -21,9 +21,6 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.IconButton
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -49,6 +46,7 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -58,6 +56,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Add01
+import me.rerere.hugeicons.stroke.ArrowDown01
+import me.rerere.hugeicons.stroke.ArrowRight01
 import me.rerere.hugeicons.stroke.Cancel01
 import me.rerere.hugeicons.stroke.Delete02
 import me.rerere.hugeicons.stroke.Zap
@@ -271,15 +271,15 @@ internal fun ConversationTodoCard(
                                 val key = parentId ?: "legacy:$index"
                                 val addChild: @Composable () -> Unit = {
                                     if (editable && item.parentId == null) {
-                                        IconButton(
+                                        SmallIconAction(
+                                            icon = HugeIcons.Add01,
+                                            contentDescription = stringResource(R.string.todo_tree_add_child),
                                             enabled = todos.size < MAX_TODO_ITEMS,
                                             onClick = {
                                                 addingChildFor = key
                                                 if (parentId != null) expandedParents = expandedParents + parentId
                                             },
-                                        ) {
-                                            Icon(HugeIcons.Add01, stringResource(R.string.todo_tree_add_child), Modifier.size(16.dp))
-                                        }
+                                        )
                                     }
                                 }
                                 if (children.isNotEmpty() && parentId != null) {
@@ -288,14 +288,20 @@ internal fun ConversationTodoCard(
                                         if (showChildren) R.string.todo_tree_collapse else R.string.todo_tree_expand,
                                         item.content,
                                     )
-                                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                                        Text(item.content, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall,
-                                            maxLines = 2, overflow = TextOverflow.Ellipsis)
-                                        IconButton(onClick = {
-                                            expandedParents = if (showChildren) expandedParents - parentId else expandedParents + parentId
-                                            if (showChildren && addingChildFor == key) addingChildFor = null
-                                        }, modifier = Modifier.semantics { contentDescription = toggleLabel }) {
-                                            Text(if (showChildren) "▾" else "▸")
+                                    Row(Modifier.fillMaxWidth().heightIn(min = 28.dp).testTag("todo_row_$parentId"),
+                                        verticalAlignment = Alignment.CenterVertically) {
+                                        Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
+                                            Text(item.content, Modifier.weight(1f, fill = false).padding(vertical = 3.dp),
+                                                style = MaterialTheme.typography.bodySmall, maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis)
+                                            SmallIconAction(
+                                                icon = if (showChildren) HugeIcons.ArrowDown01 else HugeIcons.ArrowRight01,
+                                                contentDescription = toggleLabel,
+                                                onClick = {
+                                                    expandedParents = if (showChildren) expandedParents - parentId else expandedParents + parentId
+                                                    if (showChildren && addingChildFor == key) addingChildFor = null
+                                                },
+                                            )
                                         }
                                         Text(stringResource(R.string.todo_tree_progress, progress.completed, progress.total),
                                             style = MaterialTheme.typography.labelSmall)
@@ -515,7 +521,9 @@ private fun TodoRow(
     val cancelled = item.status == TodoStatus.CANCELLED
     Row(
         verticalAlignment = Alignment.CenterVertically,
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier.fillMaxWidth().heightIn(min = 28.dp).then(
+            item.id?.let { Modifier.testTag("todo_row_$it") } ?: Modifier
+        ),
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,

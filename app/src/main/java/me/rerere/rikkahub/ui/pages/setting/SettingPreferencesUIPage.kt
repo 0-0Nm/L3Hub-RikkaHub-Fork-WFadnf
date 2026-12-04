@@ -3,7 +3,6 @@ package me.rerere.rikkahub.ui.pages.setting
 import android.content.Context
 import android.graphics.Typeface
 import android.net.Uri
-import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
@@ -36,7 +35,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -58,6 +56,8 @@ import me.rerere.hugeicons.stroke.ArrowUp02
 import me.rerere.hugeicons.stroke.Delete02
 import me.rerere.hugeicons.stroke.FileImport
 import me.rerere.rikkahub.R
+import me.rerere.rikkahub.Screen
+import me.rerere.rikkahub.ui.context.LocalNavController
 import me.rerere.rikkahub.data.datastore.AnimationSpeed
 import me.rerere.rikkahub.data.datastore.ChatFontFamily
 import me.rerere.rikkahub.data.datastore.ContextMeterStyle
@@ -103,21 +103,7 @@ fun SettingPreferencesUIPage(embedded: Boolean = false, vm: SettingVM = koinView
         vm.updateSettings { it.copy(displaySetting = setting) }
     }
 
-    var showTaskRipple by rememberSaveable { mutableStateOf(false) }
-    if (showTaskRipple) {
-        BackHandler { showTaskRipple = false }
-        TaskRipplePreferences(
-            settings = displaySetting.taskRipple,
-            reduceMotion = displaySetting.disableAnimations,
-            embedded = embedded,
-            onBack = { showTaskRipple = false },
-            onChange = { value ->
-                displaySetting = displaySetting.copy(taskRipple = value)
-                vm.updateSettings { current -> current.copy(displaySetting = current.displaySetting.copy(taskRipple = value)) }
-            },
-        )
-        return
-    }
+    val navController = LocalNavController.current
 
     // 自定义字体回退链：优先用列表；旧配置只有单字体时退化为单元素列表
     val customFontPaths = if (displaySetting.chatCustomFontPaths.isNotEmpty()) {
@@ -178,6 +164,11 @@ fun SettingPreferencesUIPage(embedded: Boolean = false, vm: SettingVM = koinView
                 .padding(vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
+            CardGroup {
+                item(onClick = { navController.navigate(Screen.SettingTaskRipple) }) {
+                    Text(stringResource(R.string.task_ripple_title))
+                }
+            }
             // 屏幕方向：点一下从四个模式里选
             var showDisplayModeDialog by remember { mutableStateOf(false) }
             CardGroup {
@@ -400,9 +391,6 @@ fun SettingPreferencesUIPage(embedded: Boolean = false, vm: SettingVM = koinView
                             onValueChange = { updateDisplaySetting(displaySetting.copy(chatTopBarIdleSeconds = it)) },
                             valueRange = 1..60, suffix = "s")
                     }
-                }
-                item(onClick = { showTaskRipple = true }) {
-                    Text(stringResource(R.string.task_ripple_title))
                 }
                 // 关掉动效以后这一项没有意义，直接收起来
                 if (!displaySetting.disableAnimations) {

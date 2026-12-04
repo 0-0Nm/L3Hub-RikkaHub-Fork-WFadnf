@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="native_color_picker_presets">预设</string>
+    <string name="native_color_picker_cancel">取消</string>
+    <string name="native_color_picker_apply">应用</string>
+</resources>

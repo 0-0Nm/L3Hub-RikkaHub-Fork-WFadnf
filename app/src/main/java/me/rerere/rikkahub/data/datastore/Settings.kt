@@ -278,6 +278,8 @@ enum class MiuixPalette {
 data class TaskRippleSetting(
     val coreColorRgb: Int? = null,
     val outerColorRgb: Int? = null,
+    val completedColorRgb: Int? = null,
+    val failedColorRgb: Int? = null,
     val coreDp: Float = 6f,
     val outerDp: Float = 6f * (1f + 0.56f / 0.43f),
     val cycleMillis: Int = 1500,
