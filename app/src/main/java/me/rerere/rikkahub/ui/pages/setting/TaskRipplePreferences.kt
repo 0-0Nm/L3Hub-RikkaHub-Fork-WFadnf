@@ -21,12 +21,17 @@ import kotlin.math.roundToInt
 internal fun TaskRipplePreferences(
     settings: TaskRippleSetting,
     reduceMotion: Boolean,
+    embedded: Boolean,
     onBack: () -> Unit,
     onChange: (TaskRippleSetting) -> Unit,
 ) {
     var reset by remember { mutableStateOf(false) }
     val motion = !reduceMotion && ValueAnimator.areAnimatorsEnabled()
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
+    // An embedded item is already measured by the preferences LazyColumn.
+    // Give it ordinary content; only the standalone viewport owns its scroll.
+    val page = if (embedded) Modifier.fillMaxWidth()
+        else Modifier.fillMaxSize().verticalScroll(rememberScrollState())
+    Column(page.padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             TextButton(onClick = onBack) { Text(stringResource(R.string.task_ripple_back)) }

@@ -21,7 +21,9 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.TextButton
+import androidx.compose.material3.IconButton
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -266,20 +268,38 @@ internal fun ConversationTodoCard(
                                 val parentId = item.id
                                 val children = childrenByParent[parentId].orEmpty()
                                 val showChildren = parentId != null && parentId in expandedParents
-                                if (children.isNotEmpty() && parentId != null) {
-                                    val progress = todos.childProgress(parentId)
-                                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                                        TextButton(
-                                            modifier = Modifier.weight(1f),
+                                val key = parentId ?: "legacy:$index"
+                                val addChild: @Composable () -> Unit = {
+                                    if (editable && item.parentId == null) {
+                                        IconButton(
+                                            enabled = todos.size < MAX_TODO_ITEMS,
                                             onClick = {
-                                                expandedParents = if (showChildren) expandedParents - parentId else expandedParents + parentId
-                                                if (showChildren && addingChildFor == parentId) addingChildFor = null
+                                                addingChildFor = key
+                                                if (parentId != null) expandedParents = expandedParents + parentId
                                             },
                                         ) {
-                                            Text(stringResource(if (showChildren) R.string.todo_tree_collapse else R.string.todo_tree_expand, item.content))
+                                            Icon(HugeIcons.Add01, stringResource(R.string.todo_tree_add_child), Modifier.size(16.dp))
+                                        }
+                                    }
+                                }
+                                if (children.isNotEmpty() && parentId != null) {
+                                    val progress = todos.childProgress(parentId)
+                                    val toggleLabel = stringResource(
+                                        if (showChildren) R.string.todo_tree_collapse else R.string.todo_tree_expand,
+                                        item.content,
+                                    )
+                                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                        Text(item.content, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall,
+                                            maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                        IconButton(onClick = {
+                                            expandedParents = if (showChildren) expandedParents - parentId else expandedParents + parentId
+                                            if (showChildren && addingChildFor == key) addingChildFor = null
+                                        }, modifier = Modifier.semantics { contentDescription = toggleLabel }) {
+                                            Text(if (showChildren) "▾" else "▸")
                                         }
                                         Text(stringResource(R.string.todo_tree_progress, progress.completed, progress.total),
                                             style = MaterialTheme.typography.labelSmall)
+                                        addChild()
                                     }
                                     if (showChildren) children.forEach { childIndex ->
                                         Box(Modifier.padding(start = 16.dp)) {
@@ -297,16 +317,12 @@ internal fun ConversationTodoCard(
                                         onToggle = { onTodosChange?.invoke(todos.toggleTodoCompletedAt(index)) },
                                         onSetStatus = { onTodosChange?.invoke(todos.setTodoStatusAt(index, it)) },
                                         onRemove = { onTodosChange?.invoke(todos.removeTodoAt(index)) },
+                                        trailing = addChild,
                                     )
                                 }
-                                if (editable && item.parentId == null && (children.isEmpty() || showChildren)) {
-                                    val isAdding = addingChildFor == (parentId ?: "legacy:$index")
-                                    Column(Modifier.padding(start = 16.dp)) {
-                                        if (!isAdding) TextButton(
-                                            onClick = { addingChildFor = parentId ?: "legacy:$index" },
-                                            enabled = todos.size < MAX_TODO_ITEMS,
-                                        ) { Text(stringResource(R.string.todo_tree_add_child)) }
-                                        else TodoAddRow(
+                                if (editable && item.parentId == null && addingChildFor == key) {
+                                    Box(Modifier.padding(start = 16.dp)) {
+                                        TodoAddRow(
                                             adding = true,
                                             onAddingChange = { if (!it) addingChildFor = null },
                                             full = todos.size >= MAX_TODO_ITEMS,
@@ -492,6 +508,7 @@ private fun TodoRow(
     onToggle: () -> Unit,
     onSetStatus: (TodoStatus) -> Unit,
     onRemove: () -> Unit,
+    trailing: @Composable () -> Unit = {},
 ) {
     val done = item.status == TodoStatus.COMPLETED
     val running = item.status == TodoStatus.IN_PROGRESS
@@ -546,6 +563,7 @@ private fun TodoRow(
                 modifier = Modifier.weight(1f),
             )
         }
+        trailing()
         if (editable) {
             TodoRowMenu(status = item.status, onSetStatus = onSetStatus, onRemove = onRemove)
         }

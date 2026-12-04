@@ -290,6 +290,8 @@ data class TaskRippleSetting(
 
 @Serializable
 data class DisplaySetting(
+    val chatTopBarMode: String = "scroll",
+    val chatTopBarIdleSeconds: Int = 3,
     val taskRipple: TaskRippleSetting = TaskRippleSetting(),
     val userAvatar: Avatar = Avatar.Dummy,
     val userNickname: String = "",

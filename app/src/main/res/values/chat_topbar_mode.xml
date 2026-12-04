@@ -1,0 +1,7 @@
+<resources>
+<string name="chat_topbar_mode_title">Chat top bar</string>
+<string name="chat_topbar_mode_scroll">Hide on swipe down, show on swipe up</string>
+<string name="chat_topbar_mode_timer">Hide after idle; drag menu right to show</string>
+<string name="chat_topbar_mode_always">Always show</string>
+<string name="chat_topbar_idle_seconds">Idle time: %1$d seconds</string>
+</resources>

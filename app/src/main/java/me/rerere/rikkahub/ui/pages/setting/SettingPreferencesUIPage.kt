@@ -109,6 +109,7 @@ fun SettingPreferencesUIPage(embedded: Boolean = false, vm: SettingVM = koinView
         TaskRipplePreferences(
             settings = displaySetting.taskRipple,
             reduceMotion = displaySetting.disableAnimations,
+            embedded = embedded,
             onBack = { showTaskRipple = false },
             onChange = { value ->
                 displaySetting = displaySetting.copy(taskRipple = value)
@@ -381,6 +382,25 @@ fun SettingPreferencesUIPage(embedded: Boolean = false, vm: SettingVM = koinView
                     supportingContent = { Text(stringResource(R.string.setting_display_page_disable_animations_desc)) },
                     headlineContent = { Text(stringResource(R.string.setting_display_page_disable_animations_title)) },
                 )
+                item { Text(stringResource(R.string.chat_topbar_mode_title)) }
+                listOf(
+                    "scroll" to R.string.chat_topbar_mode_scroll,
+                    "timer" to R.string.chat_topbar_mode_timer,
+                    "always" to R.string.chat_topbar_mode_always,
+                ).forEach { (mode, label) ->
+                    item(
+                        onClick = { updateDisplaySetting(displaySetting.copy(chatTopBarMode = mode)) },
+                        trailingContent = { RadioButton(selected = displaySetting.chatTopBarMode == mode, onClick = null) },
+                    ) { Text(stringResource(label)) }
+                }
+                if (displaySetting.chatTopBarMode == "timer") {
+                    item { Text(stringResource(R.string.chat_topbar_idle_seconds, displaySetting.chatTopBarIdleSeconds)) }
+                    item {
+                        NumberSlider(value = displaySetting.chatTopBarIdleSeconds.coerceIn(1, 60),
+                            onValueChange = { updateDisplaySetting(displaySetting.copy(chatTopBarIdleSeconds = it)) },
+                            valueRange = 1..60, suffix = "s")
+                    }
+                }
                 item(onClick = { showTaskRipple = true }) {
                     Text(stringResource(R.string.task_ripple_title))
                 }

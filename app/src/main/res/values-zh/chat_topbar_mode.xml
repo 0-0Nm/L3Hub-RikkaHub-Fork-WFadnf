@@ -1,0 +1,7 @@
+<resources>
+<string name="chat_topbar_mode_title">聊天顶栏</string>
+<string name="chat_topbar_mode_scroll">随滑动收起／展开</string>
+<string name="chat_topbar_mode_timer">定时收起，按住菜单右滑展开</string>
+<string name="chat_topbar_mode_always">始终显示</string>
+<string name="chat_topbar_idle_seconds">闲置时间：%1$d 秒</string>
+</resources>
