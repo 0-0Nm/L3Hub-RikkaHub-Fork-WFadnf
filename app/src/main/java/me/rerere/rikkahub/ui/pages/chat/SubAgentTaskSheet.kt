@@ -80,6 +80,7 @@ import me.rerere.rikkahub.data.ai.subagent.SubAgentContinuationGate
 import me.rerere.rikkahub.data.ai.subagent.SUB_AGENT_STATE_COMPLETED
 import me.rerere.rikkahub.data.ai.subagent.SUB_AGENT_STATE_FAILED
 import me.rerere.rikkahub.data.ai.subagent.SUB_AGENT_STATE_RUNNING
+import me.rerere.rikkahub.data.ai.subagent.SUB_AGENT_STATE_STOPPED
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.datastore.TaskRippleSetting
 import me.rerere.rikkahub.data.model.Conversation
@@ -470,6 +471,7 @@ private fun AgentRow(
                     color = stateColor(conversation.subAgentState),
                     animate = animateStatusDot && conversation.parentConversationId != null,
                     config = LocalSettings.current.displaySetting.taskRipple,
+                    isRoot = conversation.parentConversationId == null,
                 )
                 Spacer(Modifier.width(4.dp))
                 Text(
@@ -743,6 +745,7 @@ internal fun AgentStatusDot(
     animate: Boolean,
     config: TaskRippleSetting,
     availableDiameterDp: Float = 14f,
+    isRoot: Boolean = false,
 ) {
     val running = state == SUB_AGENT_STATE_RUNNING
     val coreDp = config.coreDp.takeIf { it.isFinite() }?.coerceIn(4f, 8f) ?: TaskRippleMath.defaultCoreDp
@@ -787,7 +790,8 @@ internal fun AgentStatusDot(
             }
         }
         val centerDiameter = if (running) coreDp * scale else TaskRippleMath.defaultCoreDp
-        val terminalRgb = when (state) {
+        val terminalRgb = if (isRoot) config.rootColorRgb else when (state) {
+            SUB_AGENT_STATE_STOPPED -> config.stoppedColorRgb
             SUB_AGENT_STATE_COMPLETED -> config.completedColorRgb
             SUB_AGENT_STATE_FAILED -> config.failedColorRgb
             else -> null

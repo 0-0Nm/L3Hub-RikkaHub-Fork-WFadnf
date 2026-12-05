@@ -1220,7 +1220,7 @@ private fun ChatPageContent(
                 // One joined background is drawn over the body and behind the transparent
                 // top-bar buttons. The pill's measured bounds own both position and right edge.
                 val anchor = planAnchor
-                if (attachPlan && anchor != null) {
+                if (attachPlan && (topBarCollapsed || anchor != null)) {
                     val density = LocalDensity.current
                     CurrentPlanOverlay(
                         todos = conversation.todos,
@@ -1228,14 +1228,15 @@ private fun ChatPageContent(
                         onTodosChange = vm::updateTodos,
                         onUpdateAssistant = vm::updateAssistant,
                         sessionKey = conversation.id.toString(),
-                        anchorWidth = with(density) { anchor.width.toDp() },
-                        anchorHeight = with(density) { anchor.height.toDp() },
+                        anchorWidth = with(density) { if (topBarCollapsed) 0.dp else (anchor?.width ?: 0f).toDp() },
+                        anchorHeight = with(density) { if (topBarCollapsed) 0.dp else (anchor?.height ?: 0f).toDp() },
                         settings = setting,
                         hazeState = backgroundHazeState,
                         modifier = Modifier
                             .align(AbsoluteAlignment.TopLeft)
-                            .width(with(density) { (anchor.right - planHostOrigin.x).coerceAtLeast(0f).toDp() })
-                            .offset { IntOffset(0, (anchor.top - planHostOrigin.y).roundToInt()) },
+                            .then(if (topBarCollapsed) Modifier.fillMaxWidth().padding(end = adaptiveHorizontalPaddingValue(8.dp))
+                                else Modifier.width(with(density) { ((anchor?.right ?: 0f) - planHostOrigin.x).coerceAtLeast(0f).toDp() }))
+                            .offset { IntOffset(0, anchor?.let { (it.top - planHostOrigin.y).roundToInt() } ?: with(density) { innerPadding.calculateTopPadding().roundToPx() }) },
                     )
                 }
                 // 详情浮层盖在聊天内容上方：不占 Scaffold 的布局，展开和收起都不会推挤聊天区。

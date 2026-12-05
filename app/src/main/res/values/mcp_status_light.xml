@@ -1,0 +1,11 @@
+<resources>
+    <string name="mcp_status_light_appearance_title">Status light appearance</string>
+    <string name="mcp_status_light_appearance_desc">Customize the connected MCP indicator. Other connection states keep their existing visuals.</string>
+    <string name="mcp_status_light_appearance_preview">Connected preview</string>
+    <string name="mcp_status_light_appearance_color">Ripple color · %1$s</string>
+    <string name="mcp_status_light_appearance_color_title">Ripple color</string>
+    <string name="mcp_status_light_appearance_follow_theme">Follow native connected color</string>
+    <string name="mcp_status_light_appearance_range">Ripple range</string>
+    <string name="mcp_status_light_appearance_intensity">Ripple intensity</string>
+    <string name="mcp_status_light_appearance_cycle">Ripple period</string>
+</resources>

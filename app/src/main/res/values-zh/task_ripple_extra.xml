@@ -1,0 +1,4 @@
+<resources>
+    <string name="task_ripple_root_color">主智能体状态点</string>
+    <string name="task_ripple_stopped_color">手动停止状态点</string>
+</resources>

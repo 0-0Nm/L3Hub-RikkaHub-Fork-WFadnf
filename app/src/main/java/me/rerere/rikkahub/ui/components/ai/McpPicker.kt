@@ -51,6 +51,7 @@ import me.rerere.rikkahub.data.ai.mcp.McpStatus
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.ui.components.ui.Tag
 import me.rerere.rikkahub.ui.components.ui.TagType
+import me.rerere.rikkahub.ui.context.LocalSettings
 import me.rerere.rikkahub.ui.terminal.IconButton
 import me.rerere.rikkahub.ui.terminal.Switch
 import me.rerere.ui.components.ToggleSurface
@@ -290,7 +291,10 @@ fun McpPicker(
                 shapes = ListItemDefaults.segmentedShapes(index = index, count = enabledServers.size),
                 colors = colors,
                 leadingContent = {
-                    McpStatusLight(status = status)
+                    McpStatusLight(
+                        status = status,
+                        appearance = LocalSettings.current.displaySetting.mcpStatusLightAppearance,
+                    )
                 },
                 // ListItem 测量时会读 supporting 的基线判断是否多行，这里放多子节点布局会在测量中提前放置子节点，
                 // 触发 Compose UI 1.12 的 "LayoutNode not found in RectList" 崩溃 (#2179)，所以只放单个 Text

@@ -246,7 +246,7 @@ private data class JoinedPlanShape(
         val right = size.width
         val pillRadius = if (squarePill) 0f else minOf(pillHeight / 2f, pillWidth / 2f)
         val pill = Path().apply {
-            addRoundRect(RoundRect(Rect(right - pillWidth, 0f, right, pillHeight),
+            if (pillWidth > 0f && pillHeight > 0f) addRoundRect(RoundRect(Rect(right - pillWidth, 0f, right, pillHeight),
                 CornerRadius(pillRadius, pillRadius)))
         }
         // Starting at the pill centre (not its curved bottom) removes the triangular hole.
@@ -257,11 +257,13 @@ private data class JoinedPlanShape(
             addRoundRect(RoundRect(
                 left = right - headerSize.width, top = pillHeight / 2f,
                 right = right, bottom = headerBottom,
+                topLeftCornerRadius = CornerRadius(if (pillHeight == 0f) minOf(radius, headerSize.height / 2f) else 0f),
+                topRightCornerRadius = CornerRadius(if (pillHeight == 0f) minOf(radius, headerSize.height / 2f) else 0f),
                 bottomLeftCornerRadius = CornerRadius(headerRadius, headerRadius),
                 bottomRightCornerRadius = CornerRadius(headerRadius, headerRadius),
             ))
         }
-        var joined = Path.combine(PathOperation.Union, pill, tail)
+        var joined = if (pillHeight == 0f) tail else Path.combine(PathOperation.Union, pill, tail)
         if (hasPanel) {
             val panelRadius = minOf(radius, (size.height - headerBottom) / 2f)
             val panel = Path().apply {

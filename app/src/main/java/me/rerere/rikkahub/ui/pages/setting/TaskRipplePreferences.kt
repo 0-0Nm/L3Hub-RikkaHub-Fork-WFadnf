@@ -20,6 +20,7 @@ import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.ai.subagent.SUB_AGENT_STATE_COMPLETED
 import me.rerere.rikkahub.data.ai.subagent.SUB_AGENT_STATE_FAILED
 import me.rerere.rikkahub.data.ai.subagent.SUB_AGENT_STATE_RUNNING
+import me.rerere.rikkahub.data.ai.subagent.SUB_AGENT_STATE_STOPPED
 import me.rerere.rikkahub.data.datastore.TaskRippleSetting
 import me.rerere.rikkahub.ui.pages.chat.AgentStatusDot
 import kotlin.math.roundToInt
@@ -30,7 +31,7 @@ internal fun TaskRippleSettingsPage(vm: SettingVM = koinViewModel()) {
     val saved by vm.settings.collectAsStateWithLifecycle()
     var settings by remember { mutableStateOf(saved.displaySetting.taskRipple) }
     var reset by remember { mutableStateOf(false) }
-    var previewState by remember { mutableStateOf(SUB_AGENT_STATE_RUNNING) }
+    var previewState by remember { mutableStateOf<String?>(SUB_AGENT_STATE_RUNNING) }
     val motion = !saved.displaySetting.disableAnimations && ValueAnimator.areAnimatorsEnabled()
     val onChange: (TaskRippleSetting) -> Unit = { value ->
         settings = value
@@ -56,6 +57,12 @@ internal fun TaskRippleSettingsPage(vm: SettingVM = koinViewModel()) {
         }
         RippleHex(R.string.task_tree_state_failed, R.string.task_ripple_theme, settings.failedColorRgb, MaterialTheme.colorScheme.error) {
             onChange(settings.copy(failedColorRgb = it))
+        }
+        RippleHex(R.string.task_ripple_root_color, R.string.task_ripple_theme, settings.rootColorRgb, MaterialTheme.colorScheme.outline) {
+            onChange(settings.copy(rootColorRgb = it))
+        }
+        RippleHex(R.string.task_ripple_stopped_color, R.string.task_ripple_theme, settings.stoppedColorRgb, MaterialTheme.colorScheme.outline) {
+            onChange(settings.copy(stoppedColorRgb = it))
         }
         RippleSlider(R.string.task_ripple_core_size, settings.coreDp, 4f..8f, "dp") {
             onChange(settings.copy(coreDp = it, outerDp = settings.outerDp.coerceAtLeast(it)))
@@ -90,14 +97,18 @@ internal fun TaskRippleSettingsPage(vm: SettingVM = koinViewModel()) {
                     val (fallback, label) = when (previewState) {
                         SUB_AGENT_STATE_COMPLETED -> MaterialTheme.colorScheme.tertiary to R.string.task_tree_state_completed
                         SUB_AGENT_STATE_FAILED -> MaterialTheme.colorScheme.error to R.string.task_tree_state_failed
+                        null -> MaterialTheme.colorScheme.outline to R.string.task_ripple_root_color
+                        SUB_AGENT_STATE_STOPPED -> MaterialTheme.colorScheme.outline to R.string.task_ripple_stopped_color
                         else -> MaterialTheme.colorScheme.primary to R.string.task_tree_state_running
                     }
-                    AgentStatusDot(previewState, fallback, motion && previewState == SUB_AGENT_STATE_RUNNING, settings)
+                    AgentStatusDot(previewState, fallback, motion && previewState == SUB_AGENT_STATE_RUNNING, settings, isRoot = previewState == null)
                     Spacer(Modifier.width(12.dp))
                     TextButton(onClick = {
                         previewState = when (previewState) {
                             SUB_AGENT_STATE_RUNNING -> SUB_AGENT_STATE_COMPLETED
                             SUB_AGENT_STATE_COMPLETED -> SUB_AGENT_STATE_FAILED
+                            SUB_AGENT_STATE_FAILED -> SUB_AGENT_STATE_STOPPED
+                            SUB_AGENT_STATE_STOPPED -> null
                             else -> SUB_AGENT_STATE_RUNNING
                         }
                     }) { Text(stringResource(label)) }

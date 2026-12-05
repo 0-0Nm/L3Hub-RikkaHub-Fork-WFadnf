@@ -8,6 +8,7 @@ import me.rerere.ai.provider.ProviderSetting
 import me.rerere.asr.ASRProviderSetting
 import me.rerere.mediagen.provider.MediaGenerationProviderSetting
 import me.rerere.rikkahub.data.ai.mcp.McpServerConfig
+import me.rerere.rikkahub.data.ai.mcp.McpStatusLightAppearance
 import me.rerere.rikkahub.data.ai.prompts.DEFAULT_OCR_PROMPT
 import me.rerere.rikkahub.data.ai.prompts.DEFAULT_SUGGESTION_PROMPT
 import me.rerere.rikkahub.data.ai.prompts.DEFAULT_TITLE_PROMPT
@@ -280,6 +281,8 @@ data class TaskRippleSetting(
     val outerColorRgb: Int? = null,
     val completedColorRgb: Int? = null,
     val failedColorRgb: Int? = null,
+    val rootColorRgb: Int? = null,
+    val stoppedColorRgb: Int? = null,
     val coreDp: Float = 6f,
     val outerDp: Float = 6f * (1f + 0.56f / 0.43f),
     val cycleMillis: Int = 1500,
@@ -295,6 +298,7 @@ data class DisplaySetting(
     val chatTopBarMode: String = "scroll",
     val chatTopBarIdleSeconds: Int = 3,
     val taskRipple: TaskRippleSetting = TaskRippleSetting(),
+    val mcpStatusLightAppearance: McpStatusLightAppearance = McpStatusLightAppearance(),
     val userAvatar: Avatar = Avatar.Dummy,
     val userNickname: String = "",
     val showUserAvatar: Boolean = true,

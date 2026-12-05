@@ -1,0 +1,4 @@
+<resources>
+    <string name="task_ripple_root_color">Main agent dot</string>
+    <string name="task_ripple_stopped_color">Stopped subtask dot</string>
+</resources>

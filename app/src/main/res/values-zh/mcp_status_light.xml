@@ -1,0 +1,11 @@
+<resources>
+    <string name="mcp_status_light_appearance_title">状态灯外观</string>
+    <string name="mcp_status_light_appearance_desc">自定义已连接 MCP 状态灯；其他连接状态保持现有表现。</string>
+    <string name="mcp_status_light_appearance_preview">已连接预览</string>
+    <string name="mcp_status_light_appearance_color">涟漪颜色 · %1$s</string>
+    <string name="mcp_status_light_appearance_color_title">涟漪颜色</string>
+    <string name="mcp_status_light_appearance_follow_theme">跟随原生已连接颜色</string>
+    <string name="mcp_status_light_appearance_range">涟漪范围</string>
+    <string name="mcp_status_light_appearance_intensity">涟漪强度</string>
+    <string name="mcp_status_light_appearance_cycle">涟漪周期</string>
+</resources>

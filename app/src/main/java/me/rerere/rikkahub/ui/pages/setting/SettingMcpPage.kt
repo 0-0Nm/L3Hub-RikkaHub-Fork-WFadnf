@@ -68,6 +68,7 @@ import me.rerere.rikkahub.data.ai.mcp.McpStatus
 import me.rerere.rikkahub.data.ai.mcp.exportMcpServersToJson
 import me.rerere.rikkahub.data.ai.mcp.parseMcpServersFromJson
 import me.rerere.rikkahub.ui.components.ai.McpStatusLight
+import me.rerere.rikkahub.ui.components.ai.McpStatusLightAppearanceCard
 import me.rerere.rikkahub.ui.components.nav.BackButton
 import me.rerere.rikkahub.ui.components.ui.ItemAction
 import me.rerere.rikkahub.ui.components.ui.ItemActionMenu
@@ -75,6 +76,7 @@ import me.rerere.rikkahub.ui.components.ui.Tag
 import me.rerere.rikkahub.ui.components.ui.TagType
 import me.rerere.rikkahub.ui.components.ui.shadow.Button
 import me.rerere.rikkahub.ui.context.LocalNavController
+import me.rerere.rikkahub.ui.context.LocalSettings
 import me.rerere.rikkahub.ui.context.LocalToaster
 import me.rerere.rikkahub.ui.hooks.heroSource
 import me.rerere.rikkahub.ui.terminal.Card
@@ -203,6 +205,21 @@ fun SettingMcpPage(vm: SettingVM = koinViewModel()) {
                     bottom = innerPadding.calculateBottomPadding() + 16.dp,
                 )
             ) {
+                item(key = "mcp_status_light_appearance") {
+                    McpStatusLightAppearanceCard(
+                        appearance = settings.displaySetting.mcpStatusLightAppearance,
+                        onChange = { value ->
+                            vm.updateSettings { latest ->
+                                latest.copy(
+                                    displaySetting = latest.displaySetting.copy(
+                                        mcpStatusLightAppearance = value,
+                                    )
+                                )
+                            }
+                        },
+                    )
+                }
+
                 items(mcpConfigs, key = { it.id }) { mcpConfig ->
                     McpServerItem(
                         item = mcpConfig,
@@ -311,7 +328,10 @@ private fun McpServerItem(
             horizontalArrangement = Arrangement.spacedBy(16.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            McpStatusLight(status = status)
+            McpStatusLight(
+                status = status,
+                appearance = LocalSettings.current.displaySetting.mcpStatusLightAppearance,
+            )
 
             Column(
                 modifier = Modifier.weight(1f),
