@@ -21,11 +21,11 @@ android {
     }
 
     defaultConfig {
-        applicationId = "com.grd.l3hub"
+        applicationId = "com.gread.l4hub"
         minSdk = 26
         targetSdk = 37
         versionCode = 368
-        versionName = "L.3.2.14.154-e.368"
+        versionName = "L.3.2.14.154-d.368"
         buildConfigField("boolean", "UPDATE_CHECK_ENABLED", "false")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
