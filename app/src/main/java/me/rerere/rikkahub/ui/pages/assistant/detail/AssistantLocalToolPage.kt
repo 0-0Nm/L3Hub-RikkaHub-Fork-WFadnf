@@ -314,7 +314,16 @@ private fun AssistantLocalToolContent(
                 visible = assistant.localTools.contains(LocalToolOption.SubAgent) || assistant.isSubAgent,
                 checked = assistant.allowSubAgentContinuation,
                 onCheckedChange = { onUpdate(assistant.copy(allowSubAgentContinuation = it)) },
-                supportingContent = { Text(stringResource(R.string.assistant_page_sub_agent_continuation_desc)) },
+                supportingContent = {
+                    Column {
+                        Text(stringResource(R.string.assistant_page_sub_agent_continuation_desc))
+                        Text(
+                            text = stringResource(R.string.sub_agent_continuation_two_switch_hint),
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.padding(top = 4.dp),
+                        )
+                    }
+                },
                 headlineContent = { Text(stringResource(R.string.assistant_page_sub_agent_continuation)) },
             )
             // 开了派发工具，或者它自己是子代理（子代理会话会自动拿到派发工具）时，

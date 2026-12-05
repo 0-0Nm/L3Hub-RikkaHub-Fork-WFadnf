@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="task_tree_return_root">切回主对话</string>
+    <string name="sub_agent_continuation_two_switch_hint">两处都要开启：打开此开关后，还需在当前父会话的任务树里点亮续派图标。</string>
+</resources>

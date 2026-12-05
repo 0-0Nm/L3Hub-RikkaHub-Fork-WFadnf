@@ -49,6 +49,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
@@ -186,7 +191,13 @@ internal fun SubAgentTaskTree(
     val assistantNames = remember(settings.assistants) {
         settings.assistants.associate { it.id to it.name }
     }
-    var tree by remember { mutableStateOf<TaskNode?>(null) }
+    var tree by remember(conversationId) { mutableStateOf<TaskNode?>(null) }
+    val directParentId = tree?.conversation?.parentConversationId
+    var rootConversationId by remember(conversationId, directParentId) { mutableStateOf<Uuid?>(null) }
+    LaunchedEffect(showTitle, conversationId, directParentId) {
+        val parentId = directParentId ?: return@LaunchedEffect
+        if (showTitle) rootConversationId = resolveTaskTreeRoot(repository, conversationId, parentId)
+    }
     val parentAssistant = remember(settings.assistants, tree) {
         tree?.conversation?.let { settings.getAssistantOf(it) }
     }
@@ -271,11 +282,18 @@ internal fun SubAgentTaskTree(
                     .fillMaxWidth()
                     .padding(start = 20.dp, end = 12.dp, top = 6.dp, bottom = 6.dp),
             ) {
-                Text(
-                    text = stringResource(R.string.task_tree_title),
-                    style = MaterialTheme.typography.titleMedium,
-                    modifier = Modifier.weight(1f),
-                )
+                val rootId = rootConversationId
+                if (rootId == null) {
+                    Text(
+                        text = stringResource(R.string.task_tree_title),
+                        style = MaterialTheme.typography.titleMedium,
+                        modifier = Modifier.weight(1f),
+                    )
+                } else {
+                    Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
+                        TaskTreeReturnAction(onClick = { onOpenConversation(rootId) })
+                    }
+                }
                 TaskListControlButtons(
                     enabled = flat.isNotEmpty(),
                     sortSelected = newestFirst,
@@ -403,6 +421,47 @@ private fun flattenTree(
     depth: Int = 0,
 ): List<FlatAgent> = listOf(FlatAgent(node, depth)) + node.children.flatMap { child ->
     flattenTree(child, depth + 1)
+}
+
+@Composable
+private fun TaskTreeReturnAction(onClick: () -> Unit) {
+    val color = MaterialTheme.colorScheme.primary
+    Row(
+        modifier = Modifier.clickable(role = Role.Button, onClick = onClick)
+            .padding(vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Canvas(Modifier.size(16.dp)) {
+            val path = Path().apply {
+                moveTo(size.width * 0.68f, size.height * 0.18f)
+                lineTo(size.width * 0.34f, size.height * 0.5f)
+                lineTo(size.width * 0.68f, size.height * 0.82f)
+            }
+            drawPath(path, color, style = Stroke(width = 1.8.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round))
+        }
+        Text(
+            text = stringResource(R.string.task_tree_return_root),
+            color = color,
+            style = MaterialTheme.typography.titleMedium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+private suspend fun resolveTaskTreeRoot(
+    repository: ConversationRepository,
+    conversationId: Uuid,
+    directParentId: Uuid,
+): Uuid? = withContext(Dispatchers.IO) {
+    val visited = mutableSetOf(conversationId)
+    var id = directParentId
+    while (visited.add(id)) {
+        val parent = repository.getConversationSummary(id) ?: return@withContext null
+        id = parent.parentConversationId ?: return@withContext parent.id
+    }
+    null
 }
 
 private suspend fun loadTree(

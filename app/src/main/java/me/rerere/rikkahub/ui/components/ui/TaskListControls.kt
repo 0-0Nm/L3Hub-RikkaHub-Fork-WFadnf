@@ -133,7 +133,14 @@ internal fun TaskListControlButtons(
         if (showContinuation) Box(
             modifier = Modifier
                 .size(28.dp)
-                .clip(CircleShape)
+                .clip(RoundedCornerShape(6.dp))
+                .background(
+                    if (continuationAvailable && continuationEnabled) {
+                        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.48f)
+                    } else {
+                        androidx.compose.ui.graphics.Color.Transparent
+                    }
+                )
                 .semantics {
                     contentDescription = continuationDescription
                     if (continuationEnabled) stateDescription = continuationDescription
