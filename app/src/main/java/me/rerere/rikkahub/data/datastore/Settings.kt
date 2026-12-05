@@ -298,6 +298,8 @@ data class DisplaySetting(
     val chatTopBarMode: String = "scroll",
     val chatTopBarIdleSeconds: Int = 3,
     val taskRipple: TaskRippleSetting = TaskRippleSetting(),
+    // Portrait task-tree popup default only; a drag is intentionally session-local.
+    val taskTreePopupHeightPercent: Int = 75,
     val mcpStatusLightAppearance: McpStatusLightAppearance = McpStatusLightAppearance(),
     val userAvatar: Avatar = Avatar.Dummy,
     val userNickname: String = "",

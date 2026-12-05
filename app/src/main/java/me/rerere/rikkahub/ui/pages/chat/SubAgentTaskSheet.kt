@@ -1,16 +1,22 @@
 package me.rerere.rikkahub.ui.pages.chat
 
 import android.animation.ValueAnimator
+import android.content.res.Configuration
 import android.database.ContentObserver
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -43,8 +49,10 @@ import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -52,7 +60,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
@@ -63,12 +73,16 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.currentStateAsState
 import dev.chrisbanes.haze.HazeState
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
@@ -119,53 +133,158 @@ private data class FlatAgent(
 
 private const val MAX_TREE_DEPTH = 6
 
-// 拆出 SubAgentTaskTree 之后标题行也算在它的高度里了，弹层这边补回来，
-// 竖屏的总高和改造前一致（标题 titleMedium + 上下各 8dp）
-private val TaskTreeTitleHeight = 40.dp
-
+/** Portrait-only task tree popup. Drag position is local to this dialog instance. */
 @Composable
 fun SubAgentTaskSheet(
     conversationId: Uuid,
     onDismiss: () -> Unit,
     onOpenConversation: (Uuid) -> Unit,
-    // 底板玻璃的取样源；没有源时退回实色底，见 canGlassPane
     hazeState: HazeState? = null,
 ) {
-    // 默认 sheetState 允许半展开，show() 会停到半屏：看起来就是「打开后往下掉一截」
-    val sheetState = rememberBottomSheetState(
-        initialValue = SheetValue.Hidden,
-        enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
-    )
-    // 高度第一帧就定死：树是异步读出来的，晚到的高度变化会让 sheet 重新测量、位置再跳一次
-    val bodyHeight = minOf(560.dp, LocalConfiguration.current.screenHeightDp.dp * 0.75f)
-
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = sheetState,
-        // 只改底板，sheet 自己的 scrim / 手势不变
-        shape = GlassSheetShape,
-        // 不要把 glassSurface 挂在 ModalBottomSheet 的 modifier 上：它带来的 clip/haze 图层
-        // 会让 sheet 的锚定失效（面板跑到屏幕中间、不盖住底栏）。这里只把底色做成半透明，
-        // 浓度跟当前档位的滑杆走，0.88 是 sheet 在独立窗口里拿不到 haze 源时的下限。
-        containerColor = MaterialTheme.colorScheme.surfaceContainerLow.copy(
-            alpha = if (LocalSettings.current.displaySetting.enableBlurEffect) {
-                // sheet 在独立窗口里取不到页面上的 haze 源，只能靠半透明底；
-                // 浓度跟当前档位的滑杆走，0.88 是保证正文不穿透的下限
-                LocalSettings.current.displaySetting.glassOverlayAlpha(0.88f)
-            } else {
-                1f
-            },
-        ),
-        // 同抽屉：底色可能变透明，内容色显式钉住
-        contentColor = MaterialTheme.colorScheme.onSurface,
-    ) {
-        SubAgentTaskTree(
-            conversationId = conversationId,
-            onOpenConversation = onOpenConversation,
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(bodyHeight + TaskTreeTitleHeight),
+    val configuration = LocalConfiguration.current
+    if (configuration.orientation != Configuration.ORIENTATION_PORTRAIT) {
+        val sheetState = rememberBottomSheetState(
+            initialValue = SheetValue.Hidden,
+            enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
         )
+        val bodyHeight = minOf(560.dp, configuration.screenHeightDp.dp * 0.75f)
+        ModalBottomSheet(
+            onDismissRequest = onDismiss,
+            sheetState = sheetState,
+            shape = GlassSheetShape,
+            containerColor = MaterialTheme.colorScheme.surfaceContainerLow.copy(
+                alpha = if (LocalSettings.current.displaySetting.enableBlurEffect) {
+                    LocalSettings.current.displaySetting.glassOverlayAlpha(0.88f)
+                } else 1f,
+            ),
+            contentColor = MaterialTheme.colorScheme.onSurface,
+        ) {
+            SubAgentTaskTree(
+                conversationId = conversationId,
+                onOpenConversation = onOpenConversation,
+                modifier = Modifier.fillMaxWidth().height(bodyHeight + 40.dp),
+            )
+        }
+        return
+    }
+
+    val defaultRatio = normalizeTaskTreePopupHeightPercent(
+        LocalSettings.current.displaySetting.taskTreePopupHeightPercent,
+    ) / 100f
+    val panelRatio = remember(conversationId) { Animatable(defaultRatio) }
+    val animatedRatio = panelRatio.value
+    var isDragging by remember(conversationId) { mutableStateOf(false) }
+    var dragStartRatio by remember(conversationId) { mutableFloatStateOf(defaultRatio) }
+    var dragRatio by remember(conversationId) { mutableFloatStateOf(defaultRatio) }
+    var settleJob by remember(conversationId) { mutableStateOf<Job?>(null) }
+    val settleScope = rememberCoroutineScope()
+
+    fun settleTo(ratio: Float, springBack: Boolean) {
+        settleJob?.cancel()
+        settleJob = settleScope.launch {
+            panelRatio.snapTo(ratio)
+            if (springBack) {
+                isDragging = false
+                panelRatio.animateTo(
+                    TASK_TREE_POPUP_MAX_RATIO,
+                    spring(Spring.DampingRatioMediumBouncy, Spring.StiffnessLow),
+                )
+            } else {
+                isDragging = false
+            }
+        }
+    }
+
+    BackHandler(onBack = onDismiss)
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        BoxWithConstraints(Modifier.fillMaxSize()) {
+            val availableHeightPx = with(androidx.compose.ui.platform.LocalDensity.current) {
+                maxHeight.toPx().coerceAtLeast(1f)
+            }
+            val displayedRatio = if (isDragging) dragRatio else animatedRatio
+            val panelHeight = maxHeight * displayedRatio
+            val panelColor = MaterialTheme.colorScheme.surfaceContainerLow.copy(
+                alpha = if (LocalSettings.current.displaySetting.enableBlurEffect) {
+                    LocalSettings.current.displaySetting.glassOverlayAlpha(0.88f)
+                } else 1f,
+            )
+            Box(
+                Modifier.fillMaxSize().pointerInput(Unit) {
+                    detectTapGestures { onDismiss() }
+                },
+            )
+            Surface(
+                modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(panelHeight),
+                shape = GlassSheetShape,
+                color = panelColor,
+                contentColor = MaterialTheme.colorScheme.onSurface,
+            ) {
+                Column(Modifier.fillMaxSize()) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(28.dp)
+                            .pointerInput(availableHeightPx) {
+                                var totalDeltaY = 0f
+                                detectDragGestures(
+                                    onDragStart = {
+                                        settleJob?.cancel()
+                                        isDragging = true
+                                        dragStartRatio = panelRatio.value
+                                        dragRatio = dragStartRatio
+                                        totalDeltaY = 0f
+                                    },
+                                    onDrag = { change, dragAmount ->
+                                        change.consume()
+                                        totalDeltaY += dragAmount.y
+                                        dragRatio = taskTreePopupRatioAfterDrag(
+                                            dragStartRatio, totalDeltaY, availableHeightPx,
+                                        )
+                                    },
+                                    onDragEnd = {
+                                        when (taskTreePopupReleaseAction(dragRatio)) {
+                                            TaskTreePopupReleaseAction.Dismiss -> onDismiss()
+                                            TaskTreePopupReleaseAction.SpringBackToMax ->
+                                                settleTo(dragRatio, springBack = true)
+                                            TaskTreePopupReleaseAction.Keep ->
+                                                settleTo(
+                                                    dragRatio.coerceIn(
+                                                        TASK_TREE_POPUP_MIN_RATIO,
+                                                        TASK_TREE_POPUP_MAX_RATIO,
+                                                    ),
+                                                    springBack = false,
+                                                )
+                                        }
+                                    },
+                                    onDragCancel = {
+                                        // Cancellation is not a release: restore a legal height,
+                                        // never leave the panel at the helper's overscroll values.
+                                        settleTo(
+                                            dragRatio.coerceIn(
+                                                TASK_TREE_POPUP_MIN_RATIO,
+                                                TASK_TREE_POPUP_MAX_RATIO,
+                                            ),
+                                            springBack = false,
+                                        )
+                                    },
+                                )
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Box(Modifier.width(36.dp).height(4.dp).clip(RoundedCornerShape(2.dp))
+                            .background(MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f)))
+                    }
+                    SubAgentTaskTree(
+                        conversationId = conversationId,
+                        onOpenConversation = onOpenConversation,
+                        modifier = Modifier.fillMaxWidth().weight(1f),
+                    )
+                }
+            }
+        }
     }
 }
 

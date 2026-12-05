@@ -30,6 +30,9 @@ import kotlin.math.roundToInt
 internal fun TaskRippleSettingsPage(vm: SettingVM = koinViewModel()) {
     val saved by vm.settings.collectAsStateWithLifecycle()
     var settings by remember { mutableStateOf(saved.displaySetting.taskRipple) }
+    var popupHeightPercent by remember(saved.displaySetting.taskTreePopupHeightPercent) {
+        mutableIntStateOf(saved.displaySetting.taskTreePopupHeightPercent.coerceIn(40, 90))
+    }
     var reset by remember { mutableStateOf(false) }
     var previewState by remember { mutableStateOf<String?>(SUB_AGENT_STATE_RUNNING) }
     val motion = !saved.displaySetting.disableAnimations && ValueAnimator.areAnimatorsEnabled()
@@ -90,6 +93,22 @@ internal fun TaskRippleSettingsPage(vm: SettingVM = koinViewModel()) {
         }
         RippleSlider(R.string.task_ripple_end, settings.fadeEnd * 100, 60f..100f, "%") {
             onChange(settings.copy(fadeEnd = it / 100f))
+        }
+        RippleSlider(
+            label = R.string.task_tree_popup_height,
+            value = popupHeightPercent.toFloat(),
+            range = 40f..90f,
+            unit = "%",
+        ) { value ->
+            val percent = value.roundToInt().coerceIn(40, 90)
+            popupHeightPercent = percent
+            vm.updateSettings { current ->
+                current.copy(
+                    displaySetting = current.displaySetting.copy(
+                        taskTreePopupHeightPercent = percent,
+                    ),
+                )
+            }
         }
             }
             Card(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
