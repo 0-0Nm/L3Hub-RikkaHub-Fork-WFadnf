@@ -67,7 +67,6 @@ class SafeModeActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val stackTrace = CrashHandler.getStackTrace(this)
-        CrashHandler.clearCrashed(this)
         enableEdgeToEdge()
         setContent {
             RikkahubTheme {
@@ -111,6 +110,7 @@ class SafeModeActivity : ComponentActivity() {
 
                         OutlinedButton(
                             onClick = {
+                                CrashHandler.clearCrashed(this@SafeModeActivity)
                                 startActivity(Intent(this@SafeModeActivity, RouteActivity::class.java))
                                 finish()
                             },

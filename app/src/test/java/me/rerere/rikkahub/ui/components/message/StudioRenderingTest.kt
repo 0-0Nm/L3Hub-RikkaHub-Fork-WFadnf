@@ -17,6 +17,14 @@ class StudioRenderingTest {
         }
     }
 
+    @Test fun hugeMessageSkipsPackingBeforeMeasuringTheDecoration() {
+        assertTrue(bubbleDecorationConstraints(974, 1_266_556) == null)
+        assertTrue(bubbleDecorationConstraints(974, 0) == null)
+        val normal = requireNotNull(bubbleDecorationConstraints(974, 200))
+        assertTrue(normal.minWidth == 974 && normal.maxWidth == 974)
+        assertTrue(normal.minHeight == 200 && normal.maxHeight == 200)
+    }
+
     @Test fun decorationBudget() {
         assertTrue(bubbleLayerFits(1080, 1600))
         assertTrue(bubbleLayerFits(1024, 4096))

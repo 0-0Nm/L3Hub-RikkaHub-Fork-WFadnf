@@ -4,7 +4,8 @@ import me.rerere.rikkahub.ui.components.ai.chatInputHaze
 import me.rerere.rikkahub.data.datastore.effectiveBackgroundEffect
 import me.rerere.rikkahub.data.datastore.BackgroundEffectType
 import dev.chrisbanes.haze.HazeState
-import androidx.compose.ui.layout.layout
+import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
@@ -1015,6 +1016,10 @@ private fun CollapsibleUserMessageText(
 internal fun bubbleLayerFits(width: Int, height: Int): Boolean =
     width in 1..4096 && height in 1..4096 && width.toLong() * height <= 4_194_304L
 
+// A measured lazy item can be taller than any packed finite Constraints value.
+internal fun bubbleDecorationConstraints(width: Int, height: Int): Constraints? =
+    if (bubbleLayerFits(width, height)) Constraints.fixed(width, height) else null
+
 private val BubbleCorner = 24.dp
 private val BubbleTailCorner = 6.dp
 private val BubblePressedCorner = 12.dp
@@ -1077,7 +1082,7 @@ private fun ChatMessageBubble(
         Modifier
     }
     val contentColor = contentColorFor(color)
-    Box(
+    Layout(
         modifier = modifier
             // 全宽模式下气泡不再按内容收缩，左右边缘对齐父容器
             .then(if (fullWidth) Modifier.fillMaxWidth() else Modifier)
@@ -1103,36 +1108,36 @@ private fun ChatMessageBubble(
                     Modifier
                 },
             ),
-    ) {
-        if (useEffect) {
-            // A decorative sibling: cap the layer before measuring Haze, including frame one.
-            Box(
-                modifier = Modifier.matchParentSize()
-                    .layout { measurable, constraints ->
-                        val w = constraints.maxWidth
-                        val h = constraints.maxHeight
-                        if (bubbleLayerFits(w, h)) {
-                            val child = measurable.measure(constraints)
-                            layout(w, h) { child.place(0, 0) }
-                        } else {
-                            layout(w, h) {}
-                        }
-                    }
-                    .then(hazeModifier)
-                    .then(
+        content = {
+            Box {
+                Box(Modifier.padding(10.dp)) {
+                    CompositionLocalProvider(LocalContentColor provides contentColor) { content() }
+                }
+                popup?.invoke()
+            }
+            if (useEffect) {
+                Box(
+                    modifier = hazeModifier.then(
                         if (effect == BackgroundEffectType.BLUR) Modifier.border(
                             width = 1.dp,
                             color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
                             shape = shape,
                         ) else Modifier,
                     ),
-            ) {}
+                ) {}
+            }
+        },
+    ) { children, constraints ->
+        val body = children.first().measure(constraints)
+        // Do not ask Box to match a potentially million-pixel message. Check the budget
+        // BEFORE packing the decoration constraints, including in the lookahead pass.
+        val background = children.getOrNull(1)?.let { layer ->
+            bubbleDecorationConstraints(body.width, body.height)?.let { layer.measure(it) }
         }
-        Box(Modifier.padding(10.dp)) {
-            CompositionLocalProvider(LocalContentColor provides contentColor) { content() }
+        layout(body.width, body.height) {
+            background?.place(0, 0)
+            body.place(0, 0)
         }
-        // 长按菜单挂在气泡的布局节点里，弹窗以气泡为锚点定位
-        popup?.invoke()
     }
 }
 
