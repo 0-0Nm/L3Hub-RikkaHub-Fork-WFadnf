@@ -97,7 +97,7 @@ internal object DevelopmentBackup {
             }),
         Tool(name = "get_development_backup_status", description = "Read local protection state and last outcome, not backup content.",
             parameters = { InputSchema.Obj(properties = buildJsonObject {}) }, isReadOnly = true, execute = {
-                listOf(UIMessagePart.Text(if (enabled(context)) "${status.value}; ${last(context)}" else "Disabled"))
+                listOf(UIMessagePart.Text(if (enabled(context)) "host=${context.packageName} build=${me.rerere.rikkahub.BuildConfig.VERSION_CODE}; current=${status.value.ifBlank { "idle" }}; last=${last(context).ifBlank { "no_record" }}" else "Disabled"))
             }),
     )
     fun manual(context: Context): Boolean {

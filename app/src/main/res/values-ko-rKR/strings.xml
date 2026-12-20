@@ -2149,7 +2149,7 @@ mDNS 주소: .local 호스트네임을 사용하며, IP를 몰라도 같은 네�
   <string name="setting_page_preferences_network_retry_codes_default">네트워크 오류만</string>
   <string name="setting_page_preferences_network_retry_codes_desc">HTTP 상태 코드를 쉼표로 구분해 입력합니다. 비워 두면 네트워크 오류만 재시도합니다</string>
   <string name="setting_page_preferences_network_retry_count">재시도 횟수</string>
-  <string name="setting_page_preferences_network_retry_count_desc">요청당 최대 재시도 횟수(0–10)</string>
+  <string name="setting_page_preferences_network_retry_count_desc">요청당 최대 재시도 횟수(%1$d–%2$d)</string>
   <string name="setting_page_preferences_network_retry_count_value">%1$d회</string>
   <string name="setting_page_preferences_network_retry_interval">재시도 간격</string>
   <string name="setting_page_preferences_network_retry_interval_desc">두 재시도 사이의 고정 대기 시간(1–60초)</string>

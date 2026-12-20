@@ -1355,7 +1355,7 @@
   <string name="setting_page_preferences_network_auto_retry">自訂重試</string>
   <string name="setting_page_preferences_network_auto_retry_desc">依自訂次數、間隔與 HTTP 錯誤碼重試失敗的模型請求</string>
   <string name="setting_page_preferences_network_retry_count">重試次數</string>
-  <string name="setting_page_preferences_network_retry_count_desc">每個請求的最大重試次數（0–10）</string>
+  <string name="setting_page_preferences_network_retry_count_desc">每個請求的最大重試次數（%1$d–%2$d）</string>
   <string name="setting_page_preferences_network_retry_count_value">%1$d 次</string>
   <string name="setting_page_preferences_network_retry_interval">重試間隔</string>
   <string name="setting_page_preferences_network_retry_interval_desc">兩次重試之間的固定等待時間（1–60 秒）</string>

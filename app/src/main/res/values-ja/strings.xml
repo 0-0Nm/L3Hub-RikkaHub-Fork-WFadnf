@@ -2149,7 +2149,7 @@ mDNSアドレス: .localホスト名を使用し、IPを知らなくても同じ
   <string name="setting_page_preferences_network_retry_codes_default">ネットワークエラーのみ</string>
   <string name="setting_page_preferences_network_retry_codes_desc">HTTP ステータスコードをカンマ区切りで指定します。空欄の場合はネットワークエラーのみ再試行します</string>
   <string name="setting_page_preferences_network_retry_count">再試行回数</string>
-  <string name="setting_page_preferences_network_retry_count_desc">リクエストごとの最大再試行回数（0–10）</string>
+  <string name="setting_page_preferences_network_retry_count_desc">リクエストごとの最大再試行回数（%1$d–%2$d）</string>
   <string name="setting_page_preferences_network_retry_count_value">%1$d 回</string>
   <string name="setting_page_preferences_network_retry_interval">再試行の間隔</string>
   <string name="setting_page_preferences_network_retry_interval_desc">再試行の間の固定待機時間（1–60 秒）</string>

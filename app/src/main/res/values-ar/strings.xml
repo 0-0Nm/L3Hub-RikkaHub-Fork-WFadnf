@@ -2147,7 +2147,7 @@
   <string name="setting_page_preferences_network_retry_codes_default">أخطاء الشبكة فقط</string>
   <string name="setting_page_preferences_network_retry_codes_desc">أكواد حالة HTTP مفصولة بفواصل؛ وعند تركها فارغة تُعاد محاولة أخطاء الشبكة فقط</string>
   <string name="setting_page_preferences_network_retry_count">عدد المحاولات</string>
-  <string name="setting_page_preferences_network_retry_count_desc">الحد الأقصى للمحاولات لكل طلب (0-10)</string>
+  <string name="setting_page_preferences_network_retry_count_desc">الحد الأقصى للمحاولات لكل طلب (%1$d–%2$d)</string>
   <string name="setting_page_preferences_network_retry_count_value">%1$d مرات</string>
   <string name="setting_page_preferences_network_retry_interval">فاصل إعادة المحاولة</string>
   <string name="setting_page_preferences_network_retry_interval_desc">مدة الانتظار الثابتة بين محاولتين (1-60 ثانية)</string>

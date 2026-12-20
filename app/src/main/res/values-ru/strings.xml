@@ -2155,7 +2155,7 @@
   <string name="setting_page_preferences_network_retry_codes_default">Только сетевые ошибки</string>
   <string name="setting_page_preferences_network_retry_codes_desc">HTTP-коды состояния через запятую; если оставить поле пустым, повторяются только сетевые ошибки</string>
   <string name="setting_page_preferences_network_retry_count">Число повторов</string>
-  <string name="setting_page_preferences_network_retry_count_desc">Максимальное число повторов для каждого запроса (0–10)</string>
+  <string name="setting_page_preferences_network_retry_count_desc">Максимальное число повторов для каждого запроса (%1$d–%2$d)</string>
   <string name="setting_page_preferences_network_retry_count_value">%1$d раз</string>
   <string name="setting_page_preferences_network_retry_interval">Интервал повторов</string>
   <string name="setting_page_preferences_network_retry_interval_desc">Фиксированная пауза между повторами (1–60 секунд)</string>

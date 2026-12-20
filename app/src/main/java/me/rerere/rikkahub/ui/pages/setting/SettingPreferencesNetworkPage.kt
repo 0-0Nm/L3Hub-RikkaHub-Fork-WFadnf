@@ -331,7 +331,7 @@ fun SettingPreferencesNetworkPage(embedded: Boolean = false, vm: SettingVM = koi
                         Text(stringResource(R.string.setting_page_preferences_network_retry_count))
                     },
                     supportingContent = {
-                        Text(stringResource(R.string.setting_page_preferences_network_retry_count_desc))
+                        Text(stringResource(R.string.setting_page_preferences_network_retry_count_desc, retryRange.first, retryRange.last))
                     },
                 ) {
                     NumberSlider(
@@ -339,7 +339,7 @@ fun SettingPreferencesNetworkPage(embedded: Boolean = false, vm: SettingVM = koi
                         onValueChange = { count ->
                             updateNetworkSetting { it.copy(retryMaxCount = count) }
                         },
-                        valueRange = 0..64,
+                        valueRange = retryRange,
                     )
                 }
                 formItem(
@@ -628,3 +628,5 @@ private fun RetryErrorCodePicker(
         }
     }
 }
+
+private val retryRange = 0..64

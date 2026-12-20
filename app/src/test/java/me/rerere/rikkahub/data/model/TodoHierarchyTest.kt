@@ -4,6 +4,17 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class TodoHierarchyTest {
+    @Test fun parentSummaryDoesNotKeepFinishedPlanActive() {
+        val root = TodoItem("root", TodoStatus.IN_PROGRESS, "p")
+        val done = TodoItem("finished", TodoStatus.COMPLETED, "c", "p")
+        val skip = TodoItem("skip", TodoStatus.CANCELLED, "s", "p")
+        val all = listOf(root, done, skip)
+        assertEquals(listOf(done, skip), all.todoLeaves())
+        assertFalse(all.hasActiveTodo())
+        assertTrue((all + TodoItem("legacy")).hasActiveTodo())
+        assertEquals(1, listOf(root, done.copy(status = TodoStatus.IN_PROGRESS)).todoLeaves().count { it.status == TodoStatus.IN_PROGRESS })
+    }
+
     @Test fun legacyItemsAreRootsAndChildrenCannotNestAgain() {
         val roots = listOf(TodoItem("legacy"), TodoItem("parent", id = "p"))
         assertTrue(roots.hasValidTodoTopology())

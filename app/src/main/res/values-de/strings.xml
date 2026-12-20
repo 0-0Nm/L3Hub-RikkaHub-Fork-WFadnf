@@ -2150,7 +2150,7 @@
   <string name="setting_page_preferences_network_retry_codes_default">Nur Netzwerkfehler</string>
   <string name="setting_page_preferences_network_retry_codes_desc">HTTP-Statuscodes, durch Kommas getrennt; wenn leer, werden nur Netzwerkfehler wiederholt</string>
   <string name="setting_page_preferences_network_retry_count">Wiederholungsversuche</string>
-  <string name="setting_page_preferences_network_retry_count_desc">Maximale Wiederholungen pro Anfrage (0–10)</string>
+  <string name="setting_page_preferences_network_retry_count_desc">Maximale Wiederholungen pro Anfrage (%1$d–%2$d)</string>
   <string name="setting_page_preferences_network_retry_count_value">%1$d Mal</string>
   <string name="setting_page_preferences_network_retry_interval">Wiederholungsintervall</string>
   <string name="setting_page_preferences_network_retry_interval_desc">Feste Wartezeit zwischen zwei Versuchen (1–60 Sekunden)</string>

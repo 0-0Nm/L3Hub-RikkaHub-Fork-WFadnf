@@ -37,8 +37,7 @@ import me.rerere.ui.toast.ToastType
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
-import java.time.LocalDateTime
-import java.time.format.DateTimeFormatter
+import me.rerere.rikkahub.data.sync.LocalBackupName
 
 @Composable
 fun ImportExportTab(
@@ -68,14 +67,17 @@ fun ImportExportTab(
                     val exportFile = vm.exportToFile()
 
                     // 复制到用户选择的位置
-                    context.contentResolver.openOutputStream(targetUri)?.use { outputStream ->
-                        FileInputStream(exportFile).use { inputStream ->
-                            inputStream.copyTo(outputStream)
+                    try {
+                        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                            checkNotNull(context.contentResolver.openOutputStream(targetUri)).use { output ->
+                                val bytes = FileInputStream(exportFile).use { it.copyTo(output) }
+                                check(bytes > 0 && bytes == exportFile.length())
+                                output.flush()
+                            }
                         }
+                    } finally {
+                        exportFile.delete()
                     }
-
-                    // 清理临时文件
-                    exportFile.delete()
 
                     toaster.show(
                         context.getString(R.string.backup_page_backup_success),
@@ -235,6 +237,7 @@ fun ImportExportTab(
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
         ProtectionCard()
+        NamingCard()
         CardGroup(
             title = { Text(stringResource(R.string.backup_page_local_backup_export)) },
         ) {
@@ -251,9 +254,7 @@ fun ImportExportTab(
             item(
                 onClick = if (!isExporting) {
                     {
-                        val timestamp = LocalDateTime.now()
-                            .format(DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss"))
-                        createDocumentLauncher.launch("rikkahub_backup_$timestamp.zip")
+                        createDocumentLauncher.launch(LocalBackupName.suggested(context))
                     }
                 } else null,
                 headlineContent = { Text(stringResource(R.string.backup_page_local_backup_export)) },

@@ -17,6 +17,7 @@ import me.rerere.rikkahub.data.model.MAX_TODO_TEXT_CHARS
 import me.rerere.rikkahub.data.model.TodoItem
 import me.rerere.rikkahub.data.model.TodoStatus
 import me.rerere.rikkahub.data.model.newTodoId
+import me.rerere.rikkahub.data.model.todoLeaves
 import me.rerere.rikkahub.data.repository.ConversationRepository
 import org.koin.java.KoinJavaComponent.getKoin
 import kotlin.uuid.Uuid
@@ -113,15 +114,16 @@ fun createTodoTools(
 
             writeTodos(conversationRepository, conversationId, items)
 
-            val completed = items.count { it.status == TodoStatus.COMPLETED }
-            val cancelled = items.count { it.status == TodoStatus.CANCELLED }
-            val inProgress = items.count { it.status == TodoStatus.IN_PROGRESS }
+            val leaves = items.todoLeaves()
+            val completed = leaves.count { it.status == TodoStatus.COMPLETED }
+            val cancelled = leaves.count { it.status == TodoStatus.CANCELLED }
+            val inProgress = leaves.count { it.status == TodoStatus.IN_PROGRESS }
             listOf(
                 UIMessagePart.Text(
                     buildString {
                         appendLine(
-                            "total=${items.size} completed=$completed cancelled=$cancelled " +
-                                "inProgress=${items.firstOrNull { it.status == TodoStatus.IN_PROGRESS }?.content ?: "none"}"
+                            "total=${items.size} leaves=${leaves.size} completed=$completed cancelled=$cancelled " +
+                                "inProgress=${leaves.firstOrNull { it.status == TodoStatus.IN_PROGRESS }?.content ?: "none"}"
                         )
                         if (dropped > 0) {
                             appendLine("warning: $dropped item(s) had no usable `content` and were dropped")
@@ -208,15 +210,16 @@ private fun createTodoUpdateTool(
         val updated = current.toMutableList().apply { this[index] = this[index].copy(status = status) }
         writeTodos(conversationRepository, conversationId, updated, expectedTodos = current)
 
-        val completed = updated.count { it.status == TodoStatus.COMPLETED }
-        val cancelled = updated.count { it.status == TodoStatus.CANCELLED }
-        val inProgress = updated.count { it.status == TodoStatus.IN_PROGRESS }
+        val leaves = updated.todoLeaves()
+        val completed = leaves.count { it.status == TodoStatus.COMPLETED }
+        val cancelled = leaves.count { it.status == TodoStatus.CANCELLED }
+        val inProgress = leaves.count { it.status == TodoStatus.IN_PROGRESS }
         listOf(
             UIMessagePart.Text(
                 buildString {
                     appendLine("updated id=$id status=${status.name.lowercase()}")
                     appendLine(
-                        "total=${updated.size} completed=$completed cancelled=$cancelled inProgress=$inProgress"
+                        "total=${updated.size} leaves=${leaves.size} completed=$completed cancelled=$cancelled inProgress=$inProgress"
                     )
                     if (inProgress > 1) appendLine("warning: $inProgress items are in_progress, keep exactly one")
                     append("Current todo list:\n")

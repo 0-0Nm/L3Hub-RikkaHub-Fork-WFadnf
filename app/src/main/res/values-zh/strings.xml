@@ -1654,7 +1654,7 @@ mDNS 地址：使用 .local 主机名，同一网络中的其他设备可通过�
   <string name="setting_page_preferences_network_auto_retry">自定义重试</string>
   <string name="setting_page_preferences_network_auto_retry_desc">按自定义的次数、间隔和 HTTP 错误码重试失败的模型请求</string>
   <string name="setting_page_preferences_network_retry_count">重试次数</string>
-  <string name="setting_page_preferences_network_retry_count_desc">每个请求的最大重试次数（0–10）</string>
+  <string name="setting_page_preferences_network_retry_count_desc">每个请求的最大重试次数（%1$d–%2$d）</string>
   <string name="setting_page_preferences_network_retry_count_value">%1$d 次</string>
   <string name="setting_page_preferences_network_retry_interval">重试间隔</string>
   <string name="setting_page_preferences_network_retry_interval_desc">两次重试之间的固定等待时间（1–60 秒）</string>

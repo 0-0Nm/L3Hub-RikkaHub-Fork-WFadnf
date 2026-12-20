@@ -66,6 +66,7 @@ import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.TodoItem
 import me.rerere.rikkahub.data.model.TodoStatus
 import me.rerere.rikkahub.data.model.hasActiveTodo
+import me.rerere.rikkahub.data.model.todoLeaves
 import me.rerere.rikkahub.ui.components.ui.effectSurface
 import me.rerere.rikkahub.ui.theme.LocalFullWidthComponents
 import me.rerere.rikkahub.ui.theme.appButtonShadow
@@ -93,8 +94,9 @@ internal fun CurrentPlanOverlay(
     var expanded by rememberSaveable(sessionKey, active) { mutableStateOf(false) }
     var headerSize by remember { mutableStateOf(IntSize.Zero) }
     var panelSize by remember { mutableStateOf(IntSize.Zero) }
-    val completed = todos.count { it.status == TodoStatus.COMPLETED }
-    val countable = todos.count { it.status != TodoStatus.CANCELLED }
+    val leaves = remember(todos) { todos.todoLeaves() }
+    val completed = leaves.count { it.status == TodoStatus.COMPLETED }
+    val countable = leaves.count { it.status != TodoStatus.CANCELLED }
     val density = LocalDensity.current
     val square = LocalFullWidthComponents.current
     val shape = JoinedPlanShape(

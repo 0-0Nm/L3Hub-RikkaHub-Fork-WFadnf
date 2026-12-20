@@ -107,7 +107,14 @@ fun List<TodoItem>.removeTodoAt(index: Int): List<TodoItem> {
  * 取消项也算占位，两者不是一回事，不要合并。
  */
 fun List<TodoItem>.hasActiveTodo(): Boolean =
-    any { it.status == TodoStatus.PENDING || it.status == TodoStatus.IN_PROGRESS }
+    todoLeaves().any { it.status == TodoStatus.PENDING || it.status == TodoStatus.IN_PROGRESS }
+
+/** Group rows summarize their children, never count them as additional work. */
+internal fun List<TodoItem>.todoLeaves(): List<TodoItem> {
+    val parents = mapNotNull { it.parentId }.toSet()
+    if (parents.isEmpty() || !hasValidTodoTopology()) return this
+    return filterNot { it.parentId == null && it.id in parents }
+}
 
 /**
  * 追加一条。空文本和超上限都不改清单，返回原样。

@@ -123,7 +123,11 @@ internal fun ProtectionCard() {
                     }
                 ) { Text("立即完整备份") }
                 error?.let { Text(it, style = type.bodySmall, color = colors.error) }
+                Text("当前实例：${context.packageName} · V${me.rerere.rikkahub.BuildConfig.VERSION_CODE}", style = type.bodySmall)
                 Text("当前状态：${status.ifBlank { "空闲" }}", style = type.bodyMedium)
+                if (androidx.core.app.NotificationManagerCompat.from(context).areNotificationsEnabled().not()) {
+                    Text("通知未开启，请在这里核实备份结果后再更新。", color = colors.error, style = type.bodySmall)
+                }
                 Text(
                     "上次结果：${DevelopmentBackup.last(context).ifBlank { "暂无记录" }}",
                     style = type.bodySmall, color = colors.onSurfaceVariant
