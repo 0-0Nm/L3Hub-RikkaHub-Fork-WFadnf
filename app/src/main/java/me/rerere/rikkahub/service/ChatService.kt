@@ -32,6 +32,8 @@ import me.rerere.ai.agent.RetryAttempt
 import me.rerere.ai.agent.runAgent
 import me.rerere.ai.core.MessageRole
 import me.rerere.rikkahub.data.sync.DevelopmentBackup
+import me.rerere.rikkahub.data.sync.ApprovalLink
+import me.rerere.rikkahub.data.sync.hasRecoveryText
 import me.rerere.ai.provider.BuiltInTools
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ModelAbility
@@ -1968,6 +1970,15 @@ class ChatService(
             }
 
             var target = replyTargetOf(conversation, regenerateNodeId)
+            val resumed = target.history.lastOrNull()?.takeIf {
+                origin == GenerationRunOrigin.TOOL_APPROVAL && conversation.parentConversationId == null &&
+                    it.role == MessageRole.ASSISTANT && !conversation.isAwaitingToolApproval
+            }?.let { message ->
+                ApprovalLink(conversationId.toString(), target.nodeId.toString(), message.id.toString(),
+                    message.getTools().filter { !it.isExecuted && (it.approvalState == ToolApprovalState.Approved ||
+                        it.approvalState is ToolApprovalState.Answered) }.map { it.toolCallId }.toSet())
+            }
+            DevelopmentBackup.continueOrDrop(context, conversationId, runId, resumed)
             // 接着上一条助手消息写时就是它，否则等第一次输出。要在 createContext 之前换掉，
             // 它会挂起也可能失败，期间或失败后不能还指着上一轮的回复
             session.replyMessageId.value = target.continuedMessageId
@@ -1989,6 +2000,7 @@ class ChatService(
             val liveAssistant: suspend () -> Assistant = {
                 settingsStore.awaitLoaded().getAssistantOf(session.state.value)
             }
+            lateinit var savedTurn: Conversation
             var finishReason: AgentFinishReason? = null
             // 上一段是压缩后新开的；摘要加系统提示词本身就超过阈值时再压也没用，这一轮不再压缩
             var afterCompression = false
@@ -2083,6 +2095,7 @@ class ChatService(
                     session.processingStatus.value = null
                     // 可能被取消了，或者意外结束，兜底保存
                     val finished = session.finishGeneration()
+                    savedTurn = finished
                     // 成功、失败、取消都走这里：内容已经落库，草稿留着只会被下次打开当成更新的一份恢复出来
                     draftStore.clear(conversationId)
                     // 生成结束：取消 Live Update 通知，后台时发送完成通知
@@ -2098,12 +2111,23 @@ class ChatService(
             }
 
             val reason = checkNotNull(finishReason)
-            if (reason == AgentFinishReason.Completed && DevelopmentBackup.waiting(runId)) {
-                val finalReply = session.state.value.currentMessages.lastOrNull()
-                if (finalReply != null && finalReply.role == MessageRole.ASSISTANT &&
-                    finalReply.id == session.replyMessageId.value && finalReply.parts.any { it is UIMessagePart.Text && it.text.isNotBlank() } &&
-                    !session.state.value.isAwaitingToolApproval && session.state.value.parentConversationId == null
-                ) DevelopmentBackup.finish(context, conversationId, runId, finalReply.id)
+            if (DevelopmentBackup.waiting(runId)) {
+                val node = savedTurn.messageNodes.lastOrNull()
+                val reply = node?.currentMessage
+                when {
+                    node == null || reply == null || node.id != target.nodeId || savedTurn.parentConversationId != null ||
+                        reply.role != MessageRole.ASSISTANT || reply.id != session.replyMessageId.value ->
+                        DevelopmentBackup.abandon(context, runId, "本轮回复节点已变化")
+                    reason is AgentFinishReason.AwaitingApproval -> {
+                        DevelopmentBackup.pause(context, runId, ApprovalLink(conversationId.toString(),
+                            node.id.toString(), reply.id.toString(), reason.toolCallIds.toSet()))
+                    }
+                    reason == AgentFinishReason.StepLimitReached -> DevelopmentBackup.abandon(context, runId, "达到工具步数上限")
+                    reason != AgentFinishReason.Completed || savedTurn.isAwaitingToolApproval ->
+                        DevelopmentBackup.abandon(context, runId, "本轮尚未完成")
+                    !hasRecoveryText(reply.parts) -> DevelopmentBackup.abandon(context, runId, "工具调用后没有最终正文")
+                    else -> DevelopmentBackup.finish(context, conversationId, runId, node)
+                }
             }
             // 等待审批时这一轮还没结束，标题、建议和记忆整理等审批之后再做
             if (reason !is AgentFinishReason.AwaitingApproval) {

@@ -20,9 +20,17 @@ import kotlinx.serialization.json.buildJsonObject
 import me.rerere.ai.core.InputSchema
 import me.rerere.ai.core.Tool
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkahub.utils.JsonInstant
+import me.rerere.rikkahub.data.model.MessageNode
 import org.koin.java.KoinJavaComponent.getKoin
 
-internal data class RecoveryProof(val chat: String?, val reply: String?) {
+internal fun hasRecoveryText(parts: List<UIMessagePart>): Boolean =
+    parts.asReversed().takeWhile { it !is UIMessagePart.Tool }
+        .any { it is UIMessagePart.Text && it.text.isNotBlank() }
+
+// Keep the proof in memory only. The repository encodes the complete node with JsonInstant.
+internal data class RecoveryProof(val chat: String?, val reply: String?,
+    val node: MessageNode? = null) {
     var stage: String = "准备"
     fun validate(context: Context, snapshot: File) {
         stage = "打开快照"
@@ -34,9 +42,19 @@ internal data class RecoveryProof(val chat: String?, val reply: String?) {
             if (chat != null) {
                 stage = "核对本轮回复"
                 val id = requireNotNull(reply)
-                val sql = "SELECT 1 FROM message_node WHERE conversation_id=? AND json_extract(messages, '$[' || select_index || '].id')=? LIMIT 1"
+                val saved = requireNotNull(node)
+                check(saved.currentMessage.id.toString() == id && hasRecoveryText(saved.currentMessage.parts))
                 val reader: androidx.sqlite.db.SupportSQLiteDatabase = db
-                reader.query(sql, arrayOf(chat, id)).use { check(it.moveToFirst()) }
+                // Return small scalars only, even for replies larger than CursorWindow.
+                val sql = "SELECT select_index, messages = ? FROM message_node WHERE conversation_id=? AND id=?"
+                reader.query(sql, arrayOf(JsonInstant.encodeToString(saved.messages), chat, saved.id.toString())).use {
+                    stage = "定位回复节点"
+                    check(it.moveToFirst())
+                    stage = "核对回复分支"
+                    check(it.getInt(0) == saved.selectIndex)
+                    stage = "核对回复节点内容"
+                    check(it.getInt(1) == 1)
+                }
             }
         }
         stage = "打包数据库与附件"
@@ -44,15 +62,45 @@ internal data class RecoveryProof(val chat: String?, val reply: String?) {
     fun manifest(c: Context) = "L3 Studio / ${c.packageName}\nVersion: ${c.packageManager.getPackageInfo(c.packageName, 0).versionName}\nTime: ${System.currentTimeMillis()}\nConversation: ${chat ?: "manual"}\nReply: ${reply ?: "manual"}\nRestore from the original ZIP using a compatible Studio build.\n"
 }
 
+internal data class ApprovalLink(val chat: String, val node: String, val reply: String, val calls: Set<String>)
+
 internal class BackupSlot {
-    private var owner: String? = null
-    private var writing = false
-    @Synchronized fun reserve(id: String): Boolean {
-        if (writing || (owner != null && owner != id)) return false
+    private var paused: ApprovalLink? = null
+    @Synchronized fun pause(id: String, link: ApprovalLink): Boolean {
+        if (!waiting(id) || link.calls.isEmpty()) return false
+        paused = link
+        return true
+    }
+    @Synchronized fun pausedFor(chat: String) = paused?.chat == chat
+    @Synchronized fun resume(id: String, link: ApprovalLink): Boolean {
+        if (paused != link) return false
+        paused = null
         owner = id
         return true
     }
-    @Synchronized fun waiting(id: String) = owner == id && !writing
+    @Synchronized fun dropPause(expected: ApprovalLink? = null): Boolean {
+        if (paused == null || (expected != null && paused !== expected)) return false
+        paused = null
+        owner = null
+        return true
+    }
+    private var owner: String? = null
+    private var writing = false
+    private var manual = false
+    @Synchronized fun cancelPendingAi(): Boolean {
+        if (owner == null || writing || manual) return false
+        paused = null
+        owner = null
+        return true
+    }
+    @Synchronized fun reserve(id: String, manualRequest: Boolean = false): Boolean {
+        if (paused != null || writing || (owner != null && owner != id)) return false
+        if (owner != null && manual != manualRequest) return false
+        manual = manualRequest
+        owner = id
+        return true
+    }
+    @Synchronized fun waiting(id: String) = owner == id && !writing && paused == null
     @Synchronized fun busy() = owner != null
     @Synchronized fun start(id: String): Boolean {
         if (!waiting(id)) return false
@@ -60,24 +108,50 @@ internal class BackupSlot {
         return true
     }
     @Synchronized fun release(id: String, writer: Boolean): Boolean {
-        if (id != owner || writer != writing) return false
+        if (paused != null || id != owner || writer != writing) return false
         owner = null
         writing = false
         return true
     }
 }
 
+internal fun recoveryHistory(interrupted: Boolean, phase: String?, history: String): String {
+    if (!interrupted) return history
+    val where = phase?.takeIf { it.isNotBlank() }?.let { "（最后记录：$it）" }.orEmpty()
+    return "上次任务中断$where，未确认新档。请检查目录后手动重试。" +
+        if (history.isBlank()) "" else "\n以下为历史结果，不代表本次成功：\n$history"
+}
+
 internal object DevelopmentBackup {
     private val slot = BackupSlot()
+    @Volatile private var permissionEpoch = 0L
+    private fun snapshotBytes(c: Context): Long {
+        val db = c.getDatabasePath(SQLiteConfiguration.DATABASE_NAME)
+        return db.length() + File(db.path + "-wal").length()
+    }
+    fun spaceHint(c: Context): String {
+        val available = c.cacheDir.usableSpace
+        val threshold = snapshotBytes(c) + RECOVERY_RESERVE
+        fun size(n: Long) = android.text.format.Formatter.formatFileSize(c, n)
+        val advice = if (available < threshold) "请先释放空间。" else "附件和输出 ZIP 还需要额外空间。"
+        return "本机可用 ${size(available)} · 快照预检门槛 ${size(threshold)}。$advice"
+    }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val progress = MutableStateFlow("")
     val status: StateFlow<String> = progress
     private fun prefs(c: Context) = c.getSharedPreferences("studio.protection.v1", Context.MODE_PRIVATE)
     fun tree(context: Context): Uri? = prefs(context).getString("tree", null)?.let(Uri::parse)
     fun enabled(context: Context) = prefs(context).getBoolean("ai", false) && tree(context) != null
-    fun last(context: Context): String = if (!slot.busy() && prefs(context).getBoolean("unfinished", false))
-        "上次任务中断，未确认新档。请手动重试。" else listOfNotNull(prefs(context).getString("manualResult", null), prefs(context).getString("aiResult", null))
-            .joinToString("\n").ifBlank { prefs(context).getString("last", "").orEmpty() }
+    @Synchronized fun last(context: Context): String {
+        val p = prefs(context)
+        val history = listOfNotNull(p.getString("manualResult", null), p.getString("aiResult", null))
+            .joinToString("\n").ifBlank { p.getString("last", "").orEmpty() }
+        return recoveryHistory(!slot.busy() && p.getBoolean("unfinished", false), p.getString("phase", null), history)
+    }
+    private fun phase(c: Context, value: String) {
+        prefs(c).edit().putString("phase", value).apply()
+        progress.value = value
+    }
     @Synchronized fun choose(context: Context, uri: Uri): Boolean {
         if (slot.busy() || uri.scheme != "content" || uri.authority != "com.android.externalstorage.documents" ||
             !DocumentsContract.isTreeUri(uri) || DocumentsContract.getTreeDocumentId(uri).substringAfter(':', "").isBlank()) return false
@@ -86,16 +160,39 @@ internal object DevelopmentBackup {
         return prefs(context).edit().putString("tree", uri.toString()).commit()
     }
     @Synchronized fun enable(context: Context, enabled: Boolean) {
+        if (!enabled) {
+            permissionEpoch++
+            if (slot.cancelPendingAi()) record(context, "预约已关闭，未更新恢复点", true)
+        }
         prefs(context).edit().putBoolean("ai", enabled && tree(context) != null).apply()
     }
+    @Synchronized fun pause(c: Context, run: Uuid, link: ApprovalLink) {
+        if (!enabled(c) || !slot.pause(run.toString(), link)) return
+        phase(c, "预约等待工具审批 · 最多 15 分钟，尚未备份")
+        scope.launch {
+            delay(900_000L)
+            synchronized(this@DevelopmentBackup) {
+                if (slot.dropPause(link)) record(c, "审批等待超时，请重新预约", true)
+            }
+        }
+    }
+    @Synchronized fun continueOrDrop(c: Context, chat: Uuid, run: Uuid, link: ApprovalLink?) {
+        if (!slot.pausedFor(chat.toString())) return
+        if (link != null && enabled(c) && slot.resume(run.toString(), link)) {
+            phase(c, "已续接预约 · 等待最终回复保存")
+        } else if (slot.dropPause()) record(c, "审批未通过或轮次变化，请重新预约", true)
+    }
     fun waiting(run: Uuid) = slot.waiting(run.toString())
-    @Synchronized private fun schedule(c: Context, id: String): Boolean {
-        if (tree(c) == null || !slot.reserve(id)) return false
-        if (!prefs(c).edit().putBoolean("unfinished", true).commit()) {
+    @Synchronized private fun schedule(c: Context, id: String, manual: Boolean = false): Boolean {
+        if (!manual && !enabled(c)) return false
+        if (slot.waiting(id)) return true
+        if (tree(c) == null || !slot.reserve(id, manual)) return false
+        val initial = if (manual) "手动 · 准备备份" else "已预约 · 等待本轮回复保存"
+        if (!prefs(c).edit().putBoolean("unfinished", true).putString("phase", initial).commit()) {
             slot.release(id, false)
             return false
         }
-        progress.value = "已预约 · 等待本轮回复保存"
+        progress.value = initial
         return true
     }
     fun tools(context: Context, chat: Uuid, run: Uuid) = listOf(
@@ -111,32 +208,42 @@ internal object DevelopmentBackup {
     )
     fun manual(context: Context): Boolean {
         val id = Uuid.random().toString()
-        if (!schedule(context, id)) return false
+        if (!schedule(context, id, manual = true)) return false
         start(context.applicationContext, id, RecoveryProof(null, null))
         return true
     }
-    fun finish(context: Context, chat: Uuid, run: Uuid, reply: Uuid) {
-        if (enabled(context)) start(context.applicationContext, run.toString(), RecoveryProof(chat.toString(), reply.toString()))
+    @Synchronized fun finish(context: Context, chat: Uuid, run: Uuid, node: MessageNode) {
+        if (enabled(context)) start(context.applicationContext, run.toString(),
+            RecoveryProof(chat.toString(), node.currentMessage.id.toString(), node))
+        else abandon(context, run, "预约已关闭")
     }
-    @Synchronized fun abandon(context: Context, run: Uuid) {
-        if (slot.release(run.toString(), false)) record(context, "本轮未正常结束或预约已撤销，未更新恢复点", true)
+    @Synchronized fun abandon(context: Context, run: Uuid, reason: String = "生成中断或预约已撤销") {
+        if (slot.release(run.toString(), false)) record(context, "$reason，未更新恢复点", true)
     }
     private fun record(c: Context, result: String, ai: Boolean) {
         val label = "${java.text.DateFormat.getDateTimeInstance().format(java.util.Date())} · $result"
-        prefs(c).edit().putString(if (ai) "aiResult" else "manualResult", (if (ai) "预约：" else "手动：") + label).putBoolean("unfinished", false).apply()
+        prefs(c).edit().putString(if (ai) "aiResult" else "manualResult", (if (ai) "预约：" else "手动：") + label).putBoolean("unfinished", false).remove("phase").apply()
         progress.value = result
     }
     private fun start(c: Context, id: String, proof: RecoveryProof) {
+        val epoch = permissionEpoch
         if (!slot.start(id)) return
         progress.value = "正在生成并检查恢复点…"
         scope.launch {
+            val source = if (proof.chat == null) "手动" else "预约"
             var ok = false
             val result = try {
+                phase(c, "$source · 检查目录与空间")
                 proof.stage = "读取目录授权"
                 val target = requireNotNull(tree(c))
+                RecoveryPublisher.checkTree(c, target)
+                proof.stage = "检查快照空间"
+                checkRecoverySpace(c.cacheDir.usableSpace, snapshotBytes(c))
+                phase(c, "$source · 创建快照及打包")
                 proof.stage = "创建备份"
                 val archive = getKoin().get<BackupManager>().buildArchive(true, true, proof)
                 try {
+                    phase(c, "$source · 检查 ZIP")
                     proof.stage = "检查 ZIP"
                     ZipFile(archive).use { zip ->
                         for (name in listOf("settings.json", DatabaseBackup.ARCHIVE_DATABASE, "recovery/manifest.txt")) {
@@ -144,13 +251,19 @@ internal object DevelopmentBackup {
                         }
                     }
                     proof.stage = "核对预约授权"
-                    check(proof.chat == null || enabled(c))
-                    val bytes = RecoveryPublisher.publish(c, target, archive) { proof.stage = it; progress.value = it }
+                    if (proof.chat != null && (epoch != permissionEpoch || !enabled(c))) {
+                        throw ReservationRevoked()
+                    }
+                    val bytes = RecoveryPublisher.publish(c, target, archive) { stage ->
+                        proof.stage = stage
+                        phase(c, "$source · $stage")
+                    }
                     ok = true
                     "恢复点已校验 · $bytes 字节 · L3-Studio-Recovery"
                 } finally { archive.delete() }
             } catch (e: Exception) {
-                if (e.message?.startsWith("新档已校验") == true) "新档已写入，旧档清理未确认，请检查目录"
+                if (e is ReservationRevoked) "预约授权已撤销，未发布新档"
+                else if (e.message?.startsWith("新档已校验") == true) "新档已写入，旧档清理未确认，请检查目录"
                 else "${proof.stage}失败 · ${recoveryErrorCode(e)}，暂缓更新"
             }
             synchronized(this@DevelopmentBackup) {
@@ -170,11 +283,18 @@ internal object DevelopmentBackup {
     }
 }
 
+// Lower bound, not a prediction of ZIP compression. Leave headroom for the live database.
+private class ReservationRevoked : Exception()
+private const val RECOVERY_RESERVE = 256L * 1024 * 1024
+internal fun checkRecoverySpace(available: Long, required: Long) {
+    if (required < 0 || available - RECOVERY_RESERVE < required) throw java.io.IOException("ENOSPC")
+}
+
 internal fun recoveryErrorCode(e: Throwable): String {
     val chain = generateSequence(e) { it.cause }.take(6).toList()
     return when {
         chain.any { it is SecurityException } -> "权限失效，请重新选目录"
-        chain.any { it.message?.contains("ENOSPC") == true } -> "存储不足"
+        chain.any { it.message?.contains("ENOSPC") == true || it.javaClass.simpleName == "SQLiteFullException" } -> "存储不足"
         chain.any { it is java.io.FileNotFoundException } -> "文件或目录不可用"
         else -> chain.last().javaClass.simpleName.take(48)
     }

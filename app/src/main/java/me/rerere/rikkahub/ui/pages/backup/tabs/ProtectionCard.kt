@@ -78,6 +78,11 @@ internal fun ProtectionCard() {
         }
         if (expanded) {
             val directory = tree
+            val spaceHint by produceState<String?>(null, context, status) {
+                value = withContext(Dispatchers.IO) {
+                    runCatching { DevelopmentBackup.spaceHint(context) }.getOrNull()
+                }
+            }
             val folder by produceState<String?>(null, directory, context) {
                 value = null
                 if (directory != null) {
@@ -106,6 +111,7 @@ internal fun ProtectionCard() {
                     style = type.bodyMedium
                 )
                 Text("正常情况下，本目录仅保留最新的一份有效备份。", style = type.bodySmall)
+                spaceHint?.let { Text(it, style = type.bodySmall, color = colors.onSurfaceVariant) }
                 OutlinedButton(
                     modifier = Modifier.fillMaxWidth(),
                     onClick = {
@@ -147,7 +153,7 @@ internal fun ProtectionCard() {
                     Column(Modifier.weight(1f)) {
                         Text("允许 AI 预约备份", style = type.titleSmall)
                         Text(
-                            "默认关闭，不影响手动备份。预约仅限主对话，在本轮结束时执行，不能安装应用。",
+                            "仅限主对话。保存最终回复后执行，不会安装应用。关闭可撤销尚未发布的预约；已开始写入的文件会继续处理。不影响手动备份。",
                             style = type.bodySmall, color = colors.onSurfaceVariant
                         )
                     }

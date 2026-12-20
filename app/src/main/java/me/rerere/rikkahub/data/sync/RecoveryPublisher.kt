@@ -31,6 +31,10 @@ internal object RecoveryPublisher {
         val root = checkTree(context, tree)
         val size = archive.length()
         require(archive.isFile && size > 0)
+        if (root.startsWith("primary:")) {
+            stage("检查目标空间")
+            checkRecoverySpace(context.cacheDir.usableSpace, size)
+        }
         val resolver = context.contentResolver
         val store = Store(resolver, tree)
         val prefs = context.getSharedPreferences("studio.verified.recovery.v2", Context.MODE_PRIVATE)
@@ -73,7 +77,7 @@ internal object RecoveryPublisher {
         return size
     }
 
-    private fun checkTree(context: Context, tree: Uri): String {
+    fun checkTree(context: Context, tree: Uri): String {
         require(tree.scheme == "content" && tree.authority == AUTHORITY &&
             tree.pathSegments.size == 2 && tree.pathSegments.first() == "tree"
         ) { "请选择本机外部存储中的文件夹" }

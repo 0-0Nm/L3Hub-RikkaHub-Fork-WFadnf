@@ -79,6 +79,7 @@ class BackupManager(
                         zip.closeEntry()
                     }
                     addFile(zip, snapshot, DatabaseBackup.ARCHIVE_DATABASE)
+                    if (proof != null) snapshot.delete() // staging only; release space before attachments
                 }
                 // Only the selected appearance resource, never the entire private directory.
                 if (iconFile != null && iconFile.isFile && iconFile.length() > 0) {
@@ -102,6 +103,11 @@ class BackupManager(
                             }
                             val relative = file.relativeTo(directory).invariantSeparatorsPath
                             PendingRestore.resolveInside(directory, relative)
+                            if (proof != null && file.length() >= 1024 * 1024) {
+                                proof.stage = "检查附件空间"
+                                checkRecoverySpace(context.cacheDir.usableSpace, file.length())
+                                proof.stage = "打包附件"
+                            }
                             addFile(zip, file, "$folder/$relative")
                         }
                     }
