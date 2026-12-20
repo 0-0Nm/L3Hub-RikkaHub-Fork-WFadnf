@@ -122,3 +122,26 @@ internal fun formatSubAgentRoundResult(
     }
     append(answer.trim())
 }
+
+/** A stop request can come from app controls or another authorized client, not necessarily a tap. */
+internal class RequestedGenerationStop : CancellationException("Stop requested")
+
+/** Never send provider error text, request URLs or stack traces to the parent. */
+internal fun subAgentFailureReason(cause: Throwable?): String {
+    if (cause is RequestedGenerationStop) return "[STOP_REQUESTED] stopped by explicit request"
+    if (cause is kotlinx.coroutines.TimeoutCancellationException) return "[TIMEOUT] generation timed out"
+    if (cause is CancellationException) return "[CANCELLED] generation was cancelled; origin unknown"
+    var current = cause
+    repeat(10) {
+        val error = current ?: return "[FAILED] generation failed"
+        when (error) {
+            is java.net.SocketTimeoutException, is java.util.concurrent.TimeoutException,
+            is kotlinx.coroutines.TimeoutCancellationException -> return "[TIMEOUT] generation timed out"
+            is java.net.SocketException, is java.net.UnknownHostException,
+            is javax.net.ssl.SSLException -> return "[NETWORK] connection failed or was interrupted"
+            is me.rerere.ai.util.HttpException -> return "[HTTP] request returned an error"
+        }
+        current = error.cause
+    }
+    return "[FAILED] generation failed"
+}

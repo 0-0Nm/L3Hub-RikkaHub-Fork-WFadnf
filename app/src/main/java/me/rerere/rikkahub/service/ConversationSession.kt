@@ -421,6 +421,15 @@ class ConversationSession(
     // 生成任务（内聚在 session 中）
     private val _generationJob = MutableStateFlow<Job?>(null)
     private val activeJobs = mutableSetOf<Job>()
+    // A handled exception can leave the coroutine technically successful. Scope it to its job.
+    private val handledFailures = mutableMapOf<Job, Throwable>()
+
+    @Synchronized
+    internal fun noteGenerationFailure(job: Job?, error: Throwable) {
+        if (job != null && job in activeJobs && error !is CancellationException) {
+            handledFailures.putIfAbsent(job, error)
+        }
+    }
     val generationJob: StateFlow<Job?> = _generationJob.asStateFlow()
     val isGenerating: Boolean get() = _generationJob.value?.isActive == true
 
@@ -487,13 +496,14 @@ class ConversationSession(
         job?.invokeOnCompletion { cause ->
             synchronized(this) {
                 activeJobs.remove(job)
+                val recordedFailure = handledFailures.remove(job)
                 // Also propagate cancellation when a queued coroutine never entered its body.
                 if (!cancelPrevious && cause is CancellationException) previous?.cancel()
                 // A replaced job must not clear or advance its successor.
                 if (_generationJob.compareAndSet(job, null)) {
                     val finishedActivity = _activity.value
                     _activity.value = null
-                    onGenerationFinished(id, cause, finishedActivity)
+                    onGenerationFinished(id, cause ?: recordedFailure, finishedActivity)
                     if (refCount.get() <= 0) scheduleIdleCheck()
                 }
             }
@@ -510,9 +520,9 @@ class ConversationSession(
     }
 
     @Synchronized
-    fun cancelJobs(): List<Job> = activeJobs.toList().also { jobs ->
+    fun cancelJobs(reason: CancellationException? = null): List<Job> = activeJobs.toList().also { jobs ->
         // Cancel waiters first so a predecessor finishing cannot start the next approval.
-        jobs.asReversed().forEach { it.cancel() }
+        jobs.asReversed().forEach { it.cancel(reason) }
     }
 
     private fun scheduleIdleCheck() {

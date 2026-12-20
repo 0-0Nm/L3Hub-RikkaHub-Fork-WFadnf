@@ -71,6 +71,8 @@ import me.rerere.rikkahub.data.ai.subagent.admitContinuation
 import me.rerere.rikkahub.data.ai.subagent.subAgentLabel
 import me.rerere.rikkahub.data.ai.subagent.SubAgentRoundDisposition
 import me.rerere.rikkahub.data.ai.subagent.classifySubAgentRound
+import me.rerere.rikkahub.data.ai.subagent.subAgentFailureReason
+import me.rerere.rikkahub.data.ai.subagent.RequestedGenerationStop
 import me.rerere.rikkahub.data.ai.subagent.formatSubAgentRoundFailure
 import me.rerere.rikkahub.data.ai.subagent.formatSubAgentRoundResult
 import me.rerere.rikkahub.data.ai.subagent.settleSubAgentClaims
@@ -931,13 +933,13 @@ class ChatService(
             SubAgentRoundDisposition.CANCELLED -> {
                 setSubAgentState(session, SUB_AGENT_STATE_STOPPED)
                 subAgentResultStore.recordAbort(parentConversationId, session.id)
-                notifySubAgentNoResult(session, parentConversationId, "it was cancelled before producing a result")
+                notifySubAgentNoResult(session, parentConversationId, subAgentFailureReason(cause))
                 return
             }
             SubAgentRoundDisposition.FAILED -> {
                 setSubAgentState(session, SUB_AGENT_STATE_FAILED)
                 subAgentResultStore.recordAbort(parentConversationId, session.id)
-                notifySubAgentNoResult(session, parentConversationId, "generation failed")
+                notifySubAgentNoResult(session, parentConversationId, subAgentFailureReason(cause))
                 return
             }
             SubAgentRoundDisposition.AWAITING_APPROVAL -> {
@@ -1800,8 +1802,9 @@ class ChatService(
         UIMessage(role = MessageRole.USER, parts = this).toMessageNode()
 
     // 发送、重新生成和审批失败时报告错误并暂停队列，排队的消息等用户处理完再继续
-    private fun reportFailure(session: ConversationSession, error: Exception, @StringRes title: Int) {
+    private suspend fun reportFailure(session: ConversationSession, error: Exception, @StringRes title: Int) {
         if (error is CancellationException) throw error
+        session.noteGenerationFailure(currentCoroutineContext()[Job], error)
         session.inbox.pause()
         addError(error, session.id, title = context.getString(title))
     }
@@ -2104,6 +2107,7 @@ class ChatService(
             appEventBus.tryEmit(AppEvent.ChatGenerationEnded(conversationId, senderName, null))
             throw e
         } catch (e: InvalidMcpServerNamesException) {
+            session.noteGenerationFailure(currentCoroutineContext()[Job], e)
             session.inbox.pause()
             addError(
                 error = IllegalStateException(
@@ -2113,6 +2117,7 @@ class ChatService(
             )
             return TurnResult.Failed
         } catch (e: Exception) {
+            session.noteGenerationFailure(currentCoroutineContext()[Job], e)
             // 兜底取消 Live Update 通知（生成开始前失败时上面的 finally 不会执行）
             appEventBus.tryEmit(AppEvent.ChatGenerationEnded(conversationId, senderName, null))
             session.inbox.pause()
@@ -2895,7 +2900,7 @@ class ChatService(
         val session = sessionManager.get(conversationId) ?: return
         val jobs = synchronized(session) {
             session.inbox.pause()
-            session.cancelJobs()
+            session.cancelJobs(RequestedGenerationStop())
         }
         if (jobs.isEmpty()) return
         jobs.forEach { it.join() }

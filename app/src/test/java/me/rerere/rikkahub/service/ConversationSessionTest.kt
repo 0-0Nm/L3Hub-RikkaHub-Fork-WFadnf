@@ -30,6 +30,31 @@ import org.junit.Test
 import kotlin.uuid.Uuid
 
 class ConversationSessionTest {
+    @Test fun handledFailureIsScopedToItsJobAndStopRemainsDistinct() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val id = Uuid.random()
+        val causes = mutableListOf<Throwable?>()
+        val session = ConversationSession(id, Conversation.ofId(id), scope, FakeConversationStore(), {},
+            onGenerationFinished = { _, cause, _ -> causes.add(cause) })
+        try {
+            val failure = java.net.ConnectException()
+            session.setJob(scope.launch(start = CoroutineStart.LAZY) {
+                session.noteGenerationFailure(coroutineContext[kotlinx.coroutines.Job], failure)
+            })
+            session.setJob(scope.launch(start = CoroutineStart.LAZY) {})
+            session.setJob(scope.launch(start = CoroutineStart.LAZY) { awaitCancellation() })
+            val stop = me.rerere.rikkahub.data.ai.subagent.RequestedGenerationStop()
+            session.cancelJobs(stop).forEach { it.join() }
+            assertEquals(3, causes.size)
+            assertSame(failure, causes[0])
+            assertNull(causes[1])
+            assertSame(stop, causes[2])
+        } finally {
+            session.cleanup()
+            scope.cancel()
+        }
+    }
+
     @Test
     fun `metadata edits survive reopening and final generation save`() = runBlocking {
         val id = Uuid.random()
