@@ -86,6 +86,20 @@ class BackupManagerTest {
         ZipFile(archive).use { assertTrue(it.getEntry(DatabaseBackup.SHM) != null) }
     }
 
+    @Test fun settingsOnlyDoesNotCarryLastConversationAndPreservesStartupFlag() = runBlocking {
+        val archive = manager.createBackup(includeDatabase = false, includeFiles = false)
+        val exported = ZipFile(archive).use { zip ->
+            JsonInstant.parseToJsonElement(zip.getInputStream(zip.getEntry("settings.json")).bufferedReader().use { it.readText() }).jsonObject
+        }
+        val key = "create_new_conversation_on_start"
+        assertEquals(context.getSharedPreferences("rikkahub.preferences", Context.MODE_PRIVATE).getBoolean(key, true).toString(),
+            exported.getValue(key).jsonPrimitive.content)
+        manager.stageRestore(archive, includeDatabase = false, includeFiles = false)
+        val staged = JsonInstant.parseToJsonElement(File(context.noBackupFilesDir, "backup-restore/pending/settings.json").readText()).jsonObject
+        assertEquals(exported[key], staged[key])
+        assertFalse(staged.containsKey("lastConversationId"))
+    }
+
     @Test fun newArchiveContainsStandaloneDatabaseAndNoWalOrShm() = runBlocking {
         val archive = manager.createBackup(includeDatabase = true, includeFiles = false)
         ZipFile(archive).use { zip ->

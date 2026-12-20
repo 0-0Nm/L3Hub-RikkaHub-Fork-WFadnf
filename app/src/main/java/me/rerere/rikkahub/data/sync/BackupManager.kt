@@ -1,6 +1,9 @@
 package me.rerere.rikkahub.data.sync
 
 import android.content.Context
+import android.net.Uri
+import kotlinx.serialization.json.booleanOrNull
+import me.rerere.rikkahub.data.model.FloatingBubbleIcon
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -49,12 +52,16 @@ class BackupManager(
         val staging = Files.createTempDirectory(context.cacheDir.toPath(), "backup-").toFile()
         try {
             val settings = settingsStore.awaitLoaded()
+            val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            val iconFile = bubbleFile(context, settings.displaySetting.floatingBubbleIcon)
             ZipOutputStream(FileOutputStream(archive)).use { zip ->
                 zip.putNextEntry(ZipEntry("settings.json"))
                 val settingsJson = json.encodeSettings(
                     settings = settings,
                     launchCount = settingsStore.launchCountFlow.first(),
                     appLanguageTag = AppLanguage.currentTag(context),
+                    newOnStart = prefs.getBoolean(NEW_ON_START, true),
+                    lastChat = if (includeDatabase) validBackupChat(prefs.getString(LAST_CHAT, null)) else null,
                 )
                 zip.write(settingsJson.toByteArray(Charsets.UTF_8))
                 zip.closeEntry()
@@ -62,6 +69,10 @@ class BackupManager(
                     val snapshot = File(staging, SQLiteConfiguration.DATABASE_NAME)
                     DatabaseBackup.createSnapshot(database.openHelper.writableDatabase, snapshot)
                     addFile(zip, snapshot, DatabaseBackup.ARCHIVE_DATABASE)
+                }
+                // Only the selected appearance resource, never the entire private directory.
+                if (iconFile != null && iconFile.isFile && iconFile.length() > 0) {
+                    addFile(zip, iconFile, ICON_ENTRY)
                 }
                 if (includeFiles) {
                     for (folder in ATTACHMENT_FOLDERS) {
@@ -104,6 +115,7 @@ class BackupManager(
                     val payload = File(staging, "payload")
                     val stagedDatabase = File(payload, "database/${SQLiteConfiguration.DATABASE_NAME}")
                     val stagedWal = File(stagedDatabase.path + "-wal")
+                    val stagedIcon = File(staging, "appearance-icon")
                     val seen = mutableSetOf<String>()
                     var restoredEntries = 0
                     ZipFile(archive).use { zip ->
@@ -112,6 +124,7 @@ class BackupManager(
                             if (entry.isDirectory) continue
                             val target = when (entry.name) {
                                 "settings.json" -> File(staging, "settings.json")
+                                ICON_ENTRY -> stagedIcon
                                 DatabaseBackup.ARCHIVE_DATABASE -> if (includeDatabase) stagedDatabase else null
                                 DatabaseBackup.WAL -> if (includeDatabase) stagedWal else null
                                 DatabaseBackup.SHM -> null // Rebuilt by SQLite; never restore shared-memory state.
@@ -136,6 +149,11 @@ class BackupManager(
                     }
                     require(restoredEntries > 0) { "No selected data found in the backup" }
                     require(!stagedWal.exists() || stagedDatabase.exists()) { "Backup WAL has no matching database" }
+                    val settingsFile = File(staging, "settings.json")
+                    require(!stagedIcon.exists() || settingsFile.exists()) { "Orphan appearance icon" }
+                    val fields = if (settingsFile.exists()) json.parseToJsonElement(settingsFile.readText()).jsonObject else null
+                    val newOnStart = (fields?.get(NEW_ON_START) as? JsonPrimitive)?.booleanOrNull
+                    var lastChat: String? = null
                     if (stagedDatabase.exists()) {
                         DatabaseBackup.normalize(context, stagedDatabase)
                         // Reject unsupported schemas before publishing; run supported old migrations on the copy.
@@ -145,6 +163,8 @@ class BackupManager(
                             BackupPaths.rewriteDatabase(room.openHelper.writableDatabase, context.filesDir)
                             // 换设备/换包名后 Keystore 密钥不同，清掉解不开的 SSH 凭据
                             SshCredentialSanitizer.dropUnreadable(room.openHelper.writableDatabase)
+                            val candidate = validBackupChat((fields?.get(LAST_CHAT) as? JsonPrimitive)?.contentOrNull)
+                            lastChat = if (candidate != null && room.conversationDao().existsById(candidate)) candidate else ""
                             DatabaseBackup.checkpoint(room.openHelper.writableDatabase)
                         } finally {
                             room.close()
@@ -152,11 +172,28 @@ class BackupManager(
                         DatabaseBackup.removeSidecars(stagedDatabase)
                     }
 
-                    val settingsFile = File(staging, "settings.json")
                     if (settingsFile.exists()) {
                         val migrated = SettingsJsonMigrator.migrate(settingsFile.readText())
                         val rewritten = BackupPaths.rewrite(migrated, context.filesDir)
-                        val settings = json.decodeFromString<Settings>(rewritten)
+                        var settings = json.decodeFromString<Settings>(rewritten)
+                        val incoming = settings.displaySetting.floatingBubbleIcon
+                        if (incoming is FloatingBubbleIcon.Image) {
+                            val selected = if (stagedIcon.isFile && stagedIcon.length() > 0) {
+                                val relative = "${FileFolders.BUBBLE_ICON}/${java.util.UUID.randomUUID()}.img"
+                                val target = PendingRestore.resolveInside(File(payload, "files"), relative)
+                                check(target.parentFile!!.isDirectory || target.parentFile!!.mkdirs())
+                                Files.move(stagedIcon.toPath(), target.toPath())
+                                FloatingBubbleIcon.Image(Uri.fromFile(File(context.filesDir, relative)).toString())
+                            } else {
+                                val existing = settingsStore.awaitLoaded().displaySetting.floatingBubbleIcon
+                                when {
+                                    usableBubble(context, incoming) -> incoming
+                                    existing !is FloatingBubbleIcon.Image || usableBubble(context, existing) -> existing
+                                    else -> FloatingBubbleIcon.AppLogo
+                                }
+                            }
+                            settings = settings.copy(displaySetting = settings.displaySetting.copy(floatingBubbleIcon = selected))
+                        }
                         require(!settings.init) { "Backup contains uninitialized settings" }
                         // Persist the migrated value once, including generated IDs, for restart/retry consistency.
                         PendingRestore.writeDurably(
@@ -165,6 +202,8 @@ class BackupManager(
                                 settings = settings,
                                 launchCount = json.launchCountOf(rewritten),
                                 appLanguageTag = json.appLanguageTagOf(rewritten).orEmpty(),
+                                newOnStart = newOnStart,
+                                lastChat = lastChat,
                             )
                         )
                     }
@@ -206,6 +245,24 @@ class BackupManager(
         private val NESTED_ATTACHMENT_FOLDERS = setOf(FileFolders.SKILLS, FileFolders.MEDIA_CREATION)
 
         // 启动次数不在 Settings 里，备份文件里仍放在 settings.json 的这个字段，和旧备份保持一致
+        private const val PREFS = "rikkahub.preferences"
+        private const val NEW_ON_START = "create_new_conversation_on_start"
+        private const val LAST_CHAT = "lastConversationId"
+        private const val ICON_ENTRY = "appearance/bubble_icon"
+
+        private fun bubbleFile(context: Context, icon: FloatingBubbleIcon): File? {
+            if (icon !is FloatingBubbleIcon.Image) return null
+            val uri = Uri.parse(icon.url)
+            if (uri.scheme != "file" || !uri.authority.isNullOrEmpty()) return null
+            val dir = File(context.filesDir, FileFolders.BUBBLE_ICON)
+            val file = File(uri.path ?: return null)
+            return file.takeIf { it.parentFile == dir && it.canonicalFile.parentFile == dir.canonicalFile &&
+                dir.canonicalFile.parentFile == context.filesDir.canonicalFile }
+        }
+
+        private fun usableBubble(context: Context, icon: FloatingBubbleIcon): Boolean =
+            bubbleFile(context, icon)?.let { it.isFile && it.length() > 0 } == true
+
         private const val LAUNCH_COUNT_KEY = "launchCount"
         // L3Hub 的语言选择存在 SharedPreferences 里，不随 Settings 走，备份时单独带上
         private const val APP_LANGUAGE_KEY = "appLanguageTag"
@@ -214,12 +271,16 @@ class BackupManager(
             settings: Settings,
             launchCount: Int,
             appLanguageTag: String,
+            newOnStart: Boolean?,
+            lastChat: String?,
         ): String {
             val fields = (encodeToJsonElement(settings).jsonObject + (LAUNCH_COUNT_KEY to JsonPrimitive(launchCount)))
                 .toMutableMap()
             if (appLanguageTag.isNotBlank()) {
                 fields[APP_LANGUAGE_KEY] = JsonPrimitive(appLanguageTag)
             }
+            newOnStart?.let { fields[NEW_ON_START] = JsonPrimitive(it) }
+            lastChat?.let { fields[LAST_CHAT] = JsonPrimitive(it) }
             return encodeToString(JsonObject(fields))
         }
 
@@ -245,8 +306,21 @@ class BackupManager(
                     settings = json.decodeFromString<Settings>(settingsJson),
                     launchCount = json.launchCountOf(settingsJson),
                 )
+                val fields = json.parseToJsonElement(settingsJson).jsonObject
+                val startup = (fields[NEW_ON_START] as? JsonPrimitive)?.booleanOrNull
+                val last = (fields[LAST_CHAT] as? JsonPrimitive)?.contentOrNull
+                if (startup != null || last != null) {
+                    val edit = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                    startup?.let { edit.putBoolean(NEW_ON_START, it) }
+                    if (last != null) edit.putString(LAST_CHAT, validBackupChat(last))
+                    check(edit.commit()) { "Cannot restore startup preferences" }
+                }
                 json.appLanguageTagOf(settingsJson)?.let { tag -> AppLanguage.setTag(context, tag) }
             }
         }
     }
+}
+
+internal fun validBackupChat(raw: String?): String? = raw?.takeIf { value ->
+    value.length == 36 && runCatching { java.util.UUID.fromString(value).toString() == value }.getOrDefault(false)
 }
