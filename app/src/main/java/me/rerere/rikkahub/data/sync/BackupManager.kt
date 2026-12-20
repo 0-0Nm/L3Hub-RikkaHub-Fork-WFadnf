@@ -70,9 +70,10 @@ class BackupManager(
                 zip.closeEntry()
                 if (includeDatabase) {
                     val snapshot = File(staging, SQLiteConfiguration.DATABASE_NAME)
+                    proof?.stage = "创建数据库快照"
                     DatabaseBackup.createSnapshot(database.openHelper.writableDatabase, snapshot)
                     if (proof != null) {
-                        proof.validate(snapshot)
+                        proof.validate(context, snapshot)
                         zip.putNextEntry(ZipEntry("recovery/manifest.txt"))
                         zip.write(proof.manifest(context).toByteArray(Charsets.UTF_8))
                         zip.closeEntry()

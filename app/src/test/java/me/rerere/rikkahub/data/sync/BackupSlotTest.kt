@@ -4,6 +4,12 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class BackupSlotTest {
+    @Test fun failuresDoNotExposePathsOrChatData() {
+        assertEquals("存储不足", recoveryErrorCode(java.io.IOException("ENOSPC /private")))
+        assertEquals("权限失效，请重新选目录", recoveryErrorCode(SecurityException("private")))
+        assertEquals("IOException", recoveryErrorCode(java.io.IOException("private")))
+    }
+
     @Test fun duplicateAndForeignRequestsCannotStartOrReleaseAnotherWriter() {
         val slot = BackupSlot()
         assertFalse(slot.start("a"))

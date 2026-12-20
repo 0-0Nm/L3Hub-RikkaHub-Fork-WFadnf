@@ -5,7 +5,9 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.Context
 import android.content.Intent
-import android.database.sqlite.SQLiteDatabase
+import io.requery.android.database.sqlite.SQLiteDatabase
+import io.requery.android.database.sqlite.SQLiteDatabaseConfiguration
+import me.rerere.rikkahub.data.db.SQLiteConfiguration
 import android.net.Uri
 import android.provider.DocumentsContract
 import java.io.File
@@ -21,17 +23,23 @@ import me.rerere.ai.ui.UIMessagePart
 import org.koin.java.KoinJavaComponent.getKoin
 
 internal data class RecoveryProof(val chat: String?, val reply: String?) {
-    fun validate(snapshot: File) {
-        SQLiteDatabase.openDatabase(snapshot.absolutePath, null, SQLiteDatabase.OPEN_READONLY).use { db ->
-            db.rawQuery("PRAGMA quick_check", null).use { check(it.moveToFirst() && it.getString(0) == "ok") }
+    var stage: String = "准备"
+    fun validate(context: Context, snapshot: File) {
+        stage = "打开快照"
+        val config = SQLiteConfiguration.configure(context,
+            SQLiteDatabaseConfiguration(snapshot.absolutePath, SQLiteDatabase.OPEN_READONLY))
+        SQLiteDatabase.openDatabase(config, null) { error("Snapshot corrupt") }.use { db ->
+            stage = "数据库检查"
+            db.query("PRAGMA quick_check").use { check(it.moveToFirst() && it.getString(0) == "ok" && !it.moveToNext()) }
             if (chat != null) {
+                stage = "核对本轮回复"
                 val id = requireNotNull(reply)
-                db.rawQuery(
-                    "SELECT 1 FROM message_node WHERE conversation_id=? AND json_extract(messages, '$[' || select_index || '].id')=? LIMIT 1",
-                    arrayOf(chat, id),
-                ).use { check(it.moveToFirst()) }
+                val sql = "SELECT 1 FROM message_node WHERE conversation_id=? AND json_extract(messages, '$[' || select_index || '].id')=? LIMIT 1"
+                val reader: androidx.sqlite.db.SupportSQLiteDatabase = db
+                reader.query(sql, arrayOf(chat, id)).use { check(it.moveToFirst()) }
             }
         }
+        stage = "打包数据库与附件"
     }
     fun manifest(c: Context) = "L3 Studio / ${c.packageName}\nVersion: ${c.packageManager.getPackageInfo(c.packageName, 0).versionName}\nTime: ${System.currentTimeMillis()}\nConversation: ${chat ?: "manual"}\nReply: ${reply ?: "manual"}\nRestore from the original ZIP using a compatible Studio build.\n"
 }
@@ -68,7 +76,8 @@ internal object DevelopmentBackup {
     fun tree(context: Context): Uri? = prefs(context).getString("tree", null)?.let(Uri::parse)
     fun enabled(context: Context) = prefs(context).getBoolean("ai", false) && tree(context) != null
     fun last(context: Context): String = if (!slot.busy() && prefs(context).getBoolean("unfinished", false))
-        "上次任务中断，未确认新档。请手动重试。" else prefs(context).getString("last", "").orEmpty()
+        "上次任务中断，未确认新档。请手动重试。" else listOfNotNull(prefs(context).getString("manualResult", null), prefs(context).getString("aiResult", null))
+            .joinToString("\n").ifBlank { prefs(context).getString("last", "").orEmpty() }
     @Synchronized fun choose(context: Context, uri: Uri): Boolean {
         if (slot.busy() || uri.scheme != "content" || uri.authority != "com.android.externalstorage.documents" ||
             !DocumentsContract.isTreeUri(uri) || DocumentsContract.getTreeDocumentId(uri).substringAfter(':', "").isBlank()) return false
@@ -110,11 +119,11 @@ internal object DevelopmentBackup {
         if (enabled(context)) start(context.applicationContext, run.toString(), RecoveryProof(chat.toString(), reply.toString()))
     }
     @Synchronized fun abandon(context: Context, run: Uuid) {
-        if (slot.release(run.toString(), false)) record(context, "本轮未正常结束或预约已撤销，未更新恢复点")
+        if (slot.release(run.toString(), false)) record(context, "本轮未正常结束或预约已撤销，未更新恢复点", true)
     }
-    private fun record(c: Context, result: String) {
+    private fun record(c: Context, result: String, ai: Boolean) {
         val label = "${java.text.DateFormat.getDateTimeInstance().format(java.util.Date())} · $result"
-        prefs(c).edit().putString("last", label).putBoolean("unfinished", false).apply()
+        prefs(c).edit().putString(if (ai) "aiResult" else "manualResult", (if (ai) "预约：" else "手动：") + label).putBoolean("unfinished", false).apply()
         progress.value = result
     }
     private fun start(c: Context, id: String, proof: RecoveryProof) {
@@ -123,25 +132,29 @@ internal object DevelopmentBackup {
         scope.launch {
             var ok = false
             val result = try {
+                proof.stage = "读取目录授权"
                 val target = requireNotNull(tree(c))
+                proof.stage = "创建备份"
                 val archive = getKoin().get<BackupManager>().buildArchive(true, true, proof)
                 try {
+                    proof.stage = "检查 ZIP"
                     ZipFile(archive).use { zip ->
                         for (name in listOf("settings.json", DatabaseBackup.ARCHIVE_DATABASE, "recovery/manifest.txt")) {
                             check(requireNotNull(zip.getEntry(name)).size > 0)
                         }
                     }
+                    proof.stage = "核对预约授权"
                     check(proof.chat == null || enabled(c))
-                    val bytes = RecoveryPublisher.publish(c, target, archive)
+                    val bytes = RecoveryPublisher.publish(c, target, archive) { proof.stage = it; progress.value = it }
                     ok = true
                     "恢复点已校验 · $bytes 字节 · L3-Studio-Recovery"
                 } finally { archive.delete() }
             } catch (e: Exception) {
                 if (e.message?.startsWith("新档已校验") == true) "新档已写入，旧档清理未确认，请检查目录"
-                else "备份未确认，请检查目录、授权与空间，暂缓更新"
+                else "${proof.stage}失败 · ${recoveryErrorCode(e)}，暂缓更新"
             }
             synchronized(this@DevelopmentBackup) {
-                record(c, result)
+                record(c, result, proof.chat != null)
                 slot.release(id, true)
             }
             runCatching {
@@ -154,5 +167,15 @@ internal object DevelopmentBackup {
                     .setContentText(result).setAutoCancel(true).build())
             }
         }
+    }
+}
+
+internal fun recoveryErrorCode(e: Throwable): String {
+    val chain = generateSequence(e) { it.cause }.take(6).toList()
+    return when {
+        chain.any { it is SecurityException } -> "权限失效，请重新选目录"
+        chain.any { it.message?.contains("ENOSPC") == true } -> "存储不足"
+        chain.any { it is java.io.FileNotFoundException } -> "文件或目录不可用"
+        else -> chain.last().javaClass.simpleName.take(48)
     }
 }
