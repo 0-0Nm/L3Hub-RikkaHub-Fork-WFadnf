@@ -234,7 +234,7 @@ internal fun CurrentPlanOverlay(
 }
 
 /** A union outline, not two adjacent surfaces. The bridge fills the pill's lower-right arc. */
-private data class JoinedPlanShape(
+internal data class JoinedPlanShape(
     val pillWidth: Float,
     val pillHeight: Float,
     val headerSize: IntSize,
@@ -243,6 +243,12 @@ private data class JoinedPlanShape(
     val squarePill: Boolean,
 ) : Shape {
     override fun createOutline(size: Size, layoutDirection: LayoutDirection, density: Density): Outline {
+        // During map exit the overlay may be attached before its first onSizeChanged.
+        val fallback = Outline.Rectangle(Rect(0f, 0f, size.width, size.height))
+        if (size.isEmpty() || headerSize.width <= 0 || headerSize.height <= 0 ||
+            pillHeight >= size.height || headerSize.width > size.width ||
+            (pillHeight > 0f && (pillWidth <= 0f || pillWidth > size.width))
+        ) return fallback
         val right = size.width
         val pillRadius = if (squarePill) 0f else minOf(pillHeight / 2f, pillWidth / 2f)
         val pill = Path().apply {
@@ -276,6 +282,10 @@ private data class JoinedPlanShape(
             }
             joined = Path.combine(PathOperation.Union, joined, panel)
         }
+        val bounds = joined.getBounds()
+        if (!bounds.width.isFinite() || !bounds.height.isFinite() ||
+            bounds.width <= 0f || bounds.height <= 0f
+        ) return fallback
         return Outline.Generic(joined)
     }
 }

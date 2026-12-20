@@ -46,6 +46,15 @@ class BackupPathsTest {
     }
 
     @Test
+    fun `studio restores mixed legacy paths without losing schemes`() {
+        val studio = File("/data/user/0/com.grd.l3hub.studio/files")
+        val raw = (0..520).joinToString(";") { "file:///data/user/10/old.app$it/files/upload/$it.png" }
+        val expected = (0..520).joinToString(";") { "file://${studio.absolutePath}/upload/$it.png" }
+        assertEquals(expected, BackupPaths.rewrite(raw, studio))
+        assertEquals(expected, BackupPaths.rewrite(expected, studio))
+    }
+
+    @Test
     fun `first prefix keeps the scheme`() {
         assertEquals(
             "file:///data/user/0/me.rerere.rikkahub/files/",

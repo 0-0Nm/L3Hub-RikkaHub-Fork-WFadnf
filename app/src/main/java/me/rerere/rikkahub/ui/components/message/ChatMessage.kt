@@ -4,7 +4,8 @@ import me.rerere.rikkahub.ui.components.ai.chatInputHaze
 import me.rerere.rikkahub.data.datastore.effectiveBackgroundEffect
 import me.rerere.rikkahub.data.datastore.BackgroundEffectType
 import dev.chrisbanes.haze.HazeState
-import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.gestures.Orientation
@@ -1010,6 +1011,10 @@ private fun CollapsibleUserMessageText(
     }
 }
 
+// Conservative experiment budget in physical pixels, not a device capability claim.
+internal fun bubbleLayerFits(width: Int, height: Int): Boolean =
+    width in 1..4096 && height in 1..4096 && width.toLong() * height <= 4_194_304L
+
 private val BubbleCorner = 24.dp
 private val BubbleTailCorner = 6.dp
 private val BubblePressedCorner = 12.dp
@@ -1076,22 +1081,13 @@ private fun ChatMessageBubble(
         modifier = modifier
             // 全宽模式下气泡不再按内容收缩，左右边缘对齐父容器
             .then(if (fullWidth) Modifier.fillMaxWidth() else Modifier)
-            .then(if (useEffect) Modifier.graphicsLayer(shape = shape, clip = true) else Modifier)
+            // Clip pixels only. Never clip the input subtree to the blur layer.
             .clipDrawing(shape)
-            .then(hazeModifier)
-            // 特效开启时着色层由 chatInputHaze 叠在模糊之上，这里不再铺第二层
-            .then(if (useEffect) Modifier else Modifier.background(color))
-            .then(
-                if (effect == BackgroundEffectType.BLUR) {
-                    Modifier.border(
-                        width = 1.dp,
-                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
-                        shape = shape,
-                    )
-                } else {
-                    Modifier
-                },
-            )
+            .drawBehind {
+                if (!useEffect || !bubbleLayerFits(size.width.toInt(), size.height.toInt())) {
+                    drawRect(color)
+                }
+            }
             .then(
                 // 长按（用户消息的操作菜单）和点击（编辑）共用同一个交互源，
                 // 按下时圆角收缩的反馈对两种手势都在
@@ -1106,11 +1102,35 @@ private fun ChatMessageBubble(
                 } else {
                     Modifier
                 },
-            )
-            // MarkdownBlock 自带 4dp 的水平内边距
-            .padding(horizontal = 10.dp, vertical = 10.dp),
+            ),
     ) {
-        CompositionLocalProvider(LocalContentColor provides contentColor) { content() }
+        if (useEffect) {
+            // A decorative sibling: cap the layer before measuring Haze, including frame one.
+            Box(
+                modifier = Modifier.matchParentSize()
+                    .layout { measurable, constraints ->
+                        val w = constraints.maxWidth
+                        val h = constraints.maxHeight
+                        if (bubbleLayerFits(w, h)) {
+                            val child = measurable.measure(constraints)
+                            layout(w, h) { child.place(0, 0) }
+                        } else {
+                            layout(w, h) {}
+                        }
+                    }
+                    .then(hazeModifier)
+                    .then(
+                        if (effect == BackgroundEffectType.BLUR) Modifier.border(
+                            width = 1.dp,
+                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
+                            shape = shape,
+                        ) else Modifier,
+                    ),
+            ) {}
+        }
+        Box(Modifier.padding(10.dp)) {
+            CompositionLocalProvider(LocalContentColor provides contentColor) { content() }
+        }
         // 长按菜单挂在气泡的布局节点里，弹窗以气泡为锚点定位
         popup?.invoke()
     }

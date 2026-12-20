@@ -12,10 +12,7 @@ import java.io.File
  */
 internal object BackupPaths {
     /** 同时覆盖 `file://` URI 和裸路径(字体只存路径)，兼容 /data/user/N 与 /data/data 两种写法 */
-    private val FILES_PREFIX = Regex("""(file://)?/data/(?:user/\d+|data)/[^/"]+/files/""")
-
-    /** 一次恢复里出现的不同来源包名不会太多，留点余量防止反复扫描 */
-    private const val MAX_PREFIXES = 4
+    private val FILES_PREFIX = Regex("""(file://)?/data/(?:user/\d+|data)/[A-Za-z0-9_.]+/files/""")
 
     /** 当前应用的附件路径前缀，结尾带分隔符 */
     fun filesPrefix(filesDir: File): String = filesDir.absolutePath.trimEnd('/') + "/"
@@ -74,19 +71,23 @@ internal object BackupPaths {
         column: String,
         target: String,
     ) {
+        // Keep file:// in place. Discover every bare root, including mixed archives.
         val prefixes = linkedSetOf<String>()
         database.query(
-            "SELECT `$column` FROM `$table` WHERE `$column` LIKE '%/files/%' LIMIT 500"
+            "SELECT `$column` FROM `$table` WHERE `$column` LIKE '%/files/%'"
         ).use { cursor ->
-            while (cursor.moveToNext() && prefixes.size < MAX_PREFIXES) {
-                firstPrefix(cursor.getString(0) ?: continue)?.let(prefixes::add)
+            while (cursor.moveToNext()) {
+                val value = cursor.getString(0) ?: continue
+                FILES_PREFIX.findAll(value).forEach { match ->
+                    val root = match.value.removePrefix("file://")
+                    if (root != target) prefixes.add(root)
+                }
             }
         }
         for (prefix in prefixes) {
-            if (prefix == target) continue
             database.execSQL(
-                "UPDATE `$table` SET `$column` = REPLACE(`$column`, ?, ?) WHERE `$column` LIKE ?",
-                arrayOf(prefix, target, "%$prefix%"),
+                "UPDATE `$table` SET `$column` = REPLACE(`$column`, ?, ?) WHERE instr(`$column`, ?) > 0",
+                arrayOf(prefix, target, prefix),
             )
         }
     }
