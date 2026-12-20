@@ -229,8 +229,7 @@ class SubAgentRunner(
                 isStillAllowed = {
                     val latest = settingsStore.settingsFlow.value
                     val currentDispatcher = latest.getAssistantOf(parent)
-                    currentDispatcher.id == dispatcher.id && currentDispatcher.mayContinueSubAgent() &&
-                        continuationGate.isEnabled(parent.id) &&
+                    currentDispatcher.id == dispatcher.id && continuationGate.allows(parent.id, currentDispatcher) &&
                         dispatchableSubAgents(currentDispatcher, latest.assistants).any { it.id == child.assistantId }
                 },
                 prepareWaiter = {

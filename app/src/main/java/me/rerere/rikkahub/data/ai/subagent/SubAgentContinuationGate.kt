@@ -29,3 +29,32 @@ class SubAgentContinuationGate {
 /** Dedicated user authorization; workspace execution permission is independent. */
 internal fun Assistant.mayContinueSubAgent(): Boolean =
     allowSubAgentContinuation
+
+internal fun SubAgentContinuationGate.allows(parentId: Uuid, dispatcher: Assistant): Boolean =
+    dispatcher.mayContinueSubAgent() && isEnabled(parentId)
+
+/** Called under the child session monitor. Never claim a waiter before all checks pass. */
+internal fun admitContinuation(
+    expectedParent: Uuid,
+    expectedAssistant: Uuid,
+    actualParent: Uuid?,
+    actualAssistant: Uuid,
+    state: String?,
+    unchanged: Boolean,
+    persisted: Boolean,
+    generating: Boolean,
+    submitting: Boolean,
+    awaitingApproval: Boolean,
+    queued: Boolean,
+    settling: Boolean,
+    authorized: () -> Boolean,
+    claim: () -> Boolean,
+): Boolean {
+    if (!unchanged || !persisted || actualParent != expectedParent || actualAssistant != expectedAssistant) return false
+    when (state) {
+        SUB_AGENT_STATE_COMPLETED, SUB_AGENT_STATE_FAILED, SUB_AGENT_STATE_STOPPED -> Unit
+        else -> return false
+    }
+    if (generating || submitting || awaitingApproval || queued || settling) return false
+    return authorized() && claim()
+}

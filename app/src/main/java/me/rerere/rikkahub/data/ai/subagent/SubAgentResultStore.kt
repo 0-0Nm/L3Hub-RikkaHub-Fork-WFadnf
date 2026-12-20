@@ -212,7 +212,7 @@ class SubAgentResultStore(
     internal suspend fun hasUnsettledContinuationReceipt(parentId: Uuid, childId: Uuid): Boolean =
         withContext(dispatcher) {
             fileMutex.withLock {
-                val queue = read(parentId)
+                val queue = read(parentId, strict = true)
                 val child = childId.toString()
                 queue.entries.any { it.conversationId == child } ||
                     queue.failureNotices.any { it.conversationId == child } ||
@@ -385,12 +385,14 @@ class SubAgentResultStore(
             .toList()
     }
 
-    private fun read(conversationId: Uuid): QueuedResults {
+    private fun read(conversationId: Uuid, strict: Boolean = false): QueuedResults {
         val file = file(conversationId)
+        if (strict && file.exists() && !file.isFile) error("Invalid receipt store")
         if (!file.isFile) return QueuedResults(mutableListOf(), mutableMapOf(), mutableListOf(), mutableListOf())
         val stored = runCatching {
             JsonInstant.decodeFromString(PendingSubAgentResults.serializer(), file.readText())
         }.onFailure {
+            if (strict) throw IllegalStateException("Cannot verify previous child receipts; continuation refused.", it)
             // 解析失败意味着这一队结果一起没了，至少把丢掉的规模记下来
             Log.e(TAG, "read: dropping unreadable results of $conversationId (${file.length()} bytes)", it)
             file.delete()

@@ -67,6 +67,7 @@ import me.rerere.rikkahub.data.ai.subagent.SubAgentFailureNoticeBatch
 import me.rerere.rikkahub.data.ai.subagent.SubAgentResultStore
 import me.rerere.rikkahub.data.ai.subagent.SubAgentWakeBatch
 import me.rerere.rikkahub.data.ai.subagent.SubAgentWaits
+import me.rerere.rikkahub.data.ai.subagent.admitContinuation
 import me.rerere.rikkahub.data.ai.subagent.subAgentLabel
 import me.rerere.rikkahub.data.ai.subagent.SubAgentRoundDisposition
 import me.rerere.rikkahub.data.ai.subagent.classifySubAgentRound
@@ -777,13 +778,23 @@ class ChatService(
         ) return@withLoadedSession false
         synchronized(session) {
             val current = session.state.value
-            if (current !== snapshot || !session.existsInDatabase ||
-                current.parentConversationId != parentId || current.assistantId != assistantId ||
-                current.subAgentState !in setOf(SUB_AGENT_STATE_COMPLETED, SUB_AGENT_STATE_FAILED, SUB_AGENT_STATE_STOPPED) ||
-                session.hasGenerationWork || session.submittingMessage != null ||
-                current.isAwaitingToolApproval || session.inbox.state.value.items.isNotEmpty() ||
-                childId in settlingSubAgentRounds || !isStillAllowed() || !prepareWaiter()
-            ) return@synchronized false
+            val accepted = admitContinuation(
+                expectedParent = parentId,
+                expectedAssistant = assistantId,
+                actualParent = current.parentConversationId,
+                actualAssistant = current.assistantId,
+                state = current.subAgentState,
+                unchanged = current === snapshot && current.id == childId,
+                persisted = session.existsInDatabase,
+                generating = session.hasGenerationWork,
+                submitting = session.submittingMessage != null,
+                awaitingApproval = current.isAwaitingToolApproval,
+                queued = session.inbox.state.value.items.isNotEmpty(),
+                settling = childId in settlingSubAgentRounds,
+                authorized = isStillAllowed,
+                claim = prepareWaiter,
+            )
+            if (!accepted) return@synchronized false
             sendMessage(childId, content, answer = true)
         }
     }
