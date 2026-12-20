@@ -289,6 +289,7 @@ class ChatService(
         todos: List<TodoItem>,
         keepOwner: Boolean = false,
         protectChildren: Boolean = false,
+        expectedTodos: List<TodoItem>? = null,
     ) {
         val session = sessionManager.get(conversationId)
         if (session == null) {
@@ -300,12 +301,13 @@ class ChatService(
             } else {
                 null
             }
-            conversationRepo.updateTodos(conversationId, todos, owner, protectChildren = protectChildren)
+            conversationRepo.updateTodos(conversationId, todos, owner, protectChildren = protectChildren, expectedTodos = expectedTodos)
             return
         }
         session.update { current ->
+            require(expectedTodos == null || current.todos == expectedTodos) { "Todo list changed. Refresh before retrying." }
             require(!protectChildren || current.todos.preservesExistingTodoChildren(todos)) {
-                "Todo hierarchy changed or is invalid. Preserve existing child IDs and their parentId; read the current list before retrying."
+                "Invalid or changed list. Keep child IDs, parent links and cancelled items unchanged. Refresh before retrying."
             }
             // 清单跟着写下它的那条消息走：记住写入时的最后一个节点
             val ownerNodeId = if (keepOwner) {

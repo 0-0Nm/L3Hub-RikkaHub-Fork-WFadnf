@@ -22,6 +22,24 @@ class TodoHierarchyTest {
         assertTrue(listOf(cancelled, TodoItem("done", TodoStatus.COMPLETED, "d", "p")).childProgress("p").isComplete)
     }
 
+    @Test fun ambiguousOriginalCannotCollapseTwoChildrenToOne() {
+        val parent = TodoItem("parent", id = "p")
+        val child = TodoItem("child", id = "c", parentId = "p")
+        val old = listOf(parent, child, child.copy(content = "different"))
+        assertFalse(old.preservesExistingTodoChildren(listOf(parent, child)))
+    }
+
+    @Test fun guardedWritesPreserveCancelledItemsButManualUndoStillWorks() {
+        val root = TodoItem("root", id = "p")
+        val child = TodoItem("child", TodoStatus.CANCELLED, "c", "p")
+        val current = listOf(root, child)
+        assertTrue(current.preservesExistingTodoChildren(current))
+        assertFalse(current.preservesExistingTodoChildren(listOf(root, child.copy(status = TodoStatus.PENDING))))
+        assertFalse(current.preservesExistingTodoChildren(listOf(root, child.copy(content = "changed"))))
+        assertEquals(TodoStatus.PENDING, current.toggleTodoCompletedAt(1)[1].status)
+        assertTrue(listOf(TodoItem("legacy")).preservesExistingTodoChildren(listOf(root)))
+    }
+
     @Test fun legacyWriteCannotDropOrDetachChild() {
         val parent = TodoItem("parent", id = "p")
         val child = TodoItem("child", id = "c", parentId = "p")

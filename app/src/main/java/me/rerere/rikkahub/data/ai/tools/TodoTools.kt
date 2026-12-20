@@ -150,12 +150,13 @@ private suspend fun writeTodos(
     conversationRepository: ConversationRepository,
     conversationId: Uuid,
     items: List<TodoItem>,
+    expectedTodos: List<TodoItem>? = null,
 ) {
     val chatService = runCatching { getKoin().get<me.rerere.rikkahub.service.ChatService>() }.getOrNull()
     if (chatService != null) {
-        chatService.updateTodos(conversationId, items, protectChildren = true)
+        chatService.updateTodos(conversationId, items, protectChildren = true, expectedTodos = expectedTodos)
     } else {
-        conversationRepository.updateTodos(conversationId, items, protectChildren = true)
+        conversationRepository.updateTodos(conversationId, items, protectChildren = true, expectedTodos = expectedTodos)
     }
 }
 
@@ -205,7 +206,7 @@ private fun createTodoUpdateTool(
             )
         }
         val updated = current.toMutableList().apply { this[index] = this[index].copy(status = status) }
-        writeTodos(conversationRepository, conversationId, updated)
+        writeTodos(conversationRepository, conversationId, updated, expectedTodos = current)
 
         val completed = updated.count { it.status == TodoStatus.COMPLETED }
         val cancelled = updated.count { it.status == TodoStatus.CANCELLED }

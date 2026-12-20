@@ -38,6 +38,8 @@ internal data class SubAgentWakeIntent(
     val id: String,
     val state: SubAgentWakeState = SubAgentWakeState.PENDING,
     val recoveryAttempts: Int = 0,
+    // Pre-372 queues have no owner. A missing owner must never grant early continuation.
+    val childConversationId: String? = null,
 )
 
 /** 一条无人接走的已知失败回执：不进欠账，恢复后照样要投给父会话 */
@@ -171,7 +173,7 @@ class SubAgentResultStore(
             // 可见通知与触达意图在同一次原子文件替换中落盘，不能先清意图再写 Notice。
             if (queue.failureNotices.none { it.id == notice.id }) queue.failureNotices += notice
             if (queue.wakeIntents.none { it.id == notice.id }) {
-                queue.wakeIntents += SubAgentWakeIntent(notice.id)
+                queue.wakeIntents += SubAgentWakeIntent(notice.id, childConversationId = notice.conversationId)
             }
             write(parentConversationId, queue)
         }
@@ -214,7 +216,10 @@ class SubAgentResultStore(
                 val child = childId.toString()
                 queue.entries.any { it.conversationId == child } ||
                     queue.failureNotices.any { it.conversationId == child } ||
-                    queue.wakeIntents.any { it.state == SubAgentWakeState.PENDING }
+                    queue.wakeIntents.any { wake ->
+                        wake.state == SubAgentWakeState.PENDING &&
+                            (wake.childConversationId.isNullOrBlank() || wake.childConversationId == child)
+                    }
             }
         }
 

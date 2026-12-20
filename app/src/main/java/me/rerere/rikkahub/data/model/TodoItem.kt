@@ -150,8 +150,12 @@ internal fun List<TodoItem>.hasValidTodoTopology(): Boolean {
 
 /** A legacy whole-list write must never clear, move or flatten an existing child. */
 internal fun List<TodoItem>.preservesExistingTodoChildren(replacement: List<TodoItem>): Boolean {
-    if (!replacement.hasValidTodoTopology()) return false
+    if (!hasValidTodoTopology() || !replacement.hasValidTodoTopology()) return false
     val byId = replacement.filter { it.id != null }.associateBy { it.id }
-    return all { item -> item.parentId == null ||
-        (item.id != null && byId[item.id]?.parentId == item.parentId) }
+    return all { item ->
+        val next = byId[item.id]
+        val keepParent = item.parentId == null || next?.parentId == item.parentId
+        val keepCancelled = item.status != TodoStatus.CANCELLED || item.id == null || next == item
+        keepParent && keepCancelled
+    }
 }

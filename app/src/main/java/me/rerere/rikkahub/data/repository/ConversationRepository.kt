@@ -546,6 +546,7 @@ class ConversationRepository(
         todos: List<TodoItem>,
         ownerNodeId: Uuid? = null,
         protectChildren: Boolean = false,
+        expectedTodos: List<TodoItem>? = null,
     ) {
         val id = conversationId.toString()
         database.withTransaction {
@@ -560,8 +561,9 @@ class ConversationRepository(
                     raw.substring(start, end + 1)
                 } else raw
                 val current = JsonInstant.decodeFromString<List<TodoItem>>(array)
+                require(expectedTodos == null || current == expectedTodos) { "Todo list changed. Refresh before retrying." }
                 require(current.preservesExistingTodoChildren(todos)) {
-                    "Todo hierarchy changed or is invalid. Preserve existing child IDs and their parentId; read the current list before retrying."
+                    "Invalid or changed list. Keep child IDs, parent links and cancelled items unchanged. Refresh before retrying."
                 }
             }
             conversationDAO.updateTodos(id = id, todos = encodeTodos(todos, ownerNodeId))

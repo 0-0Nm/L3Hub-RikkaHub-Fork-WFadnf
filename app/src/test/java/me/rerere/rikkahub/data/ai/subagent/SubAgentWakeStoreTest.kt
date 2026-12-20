@@ -103,6 +103,37 @@ class SubAgentWakeStoreTest {
         assertTrue(store.markWakeRecovery(parent).isEmpty)
     }
 
+    @Test
+    fun `pending wake blocks its own child only even after restart`() = runTest {
+        val parent = Uuid.random()
+        val a = Uuid.random()
+        val b = Uuid.random()
+        val queue = store()
+        queue.appendFailureNotice(parent, a, "failed")
+        val visible = queue.peekFailureNotices(parent)
+        queue.commitFailureNotices(parent, visible)
+        for (reader in listOf(queue, store())) {
+            assertTrue(reader.hasUnsettledContinuationReceipt(parent, a))
+            assertTrue(!reader.hasUnsettledContinuationReceipt(parent, b))
+            assertTrue(!reader.hasUnsettledContinuationReceipt(Uuid.random(), a))
+        }
+        store().markWakeRecovery(parent)
+        assertTrue(!store().hasUnsettledContinuationReceipt(parent, b))
+        store().commitWakeIntentIds(parent, setOf(Uuid.parse(visible.notices.single().id)))
+        assertTrue(!store().hasUnsettledContinuationReceipt(parent, a))
+    }
+
+    @Test
+    fun `unknown legacy owner blocks continuation until settled`() = runTest {
+        val parent = Uuid.random()
+        val id = Uuid.random()
+        val child = Uuid.random()
+        File(temp.root, "$parent.json").writeText("""{"wakeIntents":[{"id":"$id"}]}""")
+        assertTrue(store().hasUnsettledContinuationReceipt(parent, child))
+        store().discardWakeIntentIds(parent, setOf(id))
+        assertTrue(!store().hasUnsettledContinuationReceipt(parent, child))
+    }
+
     private fun states(parent: Uuid): List<SubAgentWakeIntent> {
         // 读真实持久文件，而不是由 peek 的 PENDING 过滤反推墓碑状态。
         val file = File(temp.root, "$parent.json")
