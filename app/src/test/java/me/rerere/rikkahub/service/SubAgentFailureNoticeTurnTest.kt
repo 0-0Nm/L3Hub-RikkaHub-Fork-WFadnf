@@ -12,11 +12,66 @@ import me.rerere.rikkahub.data.ai.subagent.SUB_AGENT_NOTICE_FRAMING
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.rules.TemporaryFolder
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.test.runTest
+import me.rerere.rikkahub.data.ai.subagent.SubAgentResultStore
 import org.junit.Test
 import kotlin.uuid.Uuid
 
 /** 模型触达契约：注入正文、自动轮次门卫与禁止重复启动的条件必须可单测。 */
 class SubAgentFailureNoticeTurnTest {
+    @get:Rule val temp = TemporaryFolder()
+
+    @Test fun trimmedNoticeSurvivesSettlementWithoutAnAutomaticLoop() = runTest {
+        val parent = Uuid.random()
+        val store = SubAgentResultStore(temp.root, Dispatchers.IO)
+        val ledger = SubAgentWakeLedger()
+        val a = PendingSubAgentFailureNotice(Uuid.random().toString(), "trimmed")
+        val b = PendingSubAgentFailureNotice(Uuid.random().toString(), "included")
+        store.appendFailureNotice(parent, a)
+        store.appendFailureNotice(parent, b)
+        val visible = store.peekFailureNotices(parent)
+        store.commitFailureNotices(parent, visible)
+        val pending = store.peekWakeIntents(parent)
+        ledger.reserve(parent, pending.ids)
+        fun request(notice: PendingSubAgentFailureNotice): List<UIMessage> {
+            val parts = subAgentFailureNoticeParts(SubAgentFailureNoticeBatch(listOf(notice)), "child")
+            return listOf(UIMessage(role = MessageRole.USER, parts = parts)).expandNotices()
+        }
+        val included = subAgentWakeIdsForRequest(pending, request(b))
+        ledger.bind(parent, included)
+        store.commitWakeIntentIds(parent, included.toSet())
+        store.discardWakeIntentIds(parent, ledger.finish(parent))
+        val left = store.peekWakeIntents(parent)
+        assertEquals(listOf(Uuid.parse(a.id)), left.ids)
+        assertTrue(ledger.eligible(parent, left).isEmpty)
+        val reopened = SubAgentResultStore(temp.root, Dispatchers.IO)
+        assertEquals(left.ids, reopened.markWakeRecovery(parent).ids)
+        assertTrue(reopened.markWakeRecovery(parent).isEmpty)
+        val later = subAgentWakeIdsForRequest(reopened.peekWakeIntents(parent), request(a))
+        reopened.commitWakeIntentIds(parent, later.toSet())
+        assertTrue(reopened.peekWakeIntents(parent).isEmpty)
+    }
+
+    @Test fun cancellationBeforeRequestDoesNotCloseUnseenIdsOrBlockNewOnes() {
+        val parent = Uuid.random()
+        val old = Uuid.random()
+        val fresh = Uuid.random()
+        val ledger = SubAgentWakeLedger()
+        val pending = SubAgentWakeBatch(listOf(old, fresh).map { SubAgentWakeIntent(it.toString()) })
+        ledger.reserve(parent, listOf(old))
+        assertTrue(ledger.finish(parent).isEmpty())
+        assertEquals(listOf(fresh), ledger.eligible(parent, pending).ids)
+        assertEquals(pending.ids, ledger.eligible(Uuid.random(), pending).ids)
+        ledger.release(parent, listOf(old))
+        assertEquals(pending.ids, ledger.eligible(parent, pending).ids)
+        ledger.bind(parent, listOf(fresh, fresh))
+        assertEquals(setOf(fresh), ledger.finish(parent))
+        assertTrue(ledger.finish(parent).isEmpty())
+    }
+
     @Test
     fun `active turn receives every persisted failure notice with framing`() {
         val first = PendingSubAgentFailureNotice(Uuid.random().toString(), "generation failed")

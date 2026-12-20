@@ -421,7 +421,7 @@ class ChatService(
             settleSubAgentClaims(subAgentResultStore, session.id, takeClaims(session.id), cause)
             // 已纳入实际请求却没有首个有效输出的唤醒，在普通完成/失败/取消后关闭，绝不自动循环。
             // 进程强杀不会执行这里，PENDING 才会在下次启动按持久计数最多恢复一次。
-            subAgentResultStore.discardWakeIntentIds(session.id, takeAttemptedSubAgentWakes(session.id))
+            subAgentResultStore.discardWakeIntentIds(session.id, wakeLedger.finish(session.id))
             // 先压缩再处理收件箱：压缩任务结束时会再回到这里
             if (cause == null && launchAutoCompressIfNeeded(session) != null) {
                 flushSubAgentResults(session.id)
@@ -1091,27 +1091,7 @@ class ChatService(
     // 这一轮生成里交给 await_sub_agent 的那几份：正常结束就算送到，被打断就退回待回传
     private val claimedInRound = mutableMapOf<Uuid, MutableSet<SubAgentClaim>>()
 
-    /** 本进程内已受理自动轮次或已纳入实际 StepRequest 的唤醒；进程死亡时故意不保存这张内存表。 */
-    private val attemptedSubAgentWakes = mutableMapOf<Uuid, MutableSet<Uuid>>()
-
-    private fun rememberAttemptedSubAgentWakes(conversationId: Uuid, ids: Collection<Uuid>) {
-        if (ids.isEmpty()) return
-        synchronized(attemptedSubAgentWakes) {
-            attemptedSubAgentWakes.getOrPut(conversationId) { mutableSetOf() }.addAll(ids)
-        }
-    }
-
-    private fun unrememberAttemptedSubAgentWakes(conversationId: Uuid, ids: Collection<Uuid>) {
-        if (ids.isEmpty()) return
-        synchronized(attemptedSubAgentWakes) {
-            val attempted = attemptedSubAgentWakes[conversationId] ?: return@synchronized
-            attempted.removeAll(ids.toSet())
-            if (attempted.isEmpty()) attemptedSubAgentWakes.remove(conversationId)
-        }
-    }
-
-    private fun takeAttemptedSubAgentWakes(conversationId: Uuid): Set<Uuid> =
-        synchronized(attemptedSubAgentWakes) { attemptedSubAgentWakes.remove(conversationId) }.orEmpty()
+    private val wakeLedger = SubAgentWakeLedger()
 
     /**
      * 记一笔「这一份已经交给父会话」，返回能不能记。
@@ -1230,7 +1210,7 @@ class ChatService(
         }
         try {
             val pending = subAgentResultStore.peekFailureNotices(conversationId)
-            val storedWakes = subAgentResultStore.peekWakeIntents(conversationId)
+            val storedWakes = wakeLedger.eligible(conversationId, subAgentResultStore.peekWakeIntents(conversationId))
             val wakes = if (allowedWakeIds == null) storedWakes else {
                 SubAgentWakeBatch(storedWakes.intents.filter { Uuid.parse(it.id) in allowedWakeIds })
             }
@@ -1776,7 +1756,7 @@ class ChatService(
             }
             // 在 launch 前登记：普通取消即使发生在协程开始执行之前，也不会形成自动重启循环。
             // 这不是确认；只有 StepRequest.onProviderOutput 才能把 PENDING 改为 ACKNOWLEDGED。
-            rememberAttemptedSubAgentWakes(session.id, wakes.ids)
+            wakeLedger.reserve(session.id, wakes.ids)
             val job = try {
                 launchGenerationJob(conversationId = session.id) {
                 try {
@@ -1795,7 +1775,7 @@ class ChatService(
                         )
                     ) {
                         // 第二道门卫暂阻必须保留 PENDING，并撤销本进程的自动轮次受理标记。
-                        unrememberAttemptedSubAgentWakes(session.id, wakes.ids)
+                        wakeLedger.release(session.id, wakes.ids)
                         return@launchGenerationJob
                     }
                     runTurn(session, origin = GenerationRunOrigin.NOTICE)
@@ -1809,7 +1789,7 @@ class ChatService(
                 }
                 }
             } catch (e: Exception) {
-                unrememberAttemptedSubAgentWakes(session.id, wakes.ids)
+                wakeLedger.release(session.id, wakes.ids)
                 throw e
             }
             session.setJob(job)
@@ -2030,7 +2010,7 @@ class ChatService(
                                 subAgentResultStore.peekWakeIntents(session.id),
                                 step.messages,
                             )
-                            rememberAttemptedSubAgentWakes(session.id, ids)
+                            wakeLedger.bind(session.id, ids)
                             ids
                         },
                         acknowledgeSubAgentWakes = { ids ->
@@ -3012,4 +2992,36 @@ internal suspend fun persistSubAgentFailureNotices(
     session.update { it.withMissingSubAgentFailureNotices(pending, title, framing) }
     session.flush()
     store.commitFailureNotices(session.id, pending)
+}
+
+/** Scheduling suppresses another auto-turn, but is NOT evidence of request inclusion.
+ * Only request-bound IDs may be closed at settlement. Omitted IDs remain in the store;
+ * natural requests can still acknowledge them, regardless of auto-turn suppression.
+ */
+internal class SubAgentWakeLedger {
+    private val reserved = mutableMapOf<Uuid, MutableSet<Uuid>>()
+    private val bound = mutableMapOf<Uuid, MutableSet<Uuid>>()
+
+    @Synchronized fun reserve(parent: Uuid, ids: Collection<Uuid>) {
+        if (ids.isNotEmpty()) reserved.getOrPut(parent) { mutableSetOf() }.addAll(ids)
+    }
+
+    @Synchronized fun release(parent: Uuid, ids: Collection<Uuid>) {
+        val set = reserved[parent] ?: return
+        set.removeAll(ids.toSet())
+        if (set.isEmpty()) reserved.remove(parent)
+    }
+
+    @Synchronized fun eligible(parent: Uuid, pending: SubAgentWakeBatch): SubAgentWakeBatch {
+        val set = reserved[parent] ?: return pending
+        set.retainAll(pending.ids.toSet())
+        if (set.isEmpty()) reserved.remove(parent)
+        return SubAgentWakeBatch(pending.intents.filterNot { Uuid.parse(it.id) in set })
+    }
+
+    @Synchronized fun bind(parent: Uuid, ids: Collection<Uuid>) {
+        if (ids.isNotEmpty()) bound.getOrPut(parent) { mutableSetOf() }.addAll(ids)
+    }
+
+    @Synchronized fun finish(parent: Uuid): Set<Uuid> = bound.remove(parent).orEmpty()
 }
