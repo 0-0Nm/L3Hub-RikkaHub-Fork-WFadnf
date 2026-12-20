@@ -126,7 +126,7 @@ class ChatRequestFactory(
     )
 
     /** 解析本轮的助手、模型、记忆和工具；MCP 服务名不合法时抛出 InvalidMcpServerNamesException */
-    suspend fun createContext(settings: Settings, conversation: Conversation): ChatTurnContext {
+    suspend fun createContext(settings: Settings, conversation: Conversation, backupRun: Uuid? = null): ChatTurnContext {
         // 模型、思考级别、搜索、工具等以会话上固定的配置为准；
         // 会话所在文件夹绑了工作区时，那一组盖在上面（工具、提醒、工作目录都跟着走）
         val assistant = settings.getAssistantOf(conversation)
@@ -151,6 +151,7 @@ class ChatRequestFactory(
                 emptyList()
             },
             tools = chatToolFactory.createTools(
+                backupRun = backupRun,
                 settings = settings,
                 assistant = assistant,
                 model = model,

@@ -234,6 +234,7 @@ fun ImportExportTab(
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
+        ProtectionCard()
         CardGroup(
             title = { Text(stringResource(R.string.backup_page_local_backup_export)) },
         ) {

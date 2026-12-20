@@ -86,6 +86,7 @@ class ChatToolFactory(
         conversationId: Uuid? = null,
         isSubAgentConversation: Boolean = false,
         autoApproveTools: Boolean = false,
+        backupRun: Uuid? = null,
     ): List<Tool> {
         val workspaceTools = createWorkspaceTools(
             workspaceIds = assistant.allWorkspaceIds.map { it.toString() },
@@ -128,6 +129,12 @@ class ChatToolFactory(
                 addAll(createConversationTools(conversationRepository, assistant.id))
             }
             addAll(workspaceTools)
+            if (conversationId != null && backupRun != null && !isSubAgentConversation && !autoApproveTools &&
+                !assistant.planMode && ModelAbility.TOOL in model.abilities &&
+                me.rerere.rikkahub.data.sync.DevelopmentBackup.enabled(context)
+            ) {
+                addAll(me.rerere.rikkahub.data.sync.DevelopmentBackup.tools(context, conversationId, backupRun))
+            }
             // 原生清单只依赖会话和模型工具能力，不再要求绑定工作区；
             // 已有工作区会话保持原注册行为，未声明工具能力的模型不会被强制调用。
             if (conversationId != null && shouldExposeTodoTools(conversationId, assistant, model)) {

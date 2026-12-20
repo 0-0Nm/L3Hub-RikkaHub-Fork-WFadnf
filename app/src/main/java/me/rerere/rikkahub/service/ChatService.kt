@@ -31,6 +31,7 @@ import me.rerere.ai.agent.AgentFinishReason
 import me.rerere.ai.agent.RetryAttempt
 import me.rerere.ai.agent.runAgent
 import me.rerere.ai.core.MessageRole
+import me.rerere.rikkahub.data.sync.DevelopmentBackup
 import me.rerere.ai.provider.BuiltInTools
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ModelAbility
@@ -1974,7 +1975,8 @@ class ChatService(
             val canCompress = regenerateNodeId == null ||
                 conversation.messageNodes.lastOrNull()?.id == regenerateNodeId
 
-            val turn = requestFactory.createContext(settings, conversation)
+            val turn = requestFactory.createContext(settings, conversation,
+                backupRun = runId.takeIf { origin == GenerationRunOrigin.USER_MESSAGE && conversation.parentConversationId == null })
             senderName = if (turn.assistant.useAssistantAvatar) {
                 turn.assistant.name.ifEmpty { context.getString(R.string.assistant_page_default_assistant) }
             } else {
@@ -2096,6 +2098,13 @@ class ChatService(
             }
 
             val reason = checkNotNull(finishReason)
+            if (reason == AgentFinishReason.Completed && DevelopmentBackup.waiting(runId)) {
+                val finalReply = session.state.value.currentMessages.lastOrNull()
+                if (finalReply != null && finalReply.role == MessageRole.ASSISTANT &&
+                    finalReply.id == session.replyMessageId.value && finalReply.parts.any { it is UIMessagePart.Text && it.text.isNotBlank() } &&
+                    !session.state.value.isAwaitingToolApproval && session.state.value.parentConversationId == null
+                ) DevelopmentBackup.finish(context, conversationId, runId, finalReply.id)
+            }
             // 等待审批时这一轮还没结束，标题、建议和记忆整理等审批之后再做
             if (reason !is AgentFinishReason.AwaitingApproval) {
                 sessionManager.launchWithSession(conversationId) { generateTitle(conversationId) }
@@ -2129,6 +2138,7 @@ class ChatService(
         } finally {
             withContext(NonCancellable) {
                 // Clear first: a submission after this point belongs to no active run.
+                DevelopmentBackup.abandon(context, runId)
                 session.finishGenerationRun(runId)
                 session.finishLiveGuidanceRun(runId)
             }

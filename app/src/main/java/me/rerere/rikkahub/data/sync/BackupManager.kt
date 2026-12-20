@@ -46,7 +46,10 @@ class BackupManager(
 ) {
     private val restoreMutex = Mutex()
 
-    suspend fun createBackup(includeDatabase: Boolean, includeFiles: Boolean): File = withContext(Dispatchers.IO) {
+    suspend fun createBackup(includeDatabase: Boolean, includeFiles: Boolean): File =
+        buildArchive(includeDatabase, includeFiles, null)
+
+    internal suspend fun buildArchive(includeDatabase: Boolean, includeFiles: Boolean, proof: RecoveryProof?): File = withContext(Dispatchers.IO) {
         val timestamp = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss"))
         val archive = File.createTempFile("backup_${timestamp}_", ".zip", context.cacheDir)
         val staging = Files.createTempDirectory(context.cacheDir.toPath(), "backup-").toFile()
@@ -61,13 +64,19 @@ class BackupManager(
                     launchCount = settingsStore.launchCountFlow.first(),
                     appLanguageTag = AppLanguage.currentTag(context),
                     newOnStart = prefs.getBoolean(NEW_ON_START, true),
-                    lastChat = if (includeDatabase) validBackupChat(prefs.getString(LAST_CHAT, null)) else null,
+                    lastChat = proof?.chat ?: if (includeDatabase) validBackupChat(prefs.getString(LAST_CHAT, null)) else null,
                 )
                 zip.write(settingsJson.toByteArray(Charsets.UTF_8))
                 zip.closeEntry()
                 if (includeDatabase) {
                     val snapshot = File(staging, SQLiteConfiguration.DATABASE_NAME)
                     DatabaseBackup.createSnapshot(database.openHelper.writableDatabase, snapshot)
+                    if (proof != null) {
+                        proof.validate(snapshot)
+                        zip.putNextEntry(ZipEntry("recovery/manifest.txt"))
+                        zip.write(proof.manifest(context).toByteArray(Charsets.UTF_8))
+                        zip.closeEntry()
+                    }
                     addFile(zip, snapshot, DatabaseBackup.ARCHIVE_DATABASE)
                 }
                 // Only the selected appearance resource, never the entire private directory.
