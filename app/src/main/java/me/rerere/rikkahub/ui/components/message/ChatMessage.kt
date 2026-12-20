@@ -793,38 +793,13 @@ private fun MessagePartsBlock(
                         // 只有正在生成的最后一段文字可能停在没写完的语法上
                         val streamingText = loading && block.index == parts.lastIndex
                         // 正则替换只取决于正文和助手配置：本帧没有变化的旧消息不必再扫一遍全文
-                        val renderedText = if (role == MessageRole.USER) {
-                            part.text
-                        } else {
-                            remember(part.text, assistant?.regexes) {
-                                part.text.replaceRegexes(
-                                    assistant = assistant,
-                                    scope = AssistantAffectScope.ASSISTANT,
-                                    visual = true,
-                                )
-                            }
+                        val renderedText = remember(part.text, assistant?.regexes) {
+                            part.text.replaceRegexes(assistant, AssistantAffectScope.ASSISTANT, visual = true)
                         }
-                        val textContent = @Composable {
-                            if (role == MessageRole.USER) {
-                                ChatMessageBubble(
-                                    role = role,
-                                    color = LocalUiSlots.current.userBubble.copy(alpha = settings.displaySetting.bubbleOpacity),
-                                    hazeState = hazeState,
-                                    joinedToPrevious = joinedToPrevious,
-                                    joinedToNext = joinedToNext,
-                                    onClick = { onUserMessageClick?.invoke() },
-                                    // 用户气泡不占满整行，和助手的回复错开；全宽模式下贴到边
-                                    modifier = Modifier
-                                        .padding(start = adaptiveHorizontalPaddingValue(24.dp))
-                                        .animateContentSize(),
-                                ) {
-                                    CollapsibleUserMessageText(
-                                        text = part.text,
-                                        assistant = assistant,
-                                        onClickCitation = handleClickCitation,
-                                    )
-                                }
-                            } else {
+                        if (remember(renderedText) { needsTextReader(renderedText) }) {
+                            LargeTextCard(renderedText, part.text, streamingText)
+                        } else {
+                            SelectableContent {
                                 if (settings.displaySetting.showAssistantBubble) {
                                     ChatMessageBubble(
                                         role = role,
@@ -853,11 +828,6 @@ private fun MessagePartsBlock(
                                     )
                                 }
                             }
-                        }
-
-                        // Markdown 由 BetterText 渲染，要用它自己的选择容器；生成中也可以选择
-                        SelectableContent {
-                            textContent()
                         }
                     }
 
@@ -954,6 +924,13 @@ private fun CollapsibleUserMessageText(
     onClickCitation: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val displayText = remember(text, assistant?.regexes) {
+        text.replaceRegexes(assistant, AssistantAffectScope.USER, visual = true)
+    }
+    if (remember(displayText) { needsTextReader(displayText) }) {
+        LargeTextCard(displayText, text, false)
+        return
+    }
     val explicitLineCount = remember(text) { text.trimEnd().lineSequence().count() }
     var expanded by remember(text) { mutableStateOf(false) }
     var measuredOverflow by remember(text) { mutableStateOf(false) }
@@ -983,11 +960,7 @@ private fun CollapsibleUserMessageText(
                 }
         ) {
             MarkdownBlock(
-                content = text.replaceRegexes(
-                    assistant = assistant,
-                    scope = AssistantAffectScope.USER,
-                    visual = true,
-                ),
+                content = displayText,
                 onClickCitation = onClickCitation,
             )
         }

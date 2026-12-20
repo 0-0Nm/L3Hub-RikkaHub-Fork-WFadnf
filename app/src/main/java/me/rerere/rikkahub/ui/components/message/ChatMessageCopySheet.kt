@@ -141,10 +141,11 @@ fun ChatMessageCopySheet(
                             .verticalScroll(rememberScrollState())
                     ) {
                         textParts.fastForEach { textPart ->
-                            Text(
-                                text = textPart.text,
-                                style = MaterialTheme.typography.bodyMedium,
-                            )
+                            if (needsTextReader(textPart.text)) {
+                                LargeTextCard(textPart.text, textPart.text, false)
+                            } else {
+                                Text(textPart.text, style = MaterialTheme.typography.bodyMedium)
+                            }
                         }
                     }
                 }
