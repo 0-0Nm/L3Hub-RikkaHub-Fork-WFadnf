@@ -215,7 +215,21 @@ class ChatVM(
     fun updateTodos(todos: List<TodoItem>) {
         // keepOwner：手改的清单不属于任何一条消息，别把归属挪到最新节点上，
         // 否则重新生成那条消息会连清单一起清掉
-        viewModelScope.launch { chatService.updateTodos(_conversationId, todos, keepOwner = true) }
+        val expected = conversation.value.todos
+        viewModelScope.launch {
+            try {
+                val fits = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                    me.rerere.rikkahub.data.model.PortablePlan.fits(todos)
+                }
+                require(fits) { "清单超过 512 KiB，请拆分后重试。" }
+                chatService.updateTodos(_conversationId, todos, keepOwner = true, expectedTodos = expected)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                chatService.addError(error = e, conversationId = _conversationId,
+                    title = context.getString(R.string.error_title_operation))
+            }
+        }
     }
 
     // 生成完成

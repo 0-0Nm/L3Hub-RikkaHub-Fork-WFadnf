@@ -4,9 +4,6 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlin.uuid.Uuid
 
-/** 清单长度上限。模型写入口和用户手动添加共用一套, 免得界面塞得进去、工具却不认 */
-const val MAX_TODO_ITEMS = 50
-
 /** 单条任务文本上限 */
 const val MAX_TODO_TEXT_CHARS = 300
 
@@ -124,7 +121,7 @@ internal fun List<TodoItem>.todoLeaves(): List<TodoItem> {
  */
 fun List<TodoItem>.addTodo(content: String): List<TodoItem> {
     val text = content.trim().take(MAX_TODO_TEXT_CHARS)
-    if (text.isEmpty() || size >= MAX_TODO_ITEMS) return this
+    if (text.isEmpty()) return this
     return (this + TodoItem(content = text, status = TodoStatus.PENDING, id = newTodoId())).ensureTodoIds()
 }
 
@@ -140,7 +137,7 @@ internal fun List<TodoItem>.childProgress(parentId: String): TodoChildProgress {
 
 internal fun List<TodoItem>.addTodoChild(parentId: String, content: String): List<TodoItem> {
     val text = content.trim().take(MAX_TODO_TEXT_CHARS)
-    if (text.isEmpty() || size >= MAX_TODO_ITEMS || parentId.isBlank()) return this
+    if (text.isEmpty() || parentId.isBlank()) return this
     if (count { it.id == parentId && it.parentId == null } != 1 || count { it.id == parentId } != 1) return this
     return (this + TodoItem(content = text, id = newTodoId(), parentId = parentId)).ensureTodoIds()
 }
@@ -150,7 +147,7 @@ internal fun List<TodoItem>.hasValidTodoTopology(): Boolean {
     val ids = mapNotNull { it.id }
     if (ids.any { it.isBlank() } || ids.toSet().size != ids.size) return false
     val roots = filter { it.parentId == null }.mapNotNull { it.id }.toSet()
-    return size <= MAX_TODO_ITEMS && all { item ->
+    return all { item ->
         item.parentId == null || (!item.id.isNullOrBlank() && item.parentId in roots)
     }
 }

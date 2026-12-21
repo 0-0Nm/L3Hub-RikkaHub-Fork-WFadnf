@@ -68,7 +68,6 @@ import me.rerere.hugeicons.stroke.Tick02
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.model.Guidance
 import me.rerere.rikkahub.data.model.GuidanceMode
-import me.rerere.rikkahub.data.model.MAX_TODO_ITEMS
 import me.rerere.rikkahub.data.model.MAX_TODO_TEXT_CHARS
 import me.rerere.rikkahub.data.model.TodoItem
 import me.rerere.rikkahub.data.model.TodoStatus
@@ -274,7 +273,6 @@ internal fun ConversationTodoCard(
                                         SmallIconAction(
                                             icon = HugeIcons.Add01,
                                             contentDescription = stringResource(R.string.todo_tree_add_child),
-                                            enabled = todos.size < MAX_TODO_ITEMS,
                                             onClick = {
                                                 addingChildFor = key
                                                 if (parentId != null) expandedParents = expandedParents + parentId
@@ -331,7 +329,6 @@ internal fun ConversationTodoCard(
                                         TodoAddRow(
                                             adding = true,
                                             onAddingChange = { if (!it) addingChildFor = null },
-                                            full = todos.size >= MAX_TODO_ITEMS,
                                             onAdd = { text ->
                                                 val withIds = todos.ensureTodoIds()
                                                 val id = withIds[index].id
@@ -353,7 +350,6 @@ internal fun ConversationTodoCard(
                             TodoAddRow(
                                 adding = adding,
                                 onAddingChange = { adding = it },
-                                full = todos.size >= MAX_TODO_ITEMS,
                                 onAdd = { text -> onTodosChange?.invoke(todos.addTodo(text)) },
                             )
                         }
@@ -686,18 +682,8 @@ private fun TodoMenuItem(
 private fun TodoAddRow(
     adding: Boolean,
     onAddingChange: (Boolean) -> Unit,
-    full: Boolean,
     onAdd: (String) -> Unit,
 ) {
-    if (full) {
-        Text(
-            text = stringResource(R.string.todo_limit_reached, MAX_TODO_ITEMS),
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(start = 24.dp, top = 6.dp),
-        )
-        return
-    }
     if (!adding) {
         Row(
             verticalAlignment = Alignment.CenterVertically,

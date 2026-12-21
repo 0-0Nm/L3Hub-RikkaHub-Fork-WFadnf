@@ -11,6 +11,19 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class TodoToolsTest {
+    @Test fun longPromptPreservesActiveTailAndRequiresAllIds() {
+        val rows = (1..500).map { TodoItem("task $it", id = "id$it") } +
+            TodoItem("active tail", TodoStatus.IN_PROGRESS, "tail", "id500")
+        val prompt = buildTodoPrompt(rows)
+        assertTrue(prompt.length < 4096)
+        assertTrue(prompt.contains("active tail") && prompt.contains("task 500"))
+        assertTrue(prompt.contains("omitted="))
+        assertTrue(!safePlanReplacement(rows, rows.take(50)))
+        assertTrue(safePlanReplacement(rows, rows))
+        assertTrue(todoPage(rows, 500).contains("active tail"))
+        assertTrue(todoPage(rows, 0).contains("next=10"))
+    }
+
 
     @Test
     fun `prompt lists every item with a status mark`() {

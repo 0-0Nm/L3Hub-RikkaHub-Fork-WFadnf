@@ -132,12 +132,12 @@ class TodoItemTest {
     }
 
     @Test
-    fun `adding is rejected once the list is full`() {
-        val almostFull = (1 until MAX_TODO_ITEMS).map { item("task$it") }
-        assertEquals(MAX_TODO_ITEMS, almostFull.addTodo("last one").size)
-
-        val full = (1..MAX_TODO_ITEMS).map { item("task$it") }
-        assertEquals(full, full.addTodo("one more"))
+    fun `more than fifty tasks can grow without losing children`() {
+        val initial = (1..500).map { item("task$it") }
+        val extended = initial.addTodo("one more").addTodoChild("id-task1", "child")
+        assertEquals(502, extended.size)
+        assertTrue(extended.hasValidTodoTopology())
+        assertEquals(initial, extended.take(500))
     }
 
     @Test

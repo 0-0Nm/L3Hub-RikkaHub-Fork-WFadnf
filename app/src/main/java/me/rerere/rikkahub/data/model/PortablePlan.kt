@@ -5,8 +5,8 @@ import kotlinx.serialization.json.Json
 
 // Deliberately not a conversation export. No messages, owner, runtime state or permissions.
 internal object PortablePlan {
-    const val MAX_BYTES = 128 * 1024
-    private val format = Json { encodeDefaults = true; prettyPrint = true }
+    const val MAX_BYTES = 512 * 1024
+    private val format = Json { encodeDefaults = true; prettyPrint = false }
 
     fun checked(items: List<TodoItem>): List<TodoItem> {
         require(items.isNotEmpty() && items.hasValidTodoTopology())
@@ -14,8 +14,12 @@ internal object PortablePlan {
             item.content.isNotBlank() && item.content.length <= MAX_TODO_TEXT_CHARS &&
                 (item.id == null || item.id.matches(Regex("[A-Za-z0-9_-]{1,64}")))
         })
-        return items.map { it.copy() }
+        val copy = items.map { it.copy() }
+        require(fits(copy)) { "Plan exceeds the safe storage budget; split it before saving." }
+        return copy
     }
+
+    fun fits(items: List<TodoItem>): Boolean = format.encodeToString(items).encodeToByteArray().size <= MAX_BYTES
 
     fun encode(items: List<TodoItem>): ByteArray = format.encodeToString(checked(items))
         .encodeToByteArray().also { require(it.size <= MAX_BYTES) }

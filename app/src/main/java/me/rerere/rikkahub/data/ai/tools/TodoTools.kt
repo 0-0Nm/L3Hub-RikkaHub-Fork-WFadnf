@@ -12,7 +12,7 @@ import kotlinx.serialization.json.put
 import me.rerere.ai.core.InputSchema
 import me.rerere.ai.core.Tool
 import me.rerere.ai.ui.UIMessagePart
-import me.rerere.rikkahub.data.model.MAX_TODO_ITEMS
+import me.rerere.rikkahub.data.model.PortablePlan
 import me.rerere.rikkahub.data.model.MAX_TODO_TEXT_CHARS
 import me.rerere.rikkahub.data.model.TodoItem
 import me.rerere.rikkahub.data.model.TodoStatus
@@ -87,18 +87,15 @@ fun createTodoTools(
             val params = it.jsonObject
             val raw = params["todos"] as? JsonArray
                 ?: error("todos is required")
-            var dropped = 0
-            val parsed = raw.mapNotNull { element ->
+            val current = readTodos(conversationRepository, conversationId)
+                ?: error("Cannot verify current tasks; no changes saved")
+            val items = raw.map { element ->
                 val obj = runCatching { element.jsonObject }.getOrNull()
                 val content = obj?.get("content")?.jsonPrimitive?.contentOrNull
                     ?.trim()
-                    ?.take(MAX_TODO_TEXT_CHARS)
+                    ?.also { require(it.length <= MAX_TODO_TEXT_CHARS) { "Task text exceeds 300 characters" } }
                     ?.takeIf { text -> text.isNotEmpty() }
-                // obj 为 null 时 content 必然也为 null, 但编译器不会替我们推，两个都判
-                if (obj == null || content == null) {
-                    dropped++
-                    return@mapNotNull null
-                }
+                require(obj != null && content != null) { "Invalid item; no changes saved" }
                 // 已经带 id 的原样保留，没有的补一个：后续 todo_update 靠它定位单条
                 val id = obj.get("id")?.jsonPrimitive?.contentOrNull
                     ?.trim()
@@ -107,12 +104,13 @@ fun createTodoTools(
                 val parentId = obj["parentId"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
                 TodoItem(content = content, status = obj.parseStatus(), id = id, parentId = parentId)
             }
-            // 截断和丢弃都不能静默：模型以为自己写了 60 条，实际只存了 50 条，
-            // 后面它就会按一张不存在的清单干活
-            val truncated = parsed.size > MAX_TODO_ITEMS
-            val items = parsed.take(MAX_TODO_ITEMS)
-
-            writeTodos(conversationRepository, conversationId, items)
+            require(items.all { row -> row.id?.matches(Regex("[A-Za-z0-9_-]{1,64}")) == true }) {
+                "Invalid task ID; nothing saved"
+            }
+            require(safePlanReplacement(current, items)) {
+                "Partial or stale plan: retain every existing ID in a large plan. Use todo_read and todo_update."
+            }
+            writeTodos(conversationRepository, conversationId, items, expectedTodos = current)
 
             val leaves = items.todoLeaves()
             val completed = leaves.count { it.status == TodoStatus.COMPLETED }
@@ -125,12 +123,6 @@ fun createTodoTools(
                             "total=${items.size} leaves=${leaves.size} completed=$completed cancelled=$cancelled " +
                                 "inProgress=${leaves.firstOrNull { it.status == TodoStatus.IN_PROGRESS }?.content ?: "none"}"
                         )
-                        if (dropped > 0) {
-                            appendLine("warning: $dropped item(s) had no usable `content` and were dropped")
-                        }
-                        if (truncated) {
-                            appendLine("warning: only the first $MAX_TODO_ITEMS items were kept, split the work or trim the list")
-                        }
                         if (inProgress > 1) {
                             appendLine("warning: $inProgress items are in_progress, keep exactly one")
                         }
@@ -142,6 +134,20 @@ fun createTodoTools(
         },
     ),
     createTodoUpdateTool(conversationRepository, conversationId),
+    Tool(
+        name = "todo_read",
+        description = "Read up to 10 current tasks from a zero-based offset, including IDs and parents. Never replace a plan from a partial page.",
+        parameters = { InputSchema.Obj(properties = buildJsonObject {
+            put("offset", buildJsonObject { put("type", "integer") })
+        }) },
+        isReadOnly = true,
+        needsApproval = { false },
+        execute = {
+            val offset = it.jsonObject["offset"]?.let { value -> value.jsonPrimitive.content.toInt() } ?: 0
+            val tasks = readTodos(conversationRepository, conversationId) ?: error("Plan not available")
+            listOf(UIMessagePart.Text(todoPage(tasks, offset)))
+        },
+    ),
 )
 
 /**
@@ -154,6 +160,7 @@ private suspend fun writeTodos(
     items: List<TodoItem>,
     expectedTodos: List<TodoItem>? = null,
 ) {
+    require(PortablePlan.fits(items)) { "Plan exceeds safe storage budget; nothing was truncated or saved." }
     val chatService = runCatching { getKoin().get<me.rerere.rikkahub.service.ChatService>() }.getOrNull()
     if (chatService != null) {
         chatService.updateTodos(conversationId, items, protectChildren = true, expectedTodos = expectedTodos)
@@ -203,7 +210,7 @@ private fun createTodoUpdateTool(
         val index = current.indexOfFirst { it.id == id }
         if (index < 0) {
             error(
-                "Unknown todo id '$id'. Current ids: ${current.joinToString { it.id ?: "-" }}. " +
+                "Unknown todo id '$id'. Current ids: ${current.take(12).joinToString { it.id ?: "-" }} (use todo_read for more). " +
                     "If the list was written before ids existed, call todo_write once to assign them."
             )
         }
@@ -266,11 +273,60 @@ fun buildTodoPrompt(todos: List<TodoItem>): String = buildString {
             "[-] cancelled by the user (dropped on purpose, do not redo it).\n"
     )
     append(formatTodoLines(todos))
-    append("Keep this list up to date with todo_write as you make progress. It survives context compression; the user sees it as a pinned card and can tick items off by hand, so the statuses here are the shared truth.")
+    append("Prefer todo_update. Use todo_write only with the full list. It survives context compression; the user sees it as a pinned card and can tick items off by hand, so the statuses here are the shared truth.")
 }
 
 /** 清单的纯文本形式：一行一条，带状态标记 */
-private fun formatTodoLines(todos: List<TodoItem>): String = buildString {
+private const val PROMPT_BUDGET = 3400
+
+internal fun todoPage(items: List<TodoItem>, offset: Int): String {
+    require(offset in 0..items.size)
+    val end = minOf(offset + 10, items.size)
+    val next = if (end < items.size) end.toString() else "end"
+    return "total=${items.size} offset=$offset next=$next\n" +
+        me.rerere.rikkahub.utils.JsonInstant.encodeToString(items.subList(offset, end))
+}
+
+private fun needsSummary(items: List<TodoItem>) = items.sumOf {
+    it.content.length + (it.id?.length ?: 0) + (it.parentId?.length ?: 0) + 24
+} > PROMPT_BUDGET
+
+internal fun safePlanReplacement(current: List<TodoItem>, next: List<TodoItem>): Boolean {
+    if (!needsSummary(current)) return true
+    val ids = next.mapNotNull { it.id }.toSet()
+    val legacy = next.groupingBy { it.content to it.status }.eachCount().toMutableMap()
+    return current.all { item ->
+        if (item.id != null) item.id in ids else {
+            val key = item.content to item.status
+            val count = legacy[key] ?: 0
+            legacy[key] = count - 1
+            count > 0
+        }
+    }
+}
+
+private fun formatTodoLines(todos: List<TodoItem>): String {
+    if (!needsSummary(todos)) return renderTodoLines(todos)
+    val parents = todos.mapIndexedNotNull { i, t -> t.id?.let { it to i } }.toMap()
+    val chosen = linkedSetOf<Int>()
+    var left = PROMPT_BUDGET
+    for (state in listOf(TodoStatus.IN_PROGRESS, TodoStatus.PENDING, TodoStatus.CANCELLED, TodoStatus.COMPLETED)) {
+        for ((index, item) in todos.withIndex()) {
+            if (item.status != state || index in chosen) continue
+            val group = listOfNotNull(item.parentId?.let { parents[it] }, index).distinct().filterNot { it in chosen }
+            val cost = group.sumOf { i ->
+                val row = todos[i]
+                row.content.length + (row.id?.length ?: 0) + (row.parentId?.length ?: 0) + 24
+            }
+            if (cost <= left) { chosen.addAll(group); left -= cost }
+            if (left < 24) break
+        }
+    }
+    return "Partial plan: total=${todos.size} omitted=${todos.size - chosen.size}. Use todo_read(offset) and todo_update; never replace from this summary.\n" +
+        renderTodoLines(todos, chosen)
+}
+
+private fun renderTodoLines(todos: List<TodoItem>, selected: Set<Int>? = null): String = buildString {
     val roots = todos.filter { it.parentId == null }.mapNotNull { it.id }.toSet()
     val children = todos.filter { it.parentId in roots }.groupBy { it.parentId }
     fun appendTask(item: TodoItem, parentId: String? = null) {
@@ -293,9 +349,11 @@ private fun formatTodoLines(todos: List<TodoItem>): String = buildString {
         val relation = parentId?.let { "(parentId=$it) " }.orEmpty()
         appendLine("$prefix- $mark $id$relation${item.content}")
     }
-    todos.filter { it.parentId !in roots }.forEach { item ->
+    val visible = if (selected == null) todos else todos.filterIndexed { i, _ -> i in selected }
+    val visibleChildren = visible.filter { it.parentId in roots }.groupBy { it.parentId }
+    visible.filter { it.parentId !in roots }.forEach { item ->
         appendTask(item)
         val id = item.id
-        if (id != null) children[id].orEmpty().forEach { appendTask(it, id) }
+        if (id != null) visibleChildren[id].orEmpty().forEach { appendTask(it, id) }
     }
 }
