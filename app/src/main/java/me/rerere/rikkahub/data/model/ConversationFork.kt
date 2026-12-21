@@ -23,17 +23,24 @@ internal fun forkConversationTitle(sourceTitle: String, existingTitles: Set<Stri
 internal fun Conversation.fork(
     messageId: Uuid,
     existingTitles: Set<String>,
+    copyCurrentTodos: Boolean = true,
     copyFile: (url: String) -> String,
 ): Conversation? {
     val nodeIndex = messageNodes.indexOfFirst { node -> node.messages.any { it.id == messageId } }
     if (nodeIndex == -1) return null
+    // Preserve task identities, never the originating conversation's node identities.
+    val prefix = messageNodes.take(nodeIndex + 1)
+    val newIds = prefix.associate { it.id to Uuid.random() }
+    val items = if (copyCurrentTodos) todos.map { it.copy() } else emptyList()
     return Conversation(
         id = Uuid.random(),
         assistantId = assistantId,
         title = forkConversationTitle(title, existingTitles),
-        messageNodes = messageNodes.take(nodeIndex + 1).map { node ->
+        todos = items,
+        todosOwnerNodeId = if (items.isEmpty()) null else todosOwnerNodeId?.let { newIds[it] },
+        messageNodes = prefix.map { node ->
             node.copy(
-                id = Uuid.random(),
+                id = newIds.getValue(node.id),
                 messages = node.messages.map { message ->
                     message.copy(parts = message.parts.map { it.mapLocalFileUrls(copyFile) })
                 },

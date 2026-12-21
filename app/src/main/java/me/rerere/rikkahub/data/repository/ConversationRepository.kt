@@ -347,21 +347,13 @@ class ConversationRepository(
     }
 
     suspend fun updateConversation(conversation: Conversation) {
-        // todo_write 直接写库，会话对象里可能还是旧值；内存为空而库里有时保留库里的，避免整轮保存把清单抹掉
-        val persistedTodos = conversationDAO.getConversationById(conversation.id.toString())?.todos.orEmpty()
-        val effective = if (conversation.todos.isEmpty() && persistedTodos.isNotEmpty()) {
-            conversation.copy(
-                todos = runCatching {
-                    JsonInstant.decodeFromString<List<TodoItem>>(persistedTodos)
-                }.getOrDefault(emptyList()),
-            )
-        } else {
-            conversation
-        }
+        // A direct todo write may have reached Room before the session. Preserve its exact wire format.
+        val row = conversationToConversationEntity(conversation)
         database.withTransaction {
-            conversationDAO.update(
-                conversationToConversationEntity(effective)
-            )
+            val stored = if (conversation.todos.isEmpty()) {
+                conversationDAO.getConversationById(conversation.id.toString())?.todos
+            } else null
+            conversationDAO.update(if (stored.isNullOrBlank()) row else row.copy(todos = stored))
             // 删除旧的节点，插入新的节点
             messageNodeDAO.deleteByConversation(conversation.id.toString())
             saveMessageNodes(conversation.id.toString(), conversation.messageNodes)
@@ -449,7 +441,7 @@ class ConversationRepository(
         conversationEntity: ConversationEntity,
         messageNodes: List<MessageNode>
     ): Conversation {
-        val decodedTodos = decodeTodos(conversationEntity.todos)
+        val decodedTodos = decodeTodos(conversationEntity.todos, messageNodes)
         return Conversation(
             id = Uuid.parse(conversationEntity.id),
             title = conversationEntity.title,
@@ -472,13 +464,7 @@ class ConversationRepository(
             subAgentTask = conversationEntity.subAgentTask.ifEmpty { null },
             subAgentState = conversationEntity.subAgentState.ifEmpty { null },
             todos = decodedTodos.first,
-            // 归属优先用落库时记下的节点；老数据没有这个字段（压缩后 todo_write 所在节点也可能被裁掉），
-            // 这才退回「最后一个含 todo_write 的节点」的推断
-            todosOwnerNodeId = decodedTodos.second ?: messageNodes.lastOrNull { node ->
-                node.messages.any { message ->
-                    message.getTools().any { tool -> tool.toolName == TODO_WRITE_TOOL_NAME }
-                }
-            }?.id,
+            todosOwnerNodeId = decodedTodos.second,
         )
     }
 
@@ -676,22 +662,18 @@ data class ConversationPageResult(
     val nextOffset: Int?,
 )
 
-/**
- * 清单列的落库格式。
- *
- * 只有清单时仍然直接写 JSON 数组（旧格式，向前兼容）；带上归属节点时写
- * `{"owner":"<uuid>","items":[...]}`。归属必须落库：压缩会把写下 todo_write 的那条
- * 消息裁进摘要，靠「反查哪个节点调过 todo_write」还原会失效，清单就再也清不掉了。
- */
-private fun encodeTodos(todos: List<TodoItem>, ownerNodeId: Uuid?): String =
-    if (ownerNodeId == null) {
-        JsonInstant.encodeToString(todos)
+// Legacy arrays infer ownership. Explicit owner=null means independent, not unknown.
+internal fun encodeTodos(todos: List<TodoItem>, ownerNodeId: Uuid?): String =
+    if (todos.isEmpty()) {
+        "[]"
+    } else if (ownerNodeId == null) {
+        """{"owner":null,"items":${JsonInstant.encodeToString(todos)}}"""
     } else {
         "{\"owner\":\"$ownerNodeId\",\"items\":${JsonInstant.encodeToString(todos)}}"
     }
 
 /** 解析 [encodeTodos] 的两种格式，返回（清单, 归属节点）；归属缺失时为 null，由调用方退回推断 */
-private fun decodeTodos(raw: String): Pair<List<TodoItem>, Uuid?> {
+internal fun decodeTodos(raw: String, nodes: List<MessageNode> = emptyList()): Pair<List<TodoItem>, Uuid?> {
     val text = raw.ifBlank { "[]" }
     val isObject = text.trimStart().startsWith("{")
     val owner = if (isObject) {
@@ -710,5 +692,9 @@ private fun decodeTodos(raw: String): Pair<List<TodoItem>, Uuid?> {
     }
     val items = runCatching { JsonInstant.decodeFromString<List<TodoItem>>(arrayText) }
         .getOrDefault(emptyList())
-    return items to owner
+    if (items.isEmpty()) return items to null
+    val effectiveOwner = if (isObject) owner else nodes.lastOrNull { node ->
+        node.messages.any { message -> message.getTools().any { it.toolName == TODO_WRITE_TOOL_NAME } }
+    }?.id
+    return items to effectiveOwner
 }

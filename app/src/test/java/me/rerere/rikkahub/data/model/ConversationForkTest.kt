@@ -13,6 +13,61 @@ import org.junit.Test
 import kotlin.uuid.Uuid
 
 class ConversationForkTest {
+    @Test fun detachedCopyNeverAdoptsAnOlderToolOnReload() {
+        val prior = UIMessage(role = MessageRole.ASSISTANT, parts = listOf(
+            UIMessagePart.Tool("prior", "todo_write", "{}"),
+        )).toMessageNode()
+        val items = listOf(TodoItem("manual", id = "abc"))
+        val detached = me.rerere.rikkahub.data.repository.encodeTodos(items, null)
+        val oldArray = me.rerere.rikkahub.utils.JsonInstant.encodeToString(items)
+        val nodes = listOf(prior)
+        assertNull(me.rerere.rikkahub.data.repository.decodeTodos(detached, nodes).second)
+        assertEquals(prior.id, me.rerere.rikkahub.data.repository.decodeTodos(oldArray, nodes).second)
+        assertNull(me.rerere.rikkahub.data.repository.decodeTodos("[]", nodes).second)
+    }
+
+    @Test fun independentCopyPreservesManualStatusAndRemapsOnlyOwner() {
+        val owner = UIMessage.assistant("tasks").toMessageNode()
+        val last = UIMessage.user("later")
+        val tasks = listOf(TodoItem("parent", TodoStatus.IN_PROGRESS, "parent"),
+            TodoItem("edited", TodoStatus.CANCELLED, "child", "parent"),
+            TodoItem("done", TodoStatus.COMPLETED, "done", "parent"), TodoItem("legacy"))
+        val source = Conversation(assistantId = Uuid.random(), messageNodes = listOf(owner, last.toMessageNode()),
+            todos = tasks, todosOwnerNodeId = owner.id)
+        val branch = source.fork(last.id, emptySet()) { it }!!
+        assertEquals(tasks, branch.todos)
+        assertFalse(branch.todos === tasks)
+        assertFalse(branch.todos.first() === tasks.first())
+        assertEquals(branch.messageNodes.first().id, branch.todosOwnerNodeId)
+        assertNotEquals(owner.id, branch.todosOwnerNodeId)
+        assertEquals(branch.todosOwnerNodeId, branch.todoAnchorNode()?.id)
+        val changed = branch.copy(todos = branch.todos.dropLast(1))
+        assertEquals(3, changed.todos.size)
+        assertEquals(4, source.todos.size)
+        val raw = me.rerere.rikkahub.data.repository.encodeTodos(branch.todos, branch.todosOwnerNodeId)
+        assertEquals(tasks to branch.todosOwnerNodeId, me.rerere.rikkahub.data.repository.decodeTodos(raw))
+    }
+
+    @Test fun earlyForkCanDetachOrSkipTheCurrentPlan() {
+        val start = UIMessage.user("start")
+        val owner = UIMessage.assistant("later").toMessageNode()
+        val source = Conversation(assistantId = Uuid.random(), messageNodes = listOf(start.toMessageNode(), owner),
+            todos = listOf(TodoItem("latest")), todosOwnerNodeId = owner.id)
+        val copy = source.fork(start.id, emptySet(), true) { it }!!
+        assertEquals(source.todos, copy.todos)
+        assertNull(copy.todosOwnerNodeId)
+        assertNull(copy.todoAnchorNode())
+        val raw = me.rerere.rikkahub.data.repository.encodeTodos(copy.todos, null)
+        assertFalse(raw.startsWith("["))
+        assertEquals(copy.todos to null, me.rerere.rikkahub.data.repository.decodeTodos(raw))
+        val blank = source.fork(owner.currentMessage.id, emptySet(), false) { it }!!
+        assertEquals(emptyList<TodoItem>(), blank.todos)
+        assertNull(blank.todosOwnerNodeId)
+        val orphan = source.copy(todosOwnerNodeId = Uuid.random()).fork(owner.currentMessage.id, emptySet()) { it }!!
+        assertNull(orphan.todosOwnerNodeId)
+        assertEquals(source.todos, orphan.todos)
+    }
+
     @Test
     fun `fork inherits folder and workspace context`() {
         val message = UIMessage.user("hello")

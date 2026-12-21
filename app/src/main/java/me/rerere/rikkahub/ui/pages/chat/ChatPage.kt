@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
@@ -549,6 +550,25 @@ private fun ChatPageContent(
     val currentMessages = remember(conversation.messageNodes) { conversation.currentMessages }
     // 回调里读最新节点，但不在组合期订阅会话，否则每来一个 token 都会换一个新 lambda
     val latestConversation by rememberUpdatedState(conversation)
+    var pendingFork by remember(conversation.id) { mutableStateOf<UIMessage?>(null) }
+    var creatingFork by remember(conversation.id) { mutableStateOf(false) }
+    fun createFork(message: UIMessage, copyCurrentTodos: Boolean) {
+        if (creatingFork) return
+        creatingFork = true
+        pendingFork = null
+        scope.launch {
+            try {
+                val fork = vm.forkMessage(message, copyCurrentTodos)
+                if (latestConversation.id == conversation.id) navigateToChatPage(navController, chatId = fork.id)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                toaster.show("未能打开分支，请先检查会话列表。", type = ToastType.Error)
+            } finally {
+                creatingFork = false
+            }
+        }
+    }
     val latestInputState by rememberUpdatedState(inputState)
     var busySendSnapshot by remember(conversation.id) { mutableStateOf<ComposerSendSnapshot?>(null) }
     var busySendSubmitting by remember(conversation.id) { mutableStateOf(false) }
@@ -1171,10 +1191,10 @@ private fun ChatPageContent(
                                 messageId = message.id,
                             )
                         },
-                        onForkMessage = {
-                            scope.launch {
-                                val fork = vm.forkMessage(message = it)
-                                navigateToChatPage(navController, chatId = fork.id)
+                        onForkMessage = { message ->
+                            if (!creatingFork) {
+                                if (latestConversation.todos.isEmpty()) createFork(message, false)
+                                else pendingFork = message
                             }
                         },
                         onDelete = deleteMessage,
@@ -1443,6 +1463,37 @@ private fun ChatPageContent(
                         busySendSnapshot = null
                         sendInterjectSnapshot(snapshot)
                     }
+                },
+            )
+        }
+
+        pendingFork?.let { message ->
+            var copyPlan by remember(message.id) { mutableStateOf(true) }
+            AnimatedAlertDialog(
+                onDismissRequest = { pendingFork = null },
+                title = { Text("创建会话分支") },
+                text = {
+                    Column {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).toggleable(
+                                value = copyPlan,
+                                role = androidx.compose.ui.semantics.Role.Checkbox,
+                                onValueChange = { copyPlan = it },
+                            ).padding(vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            androidx.compose.material3.Checkbox(checked = copyPlan, onCheckedChange = null)
+                            Text("复制当前清单（${conversation.todos.size} 项）", Modifier.padding(start = 8.dp))
+                        }
+                        Text(if (copyPlan) "复制创建时的最新进度，不是这条消息当时的记录。两个清单之后各自修改。"
+                            else "新分支的清单为空，原会话不受影响。")
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = { createFork(message, copyPlan) }) { Text("创建分支") }
+                },
+                dismissButton = {
+                    TextButton(onClick = { pendingFork = null }) { Text(stringResource(R.string.assistant_page_cancel)) }
                 },
             )
         }
