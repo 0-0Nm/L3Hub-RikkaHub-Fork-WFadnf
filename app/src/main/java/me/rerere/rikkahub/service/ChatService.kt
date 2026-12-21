@@ -2826,6 +2826,9 @@ class ChatService(
         }
         me.rerere.rikkahub.data.ai.tools.HandoverCandidates.drop(conversationId)
         me.rerere.rikkahub.data.chat.ComposerDrafts.discard(context, conversationId)
+        for (name in listOf("handover-edits-v1", "handover-destination-v1")) {
+            context.getSharedPreferences(name, android.content.Context.MODE_PRIVATE).edit().remove(conversationId.toString()).apply()
+        }
         context.getSharedPreferences("handover-facts-v1", android.content.Context.MODE_PRIVATE)
             .edit().remove(conversationId.toString()).apply()
         // 会话没了草稿也没用了，否则同一个 id 再打开会恢复出已经删掉的内容
@@ -2942,6 +2945,15 @@ class ChatService(
         }
     }
 
+    internal suspend fun findRelay(sourceId: Uuid, targetId: Uuid): Uuid? {
+        val recorded = context.getSharedPreferences("handover-destination-v1", android.content.Context.MODE_PRIVATE)
+            .getString(sourceId.toString(), null)
+        if (targetId.toString() != recorded || targetId == sourceId) return null
+        val source = conversationRepo.getConversationSummary(sourceId) ?: return null
+        val target = conversationRepo.getConversationSummary(targetId) ?: return null
+        return targetId.takeIf { target.assistantId == source.assistantId && target.parentConversationId == null }
+    }
+
     internal suspend fun createRelay(source: Conversation, body: String, copyPlan: Boolean): Uuid =
         planLock(source.id).withLock {
             require(body.isNotBlank() && body.encodeToByteArray().size <= 128 * 1024)
@@ -2969,6 +2981,8 @@ class ChatService(
                             throw e
                         }
                     }
+                    context.getSharedPreferences("handover-destination-v1", android.content.Context.MODE_PRIVATE)
+                        .edit().putString(source.id.toString(), key).commit()
                     target.id
                 }
             }

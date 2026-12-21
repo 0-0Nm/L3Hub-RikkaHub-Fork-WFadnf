@@ -684,6 +684,7 @@ private fun ChatPageContent(
             blocked = loadingJob != null || sessionActivity != null || messageQueue.items.isNotEmpty() ||
                 messageQueue.guidances.isNotEmpty() || liveGuidanceClaims != null,
             createRelay = vm::createRelay,
+            findRelay = vm::findRelay,
             onCreated = { id ->
                 if (latestConversation.id == conversation.id) {
                     showHandover = false

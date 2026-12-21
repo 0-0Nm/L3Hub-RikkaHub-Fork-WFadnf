@@ -21,6 +21,7 @@ import me.rerere.rikkahub.data.ai.tools.HandoverCandidates
 @Composable
 internal fun HandoverDialog(conversation: Conversation, assistantName: String, blocked: Boolean,
     createRelay: suspend (Conversation, String, Boolean) -> kotlin.uuid.Uuid,
+    findRelay: suspend (kotlin.uuid.Uuid) -> kotlin.uuid.Uuid?,
     onCreated: (kotlin.uuid.Uuid) -> Unit, onClose: () -> Unit) {
     val candidates by HandoverCandidates.state.collectAsState()
     val candidate = candidates[conversation.id]
@@ -46,6 +47,13 @@ internal fun HandoverDialog(conversation: Conversation, assistantName: String, b
     var includeFacts by remember { mutableStateOf(false) }
     val store = remember { app.getSharedPreferences("handover-facts-v1", android.content.Context.MODE_PRIVATE) }
     val key = conversation.id.toString()
+    val local = remember { app.getSharedPreferences("handover-edits-v1", android.content.Context.MODE_PRIVATE) }
+    var hasSaved by remember { mutableStateOf(local.contains(key)) }
+    var confirmDelete by remember { mutableStateOf(false) }
+    var confirmSave by remember { mutableStateOf(false) }
+    var uncertain by remember { mutableStateOf(false) }
+    val receipts = remember { app.getSharedPreferences("handover-destination-v1", android.content.Context.MODE_PRIVATE) }
+    var link by remember { mutableStateOf(receipts.getString(key, null)) }
     fun sourceInfo(): String {
         if (!includeFacts) return ""
         val installed = runCatching {
@@ -91,9 +99,56 @@ internal fun HandoverDialog(conversation: Conversation, assistantName: String, b
         text = {
             Column(Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (discard) Text("关闭后不保留本次编辑，已导出的文件不受影响。")
+                if (discard) Text("关闭后丢弃未保存的编辑，已保存的本机草稿和导出文件不受影响。")
                 else if (body == null) {
-                    Text("仅在本地编辑。不会自动读取聊天正文或发送。导出前请移除隐私。", style = MaterialTheme.typography.bodySmall)
+                    Text("只在本机编辑。摘录、项目记录和清单需要单独选择。")
+                    if (notice.isNotBlank()) Text(notice)
+                    if (link != null) TextButton(enabled = !busy, onClick = {
+                        val raw = link ?: return@TextButton
+                        busy = true
+                        scope.launch {
+                            try {
+                                val target = findRelay(kotlin.uuid.Uuid.parse(raw))
+                                if (target == null) notice = "未找到对应会话，请检查会话列表。" else onCreated(target)
+                            } catch (e: CancellationException) { throw e }
+                            catch (_: Exception) { notice = "暂时无法核对接力记录。" }
+                            finally { busy = false }
+                        }
+                    }) { Text("核对并打开上次接力会话") }
+                    if (hasSaved) {
+                        TextButton(enabled = !busy && fields.all { it.isBlank() }, onClick = {
+                            val record = runCatching { me.rerere.rikkahub.utils.JsonInstant.decodeFromString<SavedHandover>(
+                                requireNotNull(local.getString(key, null))).checked() }.getOrNull()
+                            if (record == null) notice = "暂时无法读取草稿。" else {
+                                record.values.forEachIndexed { i, text -> fields[i] = text }
+                                usedAI = record.ai; tasksFrom = null
+                                notice = "已载入 ${record.captured} 的七栏快照，请重新核实进度。"
+                            }
+                        }) { Text("载入交接草稿 · 仅限空白表单") }
+                        TextButton(enabled = !busy, onClick = {
+                            if (!confirmDelete) confirmDelete = true else {
+                                local.edit().remove(key).apply(); hasSaved = false; confirmDelete = false; confirmSave = false
+                                notice = "已移除本机草稿，不改当前编辑。"
+                            }
+                        }) { Text(if (confirmDelete) "确认移除本机草稿" else "移除本机草稿") }
+                    }
+                    if (fields.any { it.isNotBlank() }) TextButton(enabled = !busy, onClick = {
+                        if (hasSaved && !confirmSave) { confirmSave = true; return@TextButton }
+                        val snapshot = SavedHandover(fields.toList(), usedAI, java.time.OffsetDateTime.now().toString())
+                        busy = true
+                        scope.launch {
+                            try {
+                                check(withContext(Dispatchers.IO) {
+                                    val raw = me.rerere.rikkahub.utils.JsonInstant.encodeToString(snapshot.checked())
+                                    local.edit().putString(key, raw).commit() && local.getString(key, null) == raw
+                                })
+                                hasSaved = true
+                                notice = "七栏已保存到本会话。摘录、独立清单和项目字段未写入草稿。"
+                            } catch (e: CancellationException) { throw e }
+                            catch (_: Exception) { notice = "保存未确认，请检查空间，正文不超过 96 KiB。" }
+                            finally { busy = false; confirmSave = false }
+                        }
+                    }) { Text(if (confirmSave) "确认替换已存草稿" else "保存七栏草稿到本机") }
                     Text("${conversation.title.ifBlank { "未命名会话" }} · $assistantName", style = MaterialTheme.typography.titleSmall)
                     Text("${me.rerere.rikkahub.BuildConfig.VERSION_NAME} · 清单 ${conversation.todos.size} 项")
                     Button(onClick = {
@@ -129,7 +184,6 @@ internal fun HandoverDialog(conversation: Conversation, assistantName: String, b
                             TextButton(onClick = { HandoverCandidates.drop(conversation.id, candidate) }) { Text("丢弃候选，保留已填内容") }
                         }
                     } else Text("需要 AI 初稿时，可在主对话请求「准备交接初稿」，批准工具后到这里审阅。", style = MaterialTheme.typography.bodySmall)
-                    if (notice.isNotBlank()) Text(notice)
                     TextButton(onClick = { picking = !picking }) { Text((if (picking) "收起引用" else "选择消息与工具记录") + " · 已选 ${excerpts.size}") }
                     if (picking) ExcerptPicker(conversation, excerpts) { excerpts = it }
                     TextButton(onClick = { includeFacts = !includeFacts }) {
@@ -176,7 +230,7 @@ internal fun HandoverDialog(conversation: Conversation, assistantName: String, b
                     Text(body, style = MaterialTheme.typography.bodyMedium)
                     HorizontalDivider()
                     val stale = tasksFrom != null && tasksFrom != conversation.todos
-                    val ready = !stale && relayReady(conversation, baseline, blocked, false)
+                    val ready = !uncertain && !stale && body.encodeToByteArray().size <= 131072 && relayReady(conversation, baseline, blocked, false)
                     if (stale) Text("自动填入后任务已变化，请清空未做栏重新填入，或手动核对编辑。")
                     Text("新会话沿用同一助手的默认设置。只写入上面的未发送草稿，不复制聊天记录、附件、审批或会话授权。")
                     if (baseline.todos.isNotEmpty()) Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
@@ -184,7 +238,11 @@ internal fun HandoverDialog(conversation: Conversation, assistantName: String, b
                             onCheckedChange = { copyPlan = it; armed = false })
                         Text("另带独立清单（${baseline.todos.size} 项，可能随请求发给模型）")
                     }
-                    if (!ready) Text("会话有变化或仍有生成、审批、排队或引导。请处理后返回编辑并重新预览。")
+                    if (!ready) Text(when {
+                        uncertain -> "上次创建结果未确认。请返回编辑核对接力记录或检查会话列表，先不要重试。"
+                        body.encodeToByteArray().size > 131072 -> "交接超过 128 KiB，请缩短后接力。仍可导出。"
+                        else -> "会话有变化或仍有生成、审批、排队或引导。请处理后返回编辑并重新预览。"
+                    })
                     val target = created
                     if (target != null) TextButton(onClick = { onCreated(target) }) { Text("打开已创建的草稿") }
                     else TextButton(enabled = !busy && ready, onClick = {
@@ -196,7 +254,7 @@ internal fun HandoverDialog(conversation: Conversation, assistantName: String, b
                                     created = id
                                     onCreated(id)
                                 } catch (e: CancellationException) { throw e }
-                                catch (_: Exception) { notice = "未确认接力，请先检查会话列表，不要重复创建。" }
+                                catch (_: Exception) { uncertain = true; link = receipts.getString(key, null); notice = "未确认接力，请先检查会话列表，不要重复创建。" }
                                 finally { busy = false; armed = false }
                             }
                         }

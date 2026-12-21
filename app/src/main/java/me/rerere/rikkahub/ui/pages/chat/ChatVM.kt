@@ -230,6 +230,8 @@ class ChatVM(
     internal suspend fun restorePlan(key: String, expected: List<TodoItem>, items: List<TodoItem>) =
         chatService.restorePlan(_conversationId, key, expected, items)
 
+    internal suspend fun findRelay(id: Uuid) = chatService.findRelay(_conversationId, id)
+
     internal suspend fun createRelay(source: Conversation, body: String, copyPlan: Boolean): Uuid {
         require(source.id == _conversationId)
         saveComposer()

@@ -4,6 +4,14 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class HandoverNoteTest {
+    @Test fun draftRestoresOnlySevenFieldsAndOriginFlag() {
+        val draft = SavedHandover(listOf("one", "", "", "two", "", "", ""), true, "2026-12-21T22:00:00+08:00")
+        val json = me.rerere.rikkahub.utils.JsonInstant
+        assertEquals(draft, json.decodeFromString<SavedHandover>(json.encodeToString(draft)).checked())
+        assertTrue(runCatching { draft.copy(values = emptyList()).checked() }.isFailure)
+        assertTrue(runCatching { draft.copy(values = List(7) { "x".repeat(16000) }).checked() }.isFailure)
+    }
+
     @Test fun projectSnapshotsAreExplicitAndRejectConflictingSources() {
         val root = java.nio.file.Files.createTempDirectory("fact-test").toFile()
         try {

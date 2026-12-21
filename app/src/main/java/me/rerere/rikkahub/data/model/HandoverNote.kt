@@ -62,3 +62,13 @@ internal fun mergeEmpty(current: List<String>, draft: List<String>): List<String
     require(current.size == handoverFields.size && draft.size == current.size)
     return current.mapIndexed { i, value -> value.ifBlank { draft[i] } }
 }
+
+@kotlinx.serialization.Serializable
+internal data class SavedHandover(val values: List<String>, val ai: Boolean, val captured: String) {
+    fun checked(): SavedHandover {
+        require(values.size == handoverFields.size && values.any { it.isNotBlank() })
+        require(values.sumOf { it.encodeToByteArray().size.toLong() } <= 96L * 1024)
+        java.time.OffsetDateTime.parse(captured)
+        return this
+    }
+}
