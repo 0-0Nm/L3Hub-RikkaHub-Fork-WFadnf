@@ -210,6 +210,9 @@ class ChatVM(
      * 清单的手动编辑入口：用户在任务卡片上点完成、加一条、取消一条时走这里。
      * 和 todo_write 共用 ChatService.updateTodos 这一个写入口，内存和库里只有一份真值。
      */
+    internal suspend fun restorePlan(key: String, expected: List<TodoItem>, items: List<TodoItem>) =
+        chatService.restorePlan(_conversationId, key, expected, items)
+
     internal suspend fun receivePlan(items: List<TodoItem>) = chatService.receivePlan(_conversationId, items)
 
     fun updateTodos(todos: List<TodoItem>) {

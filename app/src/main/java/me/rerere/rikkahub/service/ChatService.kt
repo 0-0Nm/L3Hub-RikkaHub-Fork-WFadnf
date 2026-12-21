@@ -26,6 +26,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.sync.withLock
 import me.rerere.ai.agent.AgentEvent
 import me.rerere.ai.agent.AgentFinishReason
 import me.rerere.ai.agent.RetryAttempt
@@ -296,8 +297,21 @@ class ChatService(
         keepOwner: Boolean = false,
         protectChildren: Boolean = false,
         expectedTodos: List<TodoItem>? = null,
-    ) {
+    ): Unit = planLock(conversationId).withLock {
         val session = sessionManager.get(conversationId)
+        val history = context.getSharedPreferences("plan-history-v1", android.content.Context.MODE_PRIVATE)
+        var guarded = expectedTodos
+        if (history.getBoolean(conversationId.toString(), false)) {
+            val before = session?.state?.value?.todos ?: conversationRepo.getConversationSummary(conversationId)?.todos
+            require(expectedTodos == null || before == expectedTodos) { "Plan changed; refresh" }
+            if (before != null && before.isNotEmpty() && before != todos) {
+                withContext(Dispatchers.IO) {
+                    me.rerere.rikkahub.data.model.PlanShelf(context.noBackupFilesDir).checkpoint(conversationId.toString(), before)
+                }
+                guarded = before
+            }
+        }
+        val expected = guarded
         if (session == null) {
             // 会话没加载（比如从终端/Web 入口触发），只能直接落库。
             // keepOwner 时得先把库里的归属读出来再写回去：传 null 等于把归属清掉，
@@ -307,11 +321,11 @@ class ChatService(
             } else {
                 null
             }
-            conversationRepo.updateTodos(conversationId, todos, owner, protectChildren = protectChildren, expectedTodos = expectedTodos)
-            return
+            conversationRepo.updateTodos(conversationId, todos, owner, protectChildren = protectChildren, expectedTodos = expected)
+            return@withLock
         }
         session.update { current ->
-            require(expectedTodos == null || current.todos == expectedTodos) { "Todo list changed. Refresh before retrying." }
+            require(expected == null || current.todos == expected) { "Todo list changed. Refresh before retrying." }
             require(!protectChildren || current.todos.preservesExistingTodoChildren(todos)) {
                 "Invalid or changed list. Keep child IDs, parent links and cancelled items unchanged. Refresh before retrying."
             }
@@ -329,6 +343,10 @@ class ChatService(
         }
         session.flush()
     }
+
+    // Serialize plan edits and import/restore for the same chat, without retaining conversation IDs.
+    private val planLocks = Array(32) { kotlinx.coroutines.sync.Mutex() }
+    private fun planLock(id: Uuid) = planLocks[id.hashCode() and 31]
 
     private val sessionManager = ConversationSessionManager(
         scope = appScope,
@@ -2875,7 +2893,23 @@ class ChatService(
         }
     }
 
-    internal suspend fun receivePlan(conversationId: Uuid, items: List<TodoItem>) {
+    internal suspend fun restorePlan(conversationId: Uuid, key: String, expected: List<TodoItem>, items: List<TodoItem>): Unit = planLock(conversationId).withLock {
+        require(expected.isNotEmpty() && expected != items)
+        val source = conversationId.toString()
+        val shelf = me.rerere.rikkahub.data.model.PlanShelf(context.noBackupFilesDir)
+        require(shelf.belongsTo(key, source))
+        withLoadedSession(conversationId, createIfMissing = false) { session ->
+            session.receivePlan(items, expected) {
+                withContext(Dispatchers.IO) {
+                    check(shelf.read(key) == items)
+                    shelf.save(source, expected)
+                }
+                conversationRepo.updateTodos(conversationId, items, ownerNodeId = null, expectedTodos = expected)
+            }
+        }
+    }
+
+    internal suspend fun receivePlan(conversationId: Uuid, items: List<TodoItem>): Unit = planLock(conversationId).withLock {
         val plan = me.rerere.rikkahub.data.model.PortablePlan.checked(items)
         withLoadedSession(conversationId, createIfMissing = false) { session ->
             session.receivePlan(plan) {

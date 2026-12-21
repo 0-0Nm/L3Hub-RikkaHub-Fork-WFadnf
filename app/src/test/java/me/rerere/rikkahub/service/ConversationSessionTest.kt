@@ -44,6 +44,13 @@ class ConversationSessionTest {
         var attempted = false
         assertTrue(runCatching { session.receivePlan(tasks) { attempted = true } }.isFailure)
         assertFalse(attempted)
+        val revised = listOf(tasks.first().copy(content = "restored"))
+        assertTrue(runCatching { session.receivePlan(revised, tasks) { error("backup failed") } }.isFailure)
+        assertEquals(tasks, session.state.value.todos)
+        session.receivePlan(revised, tasks) { store.persisted = store.persisted!!.copy(todos = revised) }
+        assertEquals(revised, session.state.value.todos)
+        assertTrue(runCatching { session.receivePlan(tasks, tasks) { attempted = true } }.isFailure)
+        assertFalse(attempted)
     }
 
     @Test fun handledFailureIsScopedToItsJobAndStopRemainsDistinct() = runBlocking {

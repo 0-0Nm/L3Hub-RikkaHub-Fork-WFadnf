@@ -171,16 +171,16 @@ class ConversationSession(
     )
 
     // A rejected import must not survive in memory and be saved by a later flush.
-    internal suspend fun receivePlan(items: List<TodoItem>, persist: suspend () -> Unit) {
+    internal suspend fun receivePlan(items: List<TodoItem>, expected: List<TodoItem> = emptyList(), persist: suspend () -> Unit) {
         writeMutex.withLock {
             val before = state.value
-            check(isInitialized && existsInDatabase && !hasGenerationWork && before.todos.isEmpty())
+            check(isInitialized && existsInDatabase && !hasGenerationWork && before.todos == expected)
             check(items.isNotEmpty() && before.parentConversationId == null)
             withContext(NonCancellable) {
                 persist()
                 synchronized(this@ConversationSession) {
                     val latest = state.value
-                    check(latest.todos.isEmpty())
+                    check(latest.todos == expected)
                     val next = update { it.copy(todos = items, todosOwnerNodeId = null) }
                     if (latest === before && lastWritten === before) lastWritten = next
                 }

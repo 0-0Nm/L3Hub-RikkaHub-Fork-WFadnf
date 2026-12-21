@@ -644,7 +644,7 @@ private fun ChatPageContent(
     var showPlanTransfer by remember(conversation.id) { mutableStateOf(false) }
     if (showPlanTransfer) {
         androidx.compose.runtime.key(conversation.id) {
-            PlanTransferDialog(conversation.id.toString(), conversation.todos, vm::receivePlan) { showPlanTransfer = false }
+            PlanTransferDialog(conversation.id.toString(), conversation.todos, vm::receivePlan, vm::restorePlan) { showPlanTransfer = false }
         }
     }
     var showDeleteConfirm by remember { mutableStateOf(false) }
