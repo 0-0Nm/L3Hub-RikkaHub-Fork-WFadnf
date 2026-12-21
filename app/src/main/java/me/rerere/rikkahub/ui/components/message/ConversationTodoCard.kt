@@ -22,6 +22,9 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -36,17 +39,21 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.stringResource
@@ -61,6 +68,7 @@ import me.rerere.hugeicons.stroke.ArrowDown01
 import me.rerere.hugeicons.stroke.ArrowRight01
 import me.rerere.hugeicons.stroke.Cancel01
 import me.rerere.hugeicons.stroke.Delete02
+import me.rerere.hugeicons.stroke.Edit01
 import me.rerere.hugeicons.stroke.Zap
 import me.rerere.hugeicons.stroke.MoreVertical
 import me.rerere.hugeicons.stroke.Play
@@ -70,6 +78,7 @@ import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.model.Guidance
 import me.rerere.rikkahub.data.model.GuidanceMode
 import me.rerere.rikkahub.data.model.MAX_TODO_TEXT_CHARS
+import me.rerere.rikkahub.data.model.TodoBranchSnapshot
 import me.rerere.rikkahub.data.model.TodoItem
 import me.rerere.rikkahub.data.model.TodoStatus
 import me.rerere.rikkahub.data.model.addTodo
@@ -143,6 +152,10 @@ internal fun ConversationTodoCard(
     val progressIndex = remember(todos) { todos.progressIndex() }
     var expandedParents by remember { mutableStateOf(emptySet<String>()) }
     var addingChildFor by remember { mutableStateOf<String?>(null) }
+    val latestTodos by rememberUpdatedState(todos)
+    val latestChange by rememberUpdatedState(onTodosChange)
+    var request by remember { mutableStateOf<BranchRequest?>(null) }
+    val guide = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)
     val groupedIds = remember(todos) { todos.mapNotNull { it.parentId }.toSet() }
     val leaves = remember(todos, groupedIds) { todos.filterNot { it.id in groupedIds } }
     val displayIndices = remember(todos, openFirst) {
@@ -166,6 +179,26 @@ internal fun ConversationTodoCard(
             if (rows.isNotEmpty()) todoListScrollState.scrollToItem(rows.lastIndex)
         }
     }
+    val pending = request
+    if (pending != null && editable) {
+        BranchDialog(pending, pending.snapshot.matches(todos), onDismiss = { request = null }) { name ->
+            if (request === pending) {
+                val snapshot = pending.snapshot
+                val current = latestTodos
+                val next = when (pending.action) {
+                    BranchAction.RENAME -> snapshot.rename(current, name)
+                    BranchAction.PROMOTE -> snapshot.remove(current, keepChildren = true)
+                    BranchAction.DELETE -> snapshot.remove(current, keepChildren = false)
+                }
+                request = null
+                if (next != null) {
+                    if (pending.action != BranchAction.RENAME) addingChildFor = null
+                    latestChange?.invoke(next)
+                }
+            }
+        }
+    }
+    LaunchedEffect(editable) { if (!editable) request = null }
     val completed = leaves.count { it.status == TodoStatus.COMPLETED }
     val cancelled = leaves.count { it.status == TodoStatus.CANCELLED }
     // 取消掉的项不进分母：用户取消了不该做的事，进度条不该因此永远差一格
@@ -262,7 +295,13 @@ internal fun ConversationTodoCard(
                             modifier = Modifier.fillMaxWidth().heightIn(max = 320.dp),
                         ) {
                             items(rows, key = { (i, _) -> "$i:${todos[i].id}" }) { (index, depth) ->
-                                Column(Modifier.fillMaxWidth().padding(start = (depth * 10).dp)) {
+                                Column(Modifier.fillMaxWidth().drawBehind {
+                                    if (depth > 0) {
+                                        val inset = (depth * 10 - 5).dp.toPx()
+                                        val x = if (layoutDirection == androidx.compose.ui.unit.LayoutDirection.Ltr) inset else size.width - inset
+                                        drawLine(guide, Offset(x, 0f), Offset(x, size.height), 1.dp.toPx())
+                                    }
+                                }.padding(start = (depth * 10).dp)) {
                                     val item = todos[index]
                                     val parentId = item.id
                                     val canAdd = depth < 6 && item.status != TodoStatus.CANCELLED
@@ -304,6 +343,15 @@ internal fun ConversationTodoCard(
                                             Text(stringResource(R.string.todo_tree_progress, progress.completed, progress.total),
                                                 style = MaterialTheme.typography.labelSmall)
                                             addChild()
+                                            if (editable) {
+                                                BranchMenu(todos, parentId, expandedParents,
+                                                    onExpand = { groups, open ->
+                                                        expandedParents = if (open) expandedParents + groups else expandedParents - groups
+                                                        if (!open) addingChildFor = null
+                                                    },
+                                                    onRequest = { request = it },
+                                                )
+                                            }
                                         }
                                     } else {
                                         TodoRow(
@@ -435,13 +483,129 @@ private fun GuidanceRow(
 }
 
 /** 清单插不插、隔几步插一次。放在展开区底部，折叠时不占地方 */
+private enum class BranchAction { RENAME, PROMOTE, DELETE }
+private data class BranchRequest(val snapshot: TodoBranchSnapshot, val action: BranchAction)
+
+@Composable
+private fun BranchMenu(
+    todos: List<TodoItem>,
+    parentId: String,
+    expandedParents: Set<String>,
+    onExpand: (Set<String>, Boolean) -> Unit,
+    onRequest: (BranchRequest) -> Unit,
+) {
+    val zh = LocalConfiguration.current.locales[0].language == "zh"
+    var menu by remember(todos, parentId) { mutableStateOf<TodoBranchSnapshot?>(null) }
+    Box {
+        SmallIconAction(HugeIcons.MoreVertical, stringResource(R.string.todo_actions), onClick = {
+            menu = TodoBranchSnapshot.capture(todos, parentId)
+        })
+        val snapshot = menu ?: return@Box
+        fun select(action: BranchAction) {
+            menu = null
+            onRequest(BranchRequest(snapshot, action))
+        }
+        DropdownMenu(expanded = true, onDismissRequest = { menu = null }) {
+            TodoMenuItem(if (zh) "改名" else "Rename", HugeIcons.Edit01) { select(BranchAction.RENAME) }
+            if (!expandedParents.containsAll(snapshot.groups)) {
+                TodoMenuItem(if (zh) "展开整棵子树" else "Expand subtree", HugeIcons.ArrowDown01) {
+                    menu = null
+                    onExpand(snapshot.groups, true)
+                }
+            }
+            if (parentId in expandedParents) {
+                TodoMenuItem(if (zh) "收起整棵子树" else "Collapse subtree", HugeIcons.ArrowRight01) {
+                    menu = null
+                    onExpand(snapshot.groups, false)
+                }
+            }
+            HorizontalDivider()
+            TodoMenuItem(if (zh) "仅移除父级，保留子项" else "Remove parent, keep children", HugeIcons.Delete02) {
+                select(BranchAction.PROMOTE)
+            }
+            TodoMenuItem(if (zh) "移除整棵子树" else "Remove subtree", HugeIcons.Delete02, destructive = true) {
+                select(BranchAction.DELETE)
+            }
+        }
+    }
+}
+
+@Composable
+private fun BranchDialog(
+    request: BranchRequest,
+    current: Boolean,
+    onDismiss: () -> Unit,
+    onConfirm: (String) -> Unit,
+) {
+    val zh = LocalConfiguration.current.locales[0].language == "zh"
+    val root = request.snapshot.root.content
+    val count = request.snapshot.count
+    val rename = request.action == BranchAction.RENAME
+    var name by remember(request) { mutableStateOf(root) }
+    val title = when (request.action) {
+        BranchAction.RENAME -> if (zh) "父任务改名" else "Rename parent"
+        BranchAction.PROMOTE -> if (zh) "仅移除父级？" else "Remove parent only?"
+        BranchAction.DELETE -> if (zh) "移除全部 $count 项？" else "Remove all $count tasks?"
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(title) },
+        text = {
+            when {
+                !current -> Text(if (zh) "清单已变化，请关闭后重新操作。" else "List changed. Close and try again.")
+                rename -> OutlinedTextField(value = name, onValueChange = { name = it.take(MAX_TODO_TEXT_CHARS) }, maxLines = 4)
+                else -> Column {
+                    Text(root, maxLines = 3, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.Medium)
+                    if (request.action == BranchAction.PROMOTE) {
+                        Text(if (zh) "只移除这 1 项。保留其余 ${count - 1} 项，直属子项上移一级。"
+                             else "Remove only this task. Keep the other ${count - 1} and promote direct children one level.")
+                    } else {
+                        Text(if (zh) "将移除父任务和全部 ${count - 1} 个下级任务，包括折叠和已取消的项。"
+                             else "Remove this parent and all ${count - 1} descendants, including hidden and cancelled tasks.")
+                    }
+                }
+            }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) } },
+        confirmButton = {
+            TextButton(
+                enabled = current && (!rename || (name.isNotBlank() && name.trim() != root && name.length <= MAX_TODO_TEXT_CHARS)),
+                onClick = { onConfirm(name) },
+            ) {
+                if (request.action == BranchAction.DELETE) {
+                    Text(if (zh) "移除 $count 项" else "Remove $count tasks", color = MaterialTheme.colorScheme.error)
+                } else Text(stringResource(R.string.confirm))
+            }
+        },
+    )
+}
+
 @Composable
 private fun ReminderControls(
     reminder: TodoReminderUi,
     onChange: (TodoReminderUi) -> Unit,
 ) {
+    var expanded by remember { mutableStateOf(false) }
     Column(modifier = Modifier.padding(top = 10.dp)) {
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+        Row(
+            modifier = Modifier.fillMaxWidth().clickable { expanded = !expanded }.padding(vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            val label = stringResource(R.string.todo_reminder_enabled)
+            Icon(
+                if (expanded) HugeIcons.ArrowDown01 else HugeIcons.ArrowRight01,
+                stringResource(if (expanded) R.string.todo_tree_collapse else R.string.todo_tree_expand, label),
+                modifier = Modifier.size(16.dp),
+            )
+            Text(label, style = MaterialTheme.typography.labelMedium)
+            if (reminder.enabled) {
+                Text(stringResource(R.string.todo_reminder_interval_value, reminder.interval.coerceIn(1, 4)),
+                    style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+        if (!expanded) return@Column
         Row(
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier
@@ -449,10 +613,6 @@ private fun ReminderControls(
                 .padding(top = 8.dp),
         ) {
             Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = stringResource(R.string.todo_reminder_enabled),
-                    style = MaterialTheme.typography.bodyMedium,
-                )
                 Text(
                     text = stringResource(R.string.todo_reminder_enabled_desc),
                     style = MaterialTheme.typography.labelSmall,

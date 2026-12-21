@@ -80,4 +80,59 @@ class TodoHierarchyTest {
         assertFalse(tree.preservesExistingTodoChildren(listOf(child)))
         assertTrue(tree.preservesExistingTodoChildren(listOf(parent, child.copy(status = TodoStatus.COMPLETED))))
     }
+
+    private val branch = listOf(
+        TodoItem("done", TodoStatus.COMPLETED, "d", "b"),
+        TodoItem("root", id = "r"),
+        TodoItem("branch", id = "b", parentId = "r"),
+        TodoItem("skip", TodoStatus.CANCELLED, "s", "d"),
+        TodoItem("sibling", id = "other", parentId = "r"),
+        TodoItem("legacy"),
+    )
+
+    @Test fun subtreeIncludesHiddenGroupsAndCancelledRows() {
+        val snapshot = requireNotNull(TodoBranchSnapshot.capture(branch, "b"))
+        assertEquals(3, snapshot.count)
+        assertEquals(setOf("b", "d"), snapshot.groups)
+        assertEquals(listOf(branch[1], branch[4], branch[5]), snapshot.remove(branch, keepChildren = false))
+        val all = branch.dropLast(1)
+        assertEquals(emptyList<TodoItem>(), TodoBranchSnapshot.capture(all, "r")?.remove(all, false))
+    }
+
+    @Test fun promoteOnlyDirectChildrenWithoutChangingOrderOrStatus() {
+        for (id in listOf("r", "b")) {
+            val snap = requireNotNull(TodoBranchSnapshot.capture(branch, id))
+            val next = requireNotNull(snap.remove(branch, keepChildren = true))
+            assertTrue(next.hasValidTodoTopology())
+            assertEquals(branch.filterNot { it.id == id }.map {
+                if (it.parentId == id) it.copy(parentId = if (id == "r") null else "r") else it
+            }, next)
+        }
+    }
+
+    @Test fun renameOnlyChangesTitleAndRequiresValidInput() {
+        val snap = requireNotNull(TodoBranchSnapshot.capture(branch, "b"))
+        assertNull(snap.rename(branch, "  "))
+        assertNull(snap.rename(branch, "x".repeat(MAX_TODO_TEXT_CHARS + 1)))
+        assertEquals(branch.toMutableList().apply { this[2] = branch[2].copy(content = "new") }, snap.rename(branch, " new "))
+    }
+
+    @Test fun staleConfirmationCannotDeleteDifferentRowsOrOverwriteUnrelatedEdits() {
+        val live = branch.toMutableList()
+        val snap = requireNotNull(TodoBranchSnapshot.capture(live, "b"))
+        live[3] = live[3].copy(id = "replacement")
+        for (changed in listOf(live, branch.reversed(), branch.dropLast(1), branch.addTodoChild("b", "extra"),
+            branch.map { if (it.id == "s") it.copy(parentId = "r") else it })) {
+            assertNull(snap.remove(changed, false))
+            assertNull(snap.remove(changed, true))
+            assertNull(snap.rename(changed, "new"))
+        }
+    }
+
+    @Test fun rejectLeafMissingOrAmbiguousBranch() {
+        assertNull(TodoBranchSnapshot.capture(branch, "s"))
+        assertNull(TodoBranchSnapshot.capture(branch, "missing"))
+        assertNull(TodoBranchSnapshot.capture(branch + branch.first(), "b"))
+        assertNull(TodoBranchSnapshot.capture(branch.drop(1), "b"))
+    }
 }

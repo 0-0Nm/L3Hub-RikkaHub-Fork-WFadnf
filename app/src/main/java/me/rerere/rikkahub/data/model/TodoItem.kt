@@ -203,3 +203,50 @@ internal fun List<TodoItem>.preservesExistingTodoChildren(replacement: List<Todo
         keepParent && keepCancelled
     }
 }
+
+/** Manual group edits only. Freeze the entire list, not just a count or visible rows. */
+internal class TodoBranchSnapshot private constructor(
+    private val original: List<TodoItem>,
+    val root: TodoItem,
+    private val ids: Set<String>,
+    val groups: Set<String>,
+) {
+    val count: Int get() = ids.size
+
+    fun matches(current: List<TodoItem>) = current == original
+
+    fun rename(current: List<TodoItem>, name: String): List<TodoItem>? {
+        val text = name.trim()
+        if (!matches(current) || text.isEmpty() || text.length > MAX_TODO_TEXT_CHARS || text == root.content) return null
+        return current.map { if (it.id == root.id) it.copy(content = text) else it }
+    }
+
+    fun remove(current: List<TodoItem>, keepChildren: Boolean): List<TodoItem>? {
+        if (!matches(current)) return null
+        if (!keepChildren) return current.filterNot { it.id in ids }
+        return current.mapNotNull {
+            when {
+                it.id == root.id -> null
+                it.parentId == root.id -> it.copy(parentId = root.parentId)
+                else -> it
+            }
+        }
+    }
+
+    companion object {
+        fun capture(todos: List<TodoItem>, id: String): TodoBranchSnapshot? {
+            val original = todos.toList()
+            if (!original.hasValidTodoTopology()) return null
+            val root = original.firstOrNull { it.id == id } ?: return null
+            val children = original.groupBy { it.parentId }
+            if (id !in children) return null
+            val ids = mutableSetOf<String>()
+            fun visit(key: String) {
+                ids.add(key)
+                for (child in children[key].orEmpty()) visit(requireNotNull(child.id))
+            }
+            visit(id)
+            return TodoBranchSnapshot(original, root, ids, ids.filterTo(mutableSetOf()) { it in children })
+        }
+    }
+}
