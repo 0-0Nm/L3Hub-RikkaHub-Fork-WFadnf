@@ -1594,6 +1594,8 @@ class ChatService(
     private fun UIMessage.todoReminderDue(interval: Int, revision: String): Boolean {
         if (parts.asReversed().takeWhile { it is UIMessagePart.Tool }.filterIsInstance<UIMessagePart.Tool>()
                 .any { it.matchesPlan(revision) && !it.isInjectedTool() }) return false
+        // The prior reminder is still present in this generation. Do not store another full copy.
+        if (getTools().lastOrNull { it.isInjectedTool() && it.toolName == "todo_reminder" }?.matchesPlan(revision) == true) return false
         val sinceLast = stepsSinceLastTodoReminder()
         return sinceLast == null || sinceLast >= interval.coerceIn(1, 4)
     }

@@ -455,7 +455,7 @@ class ChatRequestFactory(
                 messages
             }
             addAll(
-                contextMessages.map { message ->
+                contextMessages.projectPlanReminders(todoRemindersEnabled, todos).map { message ->
                     // 子代理回投走 USER 角色（provider 都认），这里补一句说明，模型才不会当成用户说的
                     if (!message.isSubAgentNotice) message else message.copy(
                         parts = listOf(UIMessagePart.Text(SUB_AGENT_NOTICE_FRAMING)) + message.parts,

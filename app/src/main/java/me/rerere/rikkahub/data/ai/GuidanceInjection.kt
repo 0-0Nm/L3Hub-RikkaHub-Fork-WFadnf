@@ -186,3 +186,31 @@ fun List<UIMessage>.expandInjectedTools(
         flush()
     }
 }
+
+/** Project at most one current synthetic plan. Never mutate the saved message or real tool results. */
+internal fun List<UIMessage>.projectPlanReminders(enabled: Boolean, live: List<TodoItem>): List<UIMessage> {
+    val boundary = indexOfLast { it.role == me.rerere.ai.core.MessageRole.USER && !it.isSynthetic }
+    val revision by lazy { me.rerere.rikkahub.data.ai.tools.planRevision(live) }
+    var chosen = -1 to -1
+    var hasDelta = false
+    forEachIndexed { i, message ->
+        if (!enabled || i <= boundary) return@forEachIndexed
+        message.parts.forEachIndexed part@{ j, part ->
+            val text = (part as? UIMessagePart.Tool)?.todoReminderText() ?: return@part
+            val delta = text.startsWith("Plan changed:") || text.startsWith("Plan cleared.")
+            if (live.isEmpty() && !delta) return@part
+            if (live.isNotEmpty() && !text.trimEnd().endsWith("\nplanRevision=$revision")) return@part
+            if (delta || !hasDelta) { chosen = i to j; hasDelta = delta }
+        }
+    }
+    return mapIndexedNotNull { i, message ->
+        val kept = message.parts.filterIndexed { j, part ->
+            (i == chosen.first && j == chosen.second) || (part as? UIMessagePart.Tool)?.todoReminderText() == null
+        }
+        when {
+            kept.size == message.parts.size -> message
+            kept.isEmpty() -> null
+            else -> message.copy(parts = kept)
+        }
+    }
+}

@@ -16,6 +16,22 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class GuidanceInjectionTest {
+    @Test fun repeatedPlansAreProjectedOnceWithoutDroppingGuidance() {
+        val original = todoReminderToolPart(todos, 1)!!
+        val guide = guidanceToolPart(Guidance(content = "keep"), 2)
+        val source = listOf(UIMessage.user("go"), UIMessage(role = MessageRole.ASSISTANT,
+            parts = listOf(original, guide, todoReminderToolPart(todos, 3)!!)))
+        val result = source.projectPlanReminders(true, todos)
+        assertEquals(2, result.last().parts.size)
+        assertTrue(guide in result.last().parts)
+        assertEquals(3, source.last().parts.size)
+        assertEquals(listOf(guide), source.projectPlanReminders(false, todos).last().parts)
+        assertEquals(listOf(guide), source.projectPlanReminders(true, todos.drop(1)).last().parts)
+        val cleared = original.copy(output = listOf(UIMessagePart.Text("Plan cleared. Do not resume previous tasks.")))
+        val withClear = source + UIMessage(role = MessageRole.ASSISTANT, parts = listOf(cleared))
+        assertEquals(listOf(cleared), withClear.projectPlanReminders(true, emptyList()).last().parts)
+    }
+
     private val todos = listOf(
         TodoItem(content = "读代码", status = TodoStatus.COMPLETED),
         TodoItem(content = "改注入点", status = TodoStatus.IN_PROGRESS),
