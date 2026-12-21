@@ -24,8 +24,8 @@ android {
         applicationId = "com.grd.l3hub.studio"
         minSdk = 26
         targetSdk = 37
-        versionCode = 382
-        versionName = "L.3.2.14.154-studio.382"
+        versionCode = 383
+        versionName = "L.3.2.14.154-studio.383"
         buildConfigField("boolean", "UPDATE_CHECK_ENABLED", "false")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"

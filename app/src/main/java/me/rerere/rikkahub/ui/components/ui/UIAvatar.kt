@@ -109,7 +109,7 @@ fun UIAvatar(
     var urlInput by remember { mutableStateOf("") }
 
     fun saveAvatarImage(uri: Uri) {
-        val localUris = filesManager.createChatFilesByContents(listOf(uri))
+        val localUris = filesManager.copyAvatars(listOf(uri))
         localUris.firstOrNull()?.let { localUri ->
             onUpdate?.invoke(Avatar.Image(localUri.toString()))
         }

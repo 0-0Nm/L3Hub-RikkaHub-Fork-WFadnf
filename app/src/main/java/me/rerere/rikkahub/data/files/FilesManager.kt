@@ -15,6 +15,8 @@ import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.common.android.Logging
 import me.rerere.rikkahub.AppScope
+import me.rerere.rikkahub.data.datastore.SettingsStore
+import me.rerere.rikkahub.data.model.Avatar
 import me.rerere.rikkahub.data.db.entity.ManagedFileEntity
 import me.rerere.rikkahub.data.repository.FilesRepository
 import me.rerere.rikkahub.utils.exportImage
@@ -30,6 +32,7 @@ class FilesManager(
     private val context: Context,
     private val repository: FilesRepository,
     private val appScope: AppScope,
+    private val settingsStore: SettingsStore,
 ) {
     companion object {
         private const val TAG = "FilesManager"
@@ -102,9 +105,13 @@ class FilesManager(
     fun getFile(entity: ManagedFileEntity): File =
         File(context.filesDir, entity.relativePath)
 
-    fun createChatFilesByContents(uris: List<Uri>): List<Uri> {
+    fun createChatFilesByContents(uris: List<Uri>): List<Uri> = copyContents(uris, FileFolders.UPLOAD)
+    fun copyAvatars(uris: List<Uri>): List<Uri> = copyContents(uris, FileFolders.AVATARS)
+    fun copyBackgrounds(uris: List<Uri>): List<Uri> = copyContents(uris, FileFolders.BACKGROUNDS)
+
+    private fun copyContents(uris: List<Uri>, folder: String): List<Uri> {
         val newUris = mutableListOf<Uri>()
-        val dir = context.filesDir.resolve(FileFolders.UPLOAD)
+        val dir = context.filesDir.resolve(folder)
         if (!dir.exists()) {
             dir.mkdirs()
         }
@@ -125,7 +132,7 @@ class FilesManager(
                     }
                 }
                 val guessedMime = sourceMime ?: guessMimeType(file, sourceName)
-                trackManagedFile(
+                if (folder == FileFolders.UPLOAD) trackManagedFile(
                     folder = FileFolders.UPLOAD,
                     file = file,
                     displayName = sourceName,
@@ -207,20 +214,43 @@ class FilesManager(
             )
         }
 
-    fun deleteChatFiles(uris: List<Uri>) {
-        val relativePaths = mutableSetOf<String>()
-        uris.filter { it.toString().startsWith("file:") }.forEach { uri ->
-            val file = uri.toFile()
-            getRelativePathInFilesDir(file)?.let { relativePaths.add(it) }
-            if (file.exists()) {
-                file.delete()
+    // Existing installs can still reference upload/ files. Never infer ownership from UUIDs.
+    private fun protectedImages(): Set<File>? {
+        val settings = settingsStore.settingsFlow.value
+        if (settings.init) return null
+        return runCatching {
+            buildSet<File> {
+                fun protect(value: String?) {
+                    if (value.isNullOrBlank()) return
+                    val path = when {
+                        value.startsWith("/") -> value
+                        value.startsWith("file:", ignoreCase = true) -> requireNotNull(value.toUri().path)
+                        else -> return
+                    }
+                    add(File(path).canonicalFile)
+                }
+                protect((settings.displaySetting.userAvatar as? Avatar.Image)?.url)
+                for (assistant in settings.assistants) {
+                    protect((assistant.avatar as? Avatar.Image)?.url)
+                    protect(assistant.background)
+                }
             }
+        }.getOrNull()
+    }
+
+    fun deleteChatFiles(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        val keep = protectedImages() ?: return
+        val relativePaths = mutableSetOf<String>()
+        uris.filter { it.scheme == "file" }.forEach { uri ->
+            val file = uri.toFile()
+            val path = getRelativePathInFilesDir(file) ?: return@forEach
+            if (!mayRemoveImageFile(file, keep)) return@forEach
+            if (!file.exists() || file.delete()) relativePaths.add(path)
         }
         if (relativePaths.isNotEmpty()) {
             appScope.launch(Dispatchers.IO) {
-                relativePaths.forEach { path ->
-                    repository.deleteByPath(path)
-                }
+                relativePaths.forEach { path -> repository.deleteByPath(path) }
             }
         }
     }
@@ -399,61 +429,39 @@ class FilesManager(
 
     suspend fun delete(id: Long, deleteFromDisk: Boolean = true): Boolean = withContext(Dispatchers.IO) {
         val entity = repository.getById(id) ?: return@withContext false
-        if (deleteFromDisk) {
-            runCatching { getFile(entity).delete() }
+        val file = getFile(entity)
+        val keep = protectedImages() ?: return@withContext false
+        if (getRelativePathInFilesDir(file) != entity.relativePath || !mayRemoveImageFile(file, keep)) {
+            return@withContext false
         }
+        if (deleteFromDisk && file.exists() && !file.delete()) return@withContext false
         repository.deleteById(id) > 0
     }
 
-    suspend fun deleteAll(folder: String = FileFolders.UPLOAD): Boolean = withContext(Dispatchers.IO) {
-        val dir = File(context.filesDir, folder)
-        val entries = dir.listFiles()
-        if (dir.exists() && entries == null) {
-            return@withContext false
-        }
+    suspend fun deleteAll(folder: String = FileFolders.UPLOAD): Boolean =
+        cleanUploads(folder, null)
 
-        var allDeletedFromDisk = true
-        entries.orEmpty().forEach { entry ->
-            if (!runCatching { entry.deleteRecursively() }.getOrDefault(false)) {
-                allDeletedFromDisk = false
+    suspend fun deleteOlderThan(folder: String = FileFolders.UPLOAD, cutoffMillis: Long): Boolean =
+        cleanUploads(folder, cutoffMillis)
+
+    private suspend fun cleanUploads(folder: String, cutoff: Long?): Boolean = withContext(Dispatchers.IO) {
+        if (folder != FileFolders.UPLOAD) return@withContext false
+        val rows = repository.listByFolder(folder).first()
+        val keep = protectedImages() ?: return@withContext false
+        var ok = true
+        // Only indexed, top-level uploads. Do not recursively wipe unknown files or drop protected rows.
+        for (entry in rows) {
+            if (cutoff != null && entry.createdAt >= cutoff) continue
+            val file = getFile(entry)
+            if (entry.relativePath != "$folder/${file.name}" || getRelativePathInFilesDir(file) != entry.relativePath) {
+                ok = false
+                continue
             }
+            if (!mayRemoveImageFile(file, keep)) continue
+            if (file.exists() && !file.delete()) ok = false
+            else if (repository.deleteById(entry.id) == 0) ok = false
         }
-
-        if (allDeletedFromDisk) {
-            repository.deleteByFolder(folder)
-            return@withContext true
-        }
-
-        repository.listByFolder(folder).first().forEach { entity ->
-            if (!getFile(entity).exists()) {
-                repository.deleteById(entity.id)
-            }
-        }
-        false
-    }
-
-    suspend fun deleteOlderThan(
-        folder: String = FileFolders.UPLOAD,
-        cutoffMillis: Long,
-    ): Boolean = withContext(Dispatchers.IO) {
-        var allDeleted = true
-        repository.listByFolder(folder).first()
-            .filter { it.createdAt < cutoffMillis }
-            .forEach { entity ->
-                val file = getFile(entity)
-                val deletedFromDisk = !file.exists() || runCatching {
-                    file.deleteRecursively()
-                }.getOrDefault(false)
-
-                if (deletedFromDisk) {
-                    if (repository.deleteById(entity.id) == 0) {
-                        allDeleted = false
-                    }
-                } else {
-                    allDeleted = false
-                }
-            }
-        allDeleted
+        ok
     }
 
     private fun createTargetFile(folder: String, displayName: String, mimeType: String?): File {
@@ -538,8 +546,13 @@ data class SyncResult(
     val removed: Int,
 )
 
+internal fun mayRemoveImageFile(file: File, protected: Set<File>?): Boolean =
+    protected != null && runCatching { !file.isDirectory && file.canonicalFile !in protected }.getOrDefault(false)
+
 object FileFolders {
     const val UPLOAD = "upload"
+    const val AVATARS = "appearance_avatars"
+    const val BACKGROUNDS = "appearance_backgrounds"
     const val IMAGES = "images"
     const val SKILLS = "skills"
     const val BUILTIN_SKILLS = "builtin_skills"

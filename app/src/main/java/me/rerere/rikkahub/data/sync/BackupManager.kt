@@ -251,6 +251,8 @@ class BackupManager(
         // 换个进程/设备恢复出来没有意义，所以不列在这里，也就不会被打包
         private val ATTACHMENT_FOLDERS = listOf(
             FileFolders.UPLOAD,
+            FileFolders.AVATARS,
+            FileFolders.BACKGROUNDS,
             FileFolders.IMAGES,
             FileFolders.SKILLS,
             FileFolders.FONTS,

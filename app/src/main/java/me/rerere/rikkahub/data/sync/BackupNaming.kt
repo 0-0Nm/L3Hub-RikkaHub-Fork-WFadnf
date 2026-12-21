@@ -7,7 +7,7 @@ import java.util.Locale
 internal object BackupNaming {
     const val DEFAULT = "{{instance}}_V{{version}}_{{date:YYYYMMDD}}_{{time:HHmmss}}"
 
-    private val placeholder = Regex("""\{\{([^{}]+)}}""")
+    private val placeholder = Regex("""\{\{([^{}]+)\}\}""")
     private val tokens = Regex("YYYY|YY|MM|M|DD|D|dddd|HH|hh|mm|ss|SSS|[a-zA-Z]")
     private val weekday = DateTimeFormatter.ofPattern("EEEE", Locale.SIMPLIFIED_CHINESE)
 

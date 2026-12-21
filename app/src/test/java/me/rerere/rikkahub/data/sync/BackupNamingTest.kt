@@ -25,6 +25,11 @@ class BackupNamingTest {
         )) assertEquals("$expected.zip", name("{{instance}}", pkg))
     }
 
+    @Test fun adjacentAndUnbalancedPlaceholders() {
+        assertEquals("Studio378.zip", name("{{instance}}{{version}}"))
+        listOf("{{version}}}", "{{{app}}", "{{app}", "{{app}}{{}}").forEach { invalid(it) }
+    }
+
     @Test fun fieldsAndExtension() {
         assertEquals("【书房✨】应用+com.grd.l3hub.studio_378_3.7.8_本地.zip",
             name("【{{alias}}】{{app}}+{{package}}_{{version}}_{{versionName}}_{{type}}.ZIP"))

@@ -118,7 +118,7 @@ fun SettingFilesPage(
         AnimatedAlertDialog(
             onDismissRequest = { pendingDelete = null },
             title = { Text(stringResource(R.string.setting_files_page_delete_file_title)) },
-            text = { Text(target.displayName) },
+            text = { Text(target.displayName + "\n如仍被头像或背景引用，将阻止删除。") },
             confirmButton = {
                 TextButton(
                     onClick = {
@@ -273,7 +273,7 @@ private fun CleanFilesSheet(
                 style = MaterialTheme.typography.headlineSmall,
             )
             Text(
-                text = stringResource(R.string.setting_files_page_clean_range_description),
+                text = stringResource(R.string.setting_files_page_clean_range_description) + "\n正在使用的本地头像和聊天背景会保留。",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
