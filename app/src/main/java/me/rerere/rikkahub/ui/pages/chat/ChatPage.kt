@@ -679,14 +679,16 @@ private fun ChatPageContent(
         busySendSnapshot != null || showCompressAndSendDialog || showCreateFolderDialog ||
         showDeleteConfirm || (!threePane && chatModelListState.visible)
     val topBarCollapsed = chatTopBarHidden && !topBarOverlayOpen && topBarMode != "always"
-    val latestTopBarOverlay = rememberUpdatedState(topBarOverlayOpen)
+    var planExpanded by rememberSaveable(conversation.id) { mutableStateOf(false) }
+    val blockAutoHide = topBarOverlayOpen || planExpanded
+    val latestTopBarOverlay = rememberUpdatedState(blockAutoHide)
     val revealChatTopBar = rememberUpdatedState {
         chatTopBarHidden = false
         chatTopBarInteraction++
     }
-    LaunchedEffect(topBarMode, idleSeconds, conversation.id, chatTopBarInteraction, topBarOverlayOpen, chatTopBarPointerActive) {
+    LaunchedEffect(topBarMode, idleSeconds, conversation.id, chatTopBarInteraction, blockAutoHide, chatTopBarPointerActive) {
         if (topBarMode == "timer" && !chatTopBarHidden &&
-            chatTopBarHideDelayAllowed(chatTopBarPointerActive, topBarOverlayOpen)) {
+            chatTopBarHideDelayAllowed(chatTopBarPointerActive, blockAutoHide)) {
             delay(idleSeconds * 1_000L)
             chatTopBarHidden = true
         }
@@ -924,6 +926,18 @@ private fun ChatPageContent(
     var planAnchor by remember { mutableStateOf<Rect?>(null) }
     var planHostOrigin by remember { mutableStateOf(Offset.Zero) }
     val attachPlan = !threePane && !showDetails && !previewMode
+    var inputHeight by remember(conversation.id) { mutableIntStateOf(0) }
+    LaunchedEffect(attachPlan) { if (!attachPlan) planExpanded = false }
+    val bottomClearance = with(LocalDensity.current) { if (currentMessages.isEmpty()) 0.dp else inputHeight.toDp() }
+    @Composable fun PlanLayer(width: Dp, height: Dp, placement: Modifier) {
+        CurrentPlanOverlay(
+            todos = conversation.todos, assistant = assistant,
+            onTodosChange = vm::updateTodos, onUpdateAssistant = vm::updateAssistant,
+            expanded = planExpanded, onExpandPlan = { planExpanded = it },
+            anchorWidth = width, anchorHeight = height, settings = setting,
+            hazeState = backgroundHazeState, modifier = placement,
+        )
+    }
 
     TTSAutoPlay(vm = vm, setting = setting)
 
@@ -1107,7 +1121,9 @@ private fun ChatPageContent(
             },
             bottomBar = {
                 if (currentMessages.isNotEmpty()) {
-                    ChatInputContent(todos = emptyList())
+                    Box(Modifier.onGloballyPositioned { inputHeight = it.size.height }) {
+                        ChatInputContent(todos = emptyList())
+                    }
                 }
             },
             containerColor = Color.Transparent,
@@ -1247,24 +1263,13 @@ private fun ChatPageContent(
                 // One joined background is drawn over the body and behind the transparent
                 // top-bar buttons. The pill's measured bounds own both position and right edge.
                 val anchor = planAnchor
-                if (attachPlan && (topBarCollapsed || anchor != null)) {
+                if (attachPlan && !topBarCollapsed && anchor != null) {
                     val density = LocalDensity.current
-                    CurrentPlanOverlay(
-                        todos = conversation.todos,
-                        assistant = assistant,
-                        onTodosChange = vm::updateTodos,
-                        onUpdateAssistant = vm::updateAssistant,
-                        sessionKey = conversation.id.toString(),
-                        anchorWidth = with(density) { if (topBarCollapsed) 0.dp else (anchor?.width ?: 0f).toDp() },
-                        anchorHeight = with(density) { if (topBarCollapsed) 0.dp else (anchor?.height ?: 0f).toDp() },
-                        settings = setting,
-                        hazeState = backgroundHazeState,
-                        modifier = Modifier
-                            .align(AbsoluteAlignment.TopLeft)
-                            .then(if (topBarCollapsed) Modifier.fillMaxWidth().padding(end = adaptiveHorizontalPaddingValue(8.dp))
-                                else Modifier.width(with(density) { ((anchor?.right ?: 0f) - planHostOrigin.x).coerceAtLeast(0f).toDp() }))
-                            .offset { IntOffset(0, anchor?.let { (it.top - planHostOrigin.y).roundToInt() } ?: with(density) { innerPadding.calculateTopPadding().roundToPx() }) },
-                    )
+                    PlanLayer(with(density) { anchor.width.toDp() }, with(density) { anchor.height.toDp() },
+                        Modifier.align(AbsoluteAlignment.TopLeft)
+                            .width(with(density) { (anchor.right - planHostOrigin.x).coerceAtLeast(0f).toDp() })
+                            .padding(top = with(density) { (anchor.top - planHostOrigin.y).coerceAtLeast(0f).toDp() },
+                                bottom = bottomClearance))
                 }
                 // 详情浮层盖在聊天内容上方：不占 Scaffold 的布局，展开和收起都不会推挤聊天区。
                 // 外层有 RowScope，直接写 AnimatedVisibility 会解析到 RowScope 的扩展，这里显式用顶层版本
@@ -1298,6 +1303,12 @@ private fun ChatPageContent(
                     )
                 }
             }
+        }
+        // The transparent Scaffold top bar must not sit above a detached pill during hit testing.
+        if (detachedPlanVisible(attachPlan, topBarCollapsed)) {
+            PlanLayer(0.dp, 0.dp, Modifier.align(Alignment.TopEnd)
+                .fillMaxWidth().statusBarsPadding()
+                .padding(top = 9.dp, end = adaptiveHorizontalPaddingValue(8.dp), bottom = bottomClearance))
         }
 
         }
@@ -1812,6 +1823,8 @@ private val TopBarButtonSize = 45.dp
 private val TopBarButtonIconSize = 22.5.dp
 
 /** Hiding may start only when no pointer is active and no overlay owns the top bar. */
+internal fun detachedPlanVisible(attached: Boolean, collapsed: Boolean) = attached && collapsed
+
 internal fun chatTopBarHideDelayAllowed(pointerActive: Boolean, overlayOpen: Boolean): Boolean =
     !pointerActive && !overlayOpen
 

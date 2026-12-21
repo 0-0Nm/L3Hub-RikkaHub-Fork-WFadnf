@@ -27,7 +27,6 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -83,7 +82,8 @@ internal fun CurrentPlanOverlay(
     assistant: Assistant?,
     onTodosChange: ((List<TodoItem>) -> Unit)?,
     onUpdateAssistant: ((Assistant) -> Unit)?,
-    sessionKey: String,
+    expanded: Boolean,
+    onExpandPlan: (Boolean) -> Unit,
     anchorWidth: Dp,
     anchorHeight: Dp,
     settings: Settings,
@@ -91,7 +91,6 @@ internal fun CurrentPlanOverlay(
     modifier: Modifier = Modifier,
 ) {
     val active = todos.hasActiveTodo()
-    var expanded by rememberSaveable(sessionKey, active) { mutableStateOf(false) }
     var headerSize by remember { mutableStateOf(IntSize.Zero) }
     var panelSize by remember { mutableStateOf(IntSize.Zero) }
     val leaves = remember(todos) { todos.todoLeaves() }
@@ -112,7 +111,7 @@ internal fun CurrentPlanOverlay(
     val emptyTitle = stringResource(R.string.todo_plan_empty_title)
     val title = if (active) stringResource(R.string.todo_title) else emptyTitle
     val progress = if (active) "$completed/$countable" else emptyTitle
-    BackHandler(expanded) { expanded = false }
+    BackHandler(expanded) { onExpandPlan(false) }
 
     Column(
         modifier = modifier
@@ -137,8 +136,8 @@ internal fun CurrentPlanOverlay(
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier
                 .onSizeChanged { headerSize = it }
-                .semantics(mergeDescendants = true) { stateDescription = progress }
-                .clickable(role = Role.Button) { expanded = !expanded }
+                .semantics(mergeDescendants = true) { stateDescription = "$progress · 共 ${todos.size} 项" }
+                .clickable(role = Role.Button) { onExpandPlan(!expanded) }
                 .padding(horizontal = 12.dp, vertical = 6.dp),
         ) {
             Text(
@@ -179,7 +178,7 @@ internal fun CurrentPlanOverlay(
                             todos = todos,
                             initiallyExpanded = true,
                             expandedOverride = true,
-                            onExpandedChange = { expanded = it },
+                            onExpandedChange = onExpandPlan,
                             onTodosChange = onTodosChange,
                             reminder = assistant?.let {
                                 TodoReminderUi(
@@ -217,7 +216,7 @@ internal fun CurrentPlanOverlay(
                         horizontalArrangement = Arrangement.Center,
                         verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier.fillMaxWidth()
-                            .clickable(role = Role.Button) { expanded = false }
+                            .clickable(role = Role.Button) { onExpandPlan(false) }
                             .padding(vertical = 6.dp),
                     ) {
                         Text(

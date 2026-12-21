@@ -5,6 +5,13 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ChatTopBarInteractionTest {
+    @Test fun detachedPillOnlyForCollapsedSinglePane() {
+        assertTrue(detachedPlanVisible(true, true))
+        assertFalse(detachedPlanVisible(true, false))
+        assertFalse(detachedPlanVisible(false, true))
+        assertFalse(detachedPlanVisible(false, false))
+    }
+
     @Test fun `active pointer blocks hide delay`() {
         assertFalse(chatTopBarHideDelayAllowed(pointerActive = true, overlayOpen = false))
     }
