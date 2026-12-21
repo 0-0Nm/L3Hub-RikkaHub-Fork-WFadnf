@@ -2764,7 +2764,9 @@
 
   <!-- Explicit composer busy-send choices; legacy guidance resources are unchanged. -->
   <string name="chat_page_busy_title">Current reply is busy</string>
-  <string name="chat_page_busy_description">Tap send for temporary, noninterrupting guidance; hold send for these actions. Guidance sends text only; attachments stay in the composer.</string>
+  <string name="chat_page_busy_description">With attachments, choose Send next to queue everything without interrupting. Text-only taps give temporary guidance.</string>
+  <string name="busy_next_images">Send next · %1$d image(s)</string>
+  <string name="busy_next_files">Send next · %1$d attachment(s)</string>
   <string name="chat_page_busy_attachments">Live guidance sends text only. Attachments stay in the composer; next-message and interrupt actions send the full snapshot.</string>
   <string name="chat_page_busy_queue">Send next</string>
   <string name="chat_page_busy_queue_description">Explicitly queue this message, even when the ordinary message queue is off. It may be safely rejected.</string>

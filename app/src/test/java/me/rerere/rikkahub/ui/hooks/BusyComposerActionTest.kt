@@ -11,11 +11,9 @@ class BusyComposerActionTest {
                     busyComposerAction(false, text, attachments, false, longPress))
             }
     }
-    @Test fun busyShortTextDefaultsToTemporaryWithOrWithoutAttachments() {
-        for (attachments in listOf(false, true)) {
-            assertEquals(BusyComposerAction.TEMPORARY,
-                busyComposerAction(true, true, attachments, false))
-        }
+    @Test fun busyShortPressKeepsPicturesWithTextUntilChosen() {
+        assertEquals(BusyComposerAction.TEMPORARY, busyComposerAction(true, true, false, false))
+        assertEquals(BusyComposerAction.CHOOSER, busyComposerAction(true, true, true, false))
     }
     @Test fun busyLongTextOpensChooserWithOrWithoutAttachments() {
         for (attachments in listOf(false, true)) {

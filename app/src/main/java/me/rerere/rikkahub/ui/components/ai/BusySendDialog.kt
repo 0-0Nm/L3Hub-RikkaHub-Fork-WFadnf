@@ -60,7 +60,14 @@ internal fun BusySendDialog(
                     onClick = onQueue,
                     enabled = !submitting,
                     modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("busy_send_queue"),
-                ) { Text(stringResource(R.string.chat_page_busy_queue)) }
+                ) {
+                    val images = snapshot.attachments.count { it is me.rerere.ai.ui.UIMessagePart.Image }
+                    Text(when {
+                        images > 0 && images == snapshot.attachments.size -> stringResource(R.string.busy_next_images, images)
+                        snapshot.attachments.isNotEmpty() -> stringResource(R.string.busy_next_files, snapshot.attachments.size)
+                        else -> stringResource(R.string.chat_page_busy_queue)
+                    })
+                }
                 FilledTonalButton(
                     onClick = { onGuide(false) },
                     enabled = !submitting && snapshot.canGuide,

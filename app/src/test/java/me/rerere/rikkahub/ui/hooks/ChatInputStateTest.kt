@@ -13,6 +13,29 @@ import org.junit.Test
 import kotlin.uuid.Uuid
 
 class ChatInputStateTest {
+    @Test fun queuedSnapshotRetainsPicturesAndDoesNotClearNewText() {
+        val id = Uuid.random()
+        val state = ChatInputState()
+        val first = UIMessagePart.Image("file:///one.png")
+        val second = UIMessagePart.Image("file:///two.png")
+        state.setMessageText("caption")
+        state.messageContent = listOf(first, second)
+        val snapshot = state.captureSendSnapshot(id)
+        assertEquals(listOf(UIMessagePart.Text("caption"), first, second), snapshot.parts)
+        state.setMessageText("next draft")
+        assertFalse(state.clearAcceptedSnapshot(snapshot, id, accepted = true))
+        assertEquals("next draft", state.textContent.text.toString())
+    }
+    @Test fun leavingEditRestoresUnsentComposer() {
+        val state = ChatInputState { "draft" }
+        state.editingMessage = Uuid.random()
+        state.setContents(listOf(UIMessagePart.Text("existing")))
+        state.clearInput()
+        assertEquals("draft", state.textContent.text.toString())
+        state.clearInput()
+        assertTrue(state.isEmpty())
+    }
+
     private fun editing(parts: List<UIMessagePart>) = ChatInputState().apply {
         editingMessage = Uuid.random()
         setContents(parts)

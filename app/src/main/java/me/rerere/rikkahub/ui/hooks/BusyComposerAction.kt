@@ -11,6 +11,6 @@ internal fun busyComposerAction(
     longPress: Boolean = false,
 ): BusyComposerAction = when {
     !busy || editing || (!hasText && !hasAttachments) -> BusyComposerAction.ORDINARY
-    longPress || !hasText -> BusyComposerAction.CHOOSER
+    longPress || hasAttachments || !hasText -> BusyComposerAction.CHOOSER
     else -> BusyComposerAction.TEMPORARY
 }
