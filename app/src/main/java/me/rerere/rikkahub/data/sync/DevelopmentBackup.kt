@@ -38,9 +38,11 @@ internal data class RecoveryProof(val chat: String?, val reply: String?,
             SQLiteDatabaseConfiguration(snapshot.absolutePath, SQLiteDatabase.OPEN_READONLY))
         SQLiteDatabase.openDatabase(config, null) { error("Snapshot corrupt") }.use { db ->
             stage = "数据库检查"
+            BackupTasks.phase(stage)
             db.query("PRAGMA quick_check").use { check(it.moveToFirst() && it.getString(0) == "ok" && !it.moveToNext()) }
             if (chat != null) {
                 stage = "核对本轮回复"
+                BackupTasks.phase(stage)
                 val id = requireNotNull(reply)
                 val saved = requireNotNull(node)
                 check(saved.currentMessage.id.toString() == id && hasRecoveryText(saved.currentMessage.parts))
@@ -130,7 +132,7 @@ internal object DevelopmentBackup {
         return db.length() + File(db.path + "-wal").length()
     }
     fun spaceHint(c: Context): String {
-        val available = c.cacheDir.usableSpace
+        val available = c.noBackupFilesDir.usableSpace
         val threshold = snapshotBytes(c) + RECOVERY_RESERVE
         fun size(n: Long) = android.text.format.Formatter.formatFileSize(c, n)
         val advice = if (available < threshold) "请先释放空间。" else "附件和输出 ZIP 还需要额外空间。"
@@ -245,13 +247,14 @@ internal object DevelopmentBackup {
                 val target = requireNotNull(tree(c))
                 RecoveryPublisher.checkTree(c, target)
                 proof.stage = "检查快照空间"
-                checkRecoverySpace(c.cacheDir.usableSpace, snapshotBytes(c))
+                checkRecoverySpace(c.noBackupFilesDir.usableSpace, snapshotBytes(c))
                 phase(c, "$source · 创建快照及打包")
                 proof.stage = "创建备份"
                 val archive = getKoin().get<BackupManager>().buildArchive(true, true, proof)
                 try {
                     phase(c, "$source · 检查 ZIP")
                     proof.stage = "检查 ZIP"
+                    BackupWork.requireArchive(archive)
                     ZipFile(archive).use { zip ->
                         for (name in listOf("settings.json", DatabaseBackup.ARCHIVE_DATABASE, "recovery/manifest.txt")) {
                             check(requireNotNull(zip.getEntry(name)).size > 0)
@@ -261,6 +264,8 @@ internal object DevelopmentBackup {
                     if (proof.chat != null && (epoch != permissionEpoch || !enabled(c))) {
                         throw ReservationRevoked()
                     }
+                    proof.stage = "发布前核对临时文件"
+                    BackupWork.requireArchive(archive)
                     val bytes = RecoveryPublisher.publish(c, target, archive) { stage ->
                         proof.stage = stage
                         phase(c, "$source · $stage")
@@ -300,6 +305,8 @@ internal fun checkRecoverySpace(available: Long, required: Long) {
 internal fun recoveryErrorCode(e: Throwable): String {
     val chain = generateSequence(e) { it.cause }.take(6).toList()
     return when {
+        chain.any { it is MissingWorkArchive } -> "临时压缩包丢失或为空，请检查空间后重试"
+        chain.any { it is java.nio.file.NoSuchFileException } -> "找不到工作文件或附件，请检查后重试"
         chain.any { it is SecurityException } -> "权限失效，请重新选目录"
         chain.any { it.message?.contains("ENOSPC") == true || it.javaClass.simpleName == "SQLiteFullException" } -> "存储不足"
         chain.any { it is java.io.FileNotFoundException } -> "文件或目录不可用"

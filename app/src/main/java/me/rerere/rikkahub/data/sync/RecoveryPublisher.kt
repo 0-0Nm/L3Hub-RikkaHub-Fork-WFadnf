@@ -30,10 +30,10 @@ internal object RecoveryPublisher {
         stage("检查目录授权")
         val root = checkTree(context, tree)
         val size = archive.length()
-        require(archive.isFile && size > 0)
+        BackupWork.requireArchive(archive)
         if (root.startsWith("primary:")) {
             stage("检查目标空间")
-            checkRecoverySpace(context.cacheDir.usableSpace, size)
+            checkRecoverySpace(context.noBackupFilesDir.usableSpace, size)
         }
         val resolver = context.contentResolver
         val store = Store(resolver, tree)
@@ -50,14 +50,14 @@ internal object RecoveryPublisher {
         stage("写入 ZIP")
         checkNotNull(resolver.openOutputStream(target, "w")).use { out ->
             val length = java.security.DigestInputStream(archive.inputStream(), digest).use { input ->
-                copyWithProgress(input, out, size) { BackupTasks.phase("写入 ZIP · $it%") }
+                copyMeasured(input, out, size) { pct, bytes -> BackupTasks.transfer("写入 ZIP", pct, bytes, size) }
             }
             check(length == size)
             out.flush()
         }
         val hash = finish(digest)
         stage("回读 ZIP")
-        check(store.matches(target, size, hash) { BackupTasks.phase("回读校验 · $it%") })
+        check(store.matches(target, size, hash) { pct, bytes -> BackupTasks.transfer("回读校验", pct, bytes, size) })
         stage("登记恢复点")
         check(prefs.edit().putString(key, "$name|$size|$hash").commit())
         if (previous != null) {
@@ -122,10 +122,10 @@ internal object RecoveryPublisher {
                 Docs.getTreeDocumentId(actual) == Docs.getTreeDocumentId(tree) && Docs.getDocumentId(actual) == "$parent/$name")
             return actual
         }
-        fun matches(uri: Uri, size: Long, hash: String, progress: (Int) -> Unit = {}): Boolean {
+        fun matches(uri: Uri, size: Long, hash: String, progress: (Int, Long) -> Unit = { _, _ -> }): Boolean {
             val md = MessageDigest.getInstance("SHA-256")
             val total = java.security.DigestInputStream(checkNotNull(resolver.openInputStream(uri)), md).use {
-                copyWithProgress(it, null, size, progress)
+                copyMeasured(it, null, size, progress)
             }
             return total == size && finish(md) == hash
         }

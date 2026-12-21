@@ -51,8 +51,12 @@ class BackupManager(
 
     internal suspend fun buildArchive(includeDatabase: Boolean, includeFiles: Boolean, proof: RecoveryProof?): File = withContext(Dispatchers.IO) {
         val timestamp = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss"))
-        val archive = File.createTempFile("backup_${timestamp}_", ".zip", context.cacheDir)
-        val staging = Files.createTempDirectory(context.cacheDir.toPath(), "backup-").toFile()
+        proof?.stage = "创建私有工作区"
+        val work = BackupWork.directory(context.noBackupFilesDir)
+        val archive = File.createTempFile("backup_${timestamp}_", ".zip", work)
+        val staging = try { Files.createTempDirectory(work.toPath(), "stage-").toFile() }
+        catch (e: Throwable) { archive.delete(); throw e }
+        val meter = PackMeter()
         try {
             val settings = settingsStore.awaitLoaded()
             val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -71,6 +75,7 @@ class BackupManager(
                 if (includeDatabase) {
                     val snapshot = File(staging, SQLiteConfiguration.DATABASE_NAME)
                     proof?.stage = "创建数据库快照"
+                    BackupTasks.phase("创建数据库快照")
                     DatabaseBackup.createSnapshot(database.openHelper.writableDatabase, snapshot)
                     if (proof != null) {
                         proof.validate(context, snapshot)
@@ -78,12 +83,13 @@ class BackupManager(
                         zip.write(proof.manifest(context).toByteArray(Charsets.UTF_8))
                         zip.closeEntry()
                     }
-                    addFile(zip, snapshot, DatabaseBackup.ARCHIVE_DATABASE)
+                    BackupTasks.phase("压缩数据库")
+                    addFile(zip, snapshot, DatabaseBackup.ARCHIVE_DATABASE, meter)
                     if (proof != null) snapshot.delete() // staging only; release space before attachments
                 }
                 // Only the selected appearance resource, never the entire private directory.
                 if (iconFile != null && iconFile.isFile && iconFile.length() > 0) {
-                    addFile(zip, iconFile, ICON_ENTRY)
+                    addFile(zip, iconFile, ICON_ENTRY, meter)
                 }
                 if (includeFiles) {
                     for (folder in ATTACHMENT_FOLDERS) {
@@ -105,14 +111,17 @@ class BackupManager(
                             PendingRestore.resolveInside(directory, relative)
                             if (proof != null && file.length() >= 1024 * 1024) {
                                 proof.stage = "检查附件空间"
-                                checkRecoverySpace(context.cacheDir.usableSpace, file.length())
+                                checkRecoverySpace(context.noBackupFilesDir.usableSpace, file.length())
                                 proof.stage = "打包附件"
                             }
-                            addFile(zip, file, "$folder/$relative")
+                            addFile(zip, file, "$folder/$relative", meter)
                         }
                     }
                 }
             }
+            meter.report(force = true)
+            proof?.stage = "压缩完成后核对临时文件"
+            BackupWork.requireArchive(archive)
             archive
         } catch (e: Throwable) {
             archive.delete()
@@ -240,9 +249,34 @@ class BackupManager(
         return true
     }
 
-    private fun addFile(zip: ZipOutputStream, file: File, name: String) {
+    private class PackMeter {
+        val buffer = ByteArray(65536)
+        var bytes = 0L
+        var files = 0
+        private var last = 0L
+        fun report(force: Boolean = false) {
+            val now = System.nanoTime()
+            if (force || last == 0L || now - last >= 200_000_000L) {
+                last = now
+                BackupTasks.phase("压缩中 · 已处理 ${bytes / 1048576} MiB · $files 个文件")
+            }
+        }
+    }
+
+    private fun addFile(zip: ZipOutputStream, file: File, name: String, meter: PackMeter) {
         zip.putNextEntry(ZipEntry(name))
-        file.inputStream().use { it.copyTo(zip) }
+        file.inputStream().use { input ->
+            val buffer = meter.buffer
+            while (true) {
+                val read = input.read(buffer)
+                if (read < 0) break
+                check(read > 0)
+                zip.write(buffer, 0, read)
+                meter.bytes += read
+                meter.report()
+            }
+        }
+        meter.files++
         zip.closeEntry()
     }
 

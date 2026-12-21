@@ -2,7 +2,7 @@ package me.rerere.rikkahub.ui.pages.backup
 
 import android.util.Log
 import me.rerere.rikkahub.data.sync.BackupTasks
-import me.rerere.rikkahub.data.sync.copyWithProgress
+import me.rerere.rikkahub.data.sync.copyMeasured
 import androidx.core.net.toUri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -114,14 +114,14 @@ class BackupVM(
                 check(length > 0)
                 checkNotNull(resolver.openOutputStream(uri, "wt")).use { out ->
                     java.security.DigestInputStream(file.inputStream(), digest).use { input ->
-                        check(copyWithProgress(input, out, length) { BackupTasks.phase("写入 ZIP · $it%") } == length)
+                        check(copyMeasured(input, out, length) { pct, bytes -> BackupTasks.transfer("写入 ZIP", pct, bytes, length) } == length)
                     }
                     out.flush()
                 }
                 val expected = digest.digest()
                 BackupTasks.phase("回读校验 ZIP")
                 java.security.DigestInputStream(checkNotNull(resolver.openInputStream(uri)), digest).use { input ->
-                    check(copyWithProgress(input, null, length) { BackupTasks.phase("回读校验 · $it%") } == length)
+                    check(copyMeasured(input, null, length) { pct, bytes -> BackupTasks.transfer("回读校验", pct, bytes, length) } == length)
                 }
                 check(expected.contentEquals(digest.digest()))
             } finally { file.delete() }

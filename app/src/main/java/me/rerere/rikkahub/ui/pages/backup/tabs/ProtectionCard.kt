@@ -45,6 +45,7 @@ private class LocalBackupTree : ActivityResultContracts.OpenDocumentTree() {
 internal fun ProtectionCard() {
     val context = LocalContext.current
     val status by DevelopmentBackup.status.collectAsStateWithLifecycle()
+    val globalTask by me.rerere.rikkahub.data.sync.BackupTasks.state.collectAsStateWithLifecycle()
     var expanded by rememberSaveable { mutableStateOf(false) }
     var tree by remember(context) { mutableStateOf(DevelopmentBackup.tree(context)) }
     var scheduled by remember(context) { mutableStateOf(DevelopmentBackup.enabled(context)) }
@@ -130,7 +131,8 @@ internal fun ProtectionCard() {
                 ) { Text("立即完整备份") }
                 error?.let { Text(it, style = type.bodySmall, color = colors.error) }
                 Text("当前实例：${context.packageName} · V${me.rerere.rikkahub.BuildConfig.VERSION_CODE}", style = type.bodySmall)
-                Text("当前状态：${status.ifBlank { "空闲" }}", style = type.bodyMedium)
+                val activeTask = globalTask
+                Text("当前状态：" + (activeTask?.let { "${it.kind} · ${it.summary}" } ?: status.ifBlank { "空闲" }), style = type.bodyMedium)
                 if (androidx.core.app.NotificationManagerCompat.from(context).areNotificationsEnabled().not()) {
                     Text("通知未开启，请在这里核实备份结果后再更新。", color = colors.error, style = type.bodySmall)
                 }
