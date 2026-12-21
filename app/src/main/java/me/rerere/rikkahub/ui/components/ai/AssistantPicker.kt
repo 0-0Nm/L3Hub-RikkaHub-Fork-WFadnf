@@ -40,7 +40,9 @@ import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Edit03
-import me.rerere.hugeicons.stroke.LookTop
+import me.rerere.hugeicons.stroke.ArrowDown01
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.contentDescription
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.Screen
 import me.rerere.rikkahub.data.datastore.Settings
@@ -66,25 +68,20 @@ fun AssistantPicker(
 
     NavigationDrawerItem(
         icon = {
-            Icon(HugeIcons.LookTop, contentDescription = null)
+            UIAvatar(
+                name = state.currentAssistant.name.ifEmpty { defaultAssistantName },
+                value = state.currentAssistant.avatar,
+                avatarSize = 32.dp,
+                modifier = Modifier.size(32.dp).semantics { contentDescription = "当前助手设置" },
+                onClick = onClickSetting,
+            )
         },
         label = {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = state.currentAssistant.name.ifEmpty { defaultAssistantName },
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-
-                Spacer(Modifier.weight(1f))
-
-                UIAvatar(
-                    name = state.currentAssistant.name.ifEmpty { defaultAssistantName },
-                    value = state.currentAssistant.avatar,
-                    onClick = onClickSetting
-                )
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(state.currentAssistant.name.ifEmpty { defaultAssistantName },
+                    modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Icon(HugeIcons.ArrowDown01, contentDescription = "切换助手", modifier = Modifier.size(20.dp))
             }
         },
         onClick = {

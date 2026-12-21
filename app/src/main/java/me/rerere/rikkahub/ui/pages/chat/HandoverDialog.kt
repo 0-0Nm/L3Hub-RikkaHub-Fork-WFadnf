@@ -18,10 +18,11 @@ import me.rerere.rikkahub.data.model.*
 import me.rerere.ui.components.AnimatedAlertDialog
 
 @Composable
-internal fun HandoverDialog(conversation: Conversation, blocked: Boolean,
+internal fun HandoverDialog(conversation: Conversation, assistantName: String, blocked: Boolean,
     createRelay: suspend (Conversation, String, Boolean) -> kotlin.uuid.Uuid,
     onCreated: (kotlin.uuid.Uuid) -> Unit, onClose: () -> Unit) {
     val fields = remember { mutableStateListOf<String>().apply { repeat(handoverFields.size) { add("") } } }
+    var editing by remember { mutableIntStateOf(-1) }
     var baseline by remember { mutableStateOf(conversation) }
     var tasksFrom by remember { mutableStateOf<List<TodoItem>?>(null) }
     var copyPlan by remember { mutableStateOf(false) }
@@ -84,6 +85,16 @@ internal fun HandoverDialog(conversation: Conversation, blocked: Boolean,
                 if (discard) Text("关闭后不保留本次编辑，已导出的文件不受影响。")
                 else if (body == null) {
                     Text("仅在本地编辑。不会自动读取聊天正文或发送。导出前请移除隐私。", style = MaterialTheme.typography.bodySmall)
+                    Text("${conversation.title.ifBlank { "未命名会话" }} · $assistantName", style = MaterialTheme.typography.titleSmall)
+                    Text("${me.rerere.rikkahub.BuildConfig.VERSION_NAME} · 清单 ${conversation.todos.size} 项")
+                    Button(onClick = {
+                        val draft = localHandover(conversation.title, assistantName, conversation.todos, blocked)
+                        val merged = mergeEmpty(fields, draft)
+                        if (fields[3].isBlank() && draft[3].isNotBlank()) tasksFrom = conversation.todos.toList()
+                        merged.forEachIndexed { i, text -> fields[i] = text }
+                        notice = "已用本地信息填充空栏，手填内容未覆盖。"
+                    }) { Text("本地生成初稿") }
+                    if (notice.isNotBlank()) Text(notice)
                     TextButton(onClick = { includeFacts = !includeFacts }) {
                         Text(if (includeFacts) "移除版本与来源（保留填写）" else "附上版本与来源")
                     }
@@ -106,14 +117,17 @@ internal fun HandoverDialog(conversation: Conversation, blocked: Boolean,
                             editor.apply()
                             notice = if (empty) "已清除本地记录。" else "已保存本会话记录。"
                         }) { Text(if (facts.all { it.isBlank() }) "清除本地记录" else "保存手填记录到本机") }
-                        if (notice.isNotBlank()) Text(notice)
                     }
                     if (conversation.todos.isNotEmpty()) TextButton(enabled = fields[3].isBlank(), onClick = {
                         tasksFrom = conversation.todos.toList()
                         fields[3] = pendingForHandover(conversation.todos)
                     }) { Text("填入未做栏 · 最多 8 项") }
                     handoverFields.forEachIndexed { i, name ->
-                        OutlinedTextField(value = fields[i], onValueChange = { fields[i] = it; if (i == 3) tasksFrom = null },
+                        TextButton(modifier = Modifier.fillMaxWidth(), onClick = { editing = if (editing == i) -1 else i }) {
+                            Text("${i + 1} · $name", Modifier.weight(1f))
+                            Text(if (editing == i) "收起" else if (fields[i].isBlank()) "填写" else "已填 · 编辑")
+                        }
+                        if (editing == i) OutlinedTextField(value = fields[i], onValueChange = { fields[i] = it; if (i == 3) tasksFrom = null },
                             modifier = Modifier.fillMaxWidth(), label = { Text(name) }, minLines = 2, maxLines = 6)
                     }
                 } else {
@@ -150,7 +164,7 @@ internal fun HandoverDialog(conversation: Conversation, blocked: Boolean,
             }
         },
         confirmButton = {
-            TextButton(enabled = !busy && (discard || fields.any { it.isNotBlank() }), onClick = {
+            TextButton(enabled = !busy && (discard || includeFacts || fields.any { it.isNotBlank() }), onClick = {
                 if (discard) onClose()
                 else if (body == null) { notice = ""; baseline = conversation; armed = false; copyPlan = false; preview = handoverText(fields) + sourceInfo() }
                 else try {

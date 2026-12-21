@@ -680,7 +680,7 @@ private fun ChatPageContent(
     val backgroundTasks by vm.backgroundTasks.collectAsStateWithLifecycle()
     val messageQueue by vm.messageQueue.collectAsStateWithLifecycle()
     if (showHandover) androidx.compose.runtime.key(conversation.id) {
-        HandoverDialog(conversation,
+        HandoverDialog(conversation, assistantName = assistant.name,
             blocked = loadingJob != null || sessionActivity != null || messageQueue.items.isNotEmpty() ||
                 messageQueue.guidances.isNotEmpty() || liveGuidanceClaims != null,
             createRelay = vm::createRelay,

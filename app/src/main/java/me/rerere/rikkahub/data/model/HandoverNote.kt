@@ -46,3 +46,19 @@ internal fun Conversation.relayTarget(copyPlan: Boolean): Conversation {
 internal fun relayReady(current: Conversation, baseline: Conversation, busy: Boolean, queued: Boolean): Boolean =
     !busy && !queued && current.parentConversationId == null && current == baseline &&
         !current.isAwaitingToolApproval && current.config?.liveGuidanceEntries().isNullOrEmpty()
+
+internal fun localHandover(title: String, assistant: String, rows: List<TodoItem>, busy: Boolean): List<String> {
+    val leaves = rows.todoLeaves()
+    val complete = leaves.filter { it.status == TodoStatus.COMPLETED }
+    val pending = pendingForHandover(rows)
+    return listOf(
+        "本地记录：${title.ifBlank { "未命名会话" }} · ${assistant.ifBlank { "当前助手" }}。清单 ${rows.size} 项，${complete.size} 个末级任务标为完成。",
+        complete.take(5).joinToString("\n") { "- 仅据清单状态，待核实：${it.content}" },
+        "未读取聊天正文；实际验收结果和远端状态需另行核实。",
+        pending, "", "", if (busy) "会话存在进行中操作或待处理输入，接力前请核对。" else "")
+}
+
+internal fun mergeEmpty(current: List<String>, draft: List<String>): List<String> {
+    require(current.size == handoverFields.size && draft.size == current.size)
+    return current.mapIndexed { i, value -> value.ifBlank { draft[i] } }
+}

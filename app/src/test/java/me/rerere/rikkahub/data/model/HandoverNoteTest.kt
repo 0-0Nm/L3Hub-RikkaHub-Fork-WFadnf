@@ -4,6 +4,16 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class HandoverNoteTest {
+    @Test fun localDraftDoesNotClaimTaskCompletionAsEvidenceOrReplaceEdits() {
+        val local = localHandover("case", "bot", listOf(TodoItem("unverified", TodoStatus.COMPLETED),
+            TodoItem("pending"), TodoItem("cancelled", TodoStatus.CANCELLED)), false)
+        assertFalse(local[0].contains("unverified"))
+        assertTrue(local[1].contains("unverified"))
+        assertTrue(local[3].contains("pending"))
+        assertFalse(local.joinToString().contains("cancelled"))
+        assertEquals("manual", mergeEmpty(List(7) { "manual" }, local)[3])
+    }
+
     @Test fun successorIsAnIndependentBlankConversation() {
         val source = Conversation(assistantId = kotlin.uuid.Uuid.random(), messageNodes = emptyList(),
             customSystemPrompt = "private", workspaceCwd = "/private", todos = listOf(TodoItem("test", id = "x")))
