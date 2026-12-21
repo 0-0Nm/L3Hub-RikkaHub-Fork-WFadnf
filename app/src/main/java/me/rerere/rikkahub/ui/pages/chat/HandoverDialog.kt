@@ -27,6 +27,8 @@ internal fun HandoverDialog(conversation: Conversation, assistantName: String, b
     var review by remember(candidate) { mutableStateOf(false) }
     var usedAI by remember { mutableStateOf(false) }
     val fields = remember { mutableStateListOf<String>().apply { repeat(handoverFields.size) { add("") } } }
+    var picking by remember { mutableStateOf(false) }
+    var excerpts by remember { mutableStateOf<List<HandoverExcerpt>>(emptyList()) }
     var editing by remember { mutableIntStateOf(-1) }
     var baseline by remember { mutableStateOf(conversation) }
     var tasksFrom by remember { mutableStateOf<List<TodoItem>?>(null) }
@@ -78,7 +80,7 @@ internal fun HandoverDialog(conversation: Conversation, assistantName: String, b
     fun close() {
         if (busy) return
         if (preview != null) preview = null
-        else if (fields.any { it.isNotBlank() } || facts.any { it.isNotBlank() }) discard = true else onClose()
+        else if (excerpts.isNotEmpty() || fields.any { it.isNotBlank() } || facts.any { it.isNotBlank() }) discard = true else onClose()
     }
     val body = preview
     AnimatedAlertDialog(
@@ -126,6 +128,8 @@ internal fun HandoverDialog(conversation: Conversation, assistantName: String, b
                         }
                     } else Text("需要 AI 初稿时，可在主对话请求「准备交接初稿」，批准工具后到这里审阅。", style = MaterialTheme.typography.bodySmall)
                     if (notice.isNotBlank()) Text(notice)
+                    TextButton(onClick = { picking = !picking }) { Text((if (picking) "收起引用" else "选择消息与工具记录") + " · 已选 ${excerpts.size}") }
+                    if (picking) ExcerptPicker(conversation, excerpts) { excerpts = it }
                     TextButton(onClick = { includeFacts = !includeFacts }) {
                         Text(if (includeFacts) "移除版本与来源（保留填写）" else "附上版本与来源")
                     }
@@ -195,9 +199,9 @@ internal fun HandoverDialog(conversation: Conversation, assistantName: String, b
             }
         },
         confirmButton = {
-            TextButton(enabled = !busy && (discard || includeFacts || fields.any { it.isNotBlank() }), onClick = {
+            TextButton(enabled = !busy && (discard || excerpts.isNotEmpty() || includeFacts || fields.any { it.isNotBlank() }), onClick = {
                 if (discard) onClose()
-                else if (body == null) { notice = ""; baseline = conversation; armed = false; copyPlan = false; preview = (if (usedAI) "含 AI 候选内容，需独立核对，不代表授权。\n" else "") + handoverText(fields) + sourceInfo() }
+                else if (body == null) { notice = ""; baseline = conversation; armed = false; copyPlan = false; preview = (if (usedAI) "含 AI 候选内容，需独立核对，不代表授权。\n" else "") + handoverText(fields) + sourceInfo() + quoteExcerpts(excerpts) }
                 else try {
                     busy = true
                     export.launch("Studio-Handover-${System.currentTimeMillis()}.md")

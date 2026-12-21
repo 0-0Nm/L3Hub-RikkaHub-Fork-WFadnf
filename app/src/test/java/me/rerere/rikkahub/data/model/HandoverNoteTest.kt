@@ -4,6 +4,18 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class HandoverNoteTest {
+    @Test fun quotesExcludeSyntheticAndPrivateToolBodies() {
+        val tool = me.rerere.ai.ui.UIMessagePart.Tool("id", "sample", "private-input", listOf(me.rerere.ai.ui.UIMessagePart.Text("private-output")))
+        val sample = me.rerere.ai.ui.UIMessage.assistant("ordinary").copy(parts = listOf(tool))
+        val chat = Conversation(assistantId = kotlin.uuid.Uuid.random(), messageNodes = listOf(
+            me.rerere.ai.ui.UIMessage.user("visible").toMessageNode(), sample.toMessageNode(),
+            me.rerere.ai.ui.UIMessage.user("private-notice").copy(isSubAgentNotice = true).toMessageNode()))
+        val text = quoteExcerpts(chat.excerpts(1, 3, true, false, true))
+        assertTrue(text.contains("visible") && text.contains("sample"))
+        assertFalse(text.contains("private"))
+        assertTrue(runCatching { chat.excerpts(1, 30, true, true, true) }.isFailure)
+    }
+
     @Test fun validateCandidateWithoutAdopting() {
         val fields = me.rerere.rikkahub.data.ai.tools.draftFields(kotlinx.serialization.json.JsonObject(mapOf(
             "next" to kotlinx.serialization.json.JsonPrimitive("next task"))))
