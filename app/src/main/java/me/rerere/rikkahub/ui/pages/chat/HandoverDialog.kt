@@ -42,6 +42,7 @@ internal fun HandoverDialog(conversation: Conversation, assistantName: String, b
     val app = LocalContext.current.applicationContext
     val resolver = app.contentResolver
     val facts = remember { mutableStateListOf<String>().apply { repeat(factLabels.size) { add("") } } }
+    var factOrigin by remember { mutableStateOf<ProjectRecord?>(null) }
     var includeFacts by remember { mutableStateOf(false) }
     val store = remember { app.getSharedPreferences("handover-facts-v1", android.content.Context.MODE_PRIVATE) }
     val key = conversation.id.toString()
@@ -54,7 +55,8 @@ internal fun HandoverDialog(conversation: Conversation, assistantName: String, b
             "${pkg.versionName} (${pkg.versionCode})"
         }.getOrDefault("")
         val host = "${app.packageName} · ${me.rerere.rikkahub.BuildConfig.VERSION_NAME}"
-        return "\n" + projectEvidence(facts, key.take(8), host, installed, java.time.OffsetDateTime.now().toString())
+        return "\n" + projectEvidence(facts, key.take(8), host, installed, java.time.OffsetDateTime.now().toString()) +
+            (factOrigin?.let { "\n参考记录：${it.source.take(8)} · ${it.captured}（可编辑，非实时核验）\n" } ?: "")
     }
     val scope = rememberCoroutineScope()
     val export = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/markdown")) { uri ->
@@ -135,6 +137,10 @@ internal fun HandoverDialog(conversation: Conversation, assistantName: String, b
                     }
                     if (includeFacts) {
                         Text("本机信息在预览时读取。手填资料不自动共享，保存后仅供本会话下次载入。", style = MaterialTheme.typography.bodySmall)
+                        ProjectRecordControls(key, facts.toList()) { next, origin ->
+                            next.forEachIndexed { i, value -> facts[i] = value }
+                            factOrigin = origin
+                        }
                         factLabels.forEachIndexed { i, label ->
                             OutlinedTextField(value = facts[i], onValueChange = { facts[i] = it },
                                 modifier = Modifier.fillMaxWidth(), label = { Text(label) }, singleLine = true)
@@ -142,7 +148,7 @@ internal fun HandoverDialog(conversation: Conversation, assistantName: String, b
                         TextButton(enabled = facts.all { it.isBlank() }, onClick = {
                             val prior = store.getString(key, null)
                             val values = prior?.let { runCatching { me.rerere.rikkahub.utils.JsonInstant.decodeFromString<List<String>>(it) }.getOrNull() }
-                            if (values?.size == facts.size) { values.forEachIndexed { i, text -> facts[i] = text }; notice = "已载入，提交与时间请重新核实。" }
+                            if (values?.size == facts.size) { factOrigin = null; values.forEachIndexed { i, text -> facts[i] = text }; notice = "已载入，提交与时间请重新核实。" }
                             else notice = "本会话暂无可用记录。"
                         }) { Text("载入本会话上次记录") }
                         TextButton(onClick = {

@@ -4,6 +4,20 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class HandoverNoteTest {
+    @Test fun projectSnapshotsAreExplicitAndRejectConflictingSources() {
+        val root = java.nio.file.Files.createTempDirectory("fact-test").toFile()
+        try {
+            val shelf = ProjectFactShelf(root)
+            val source = kotlin.uuid.Uuid.random().toString()
+            val values = listOf("name", "goal", "rev", "manual", "today")
+            val row = shelf.save(source, values)
+            assertEquals(values, ProjectFactShelf(root).list().single().fill(List(5) { "" }))
+            assertTrue(runCatching { row.fill(listOf("different", "", "", "", "")) }.isFailure)
+            shelf.remove(row)
+            assertTrue(shelf.list().isEmpty())
+        } finally { root.deleteRecursively() }
+    }
+
     @Test fun quotesExcludeSyntheticAndPrivateToolBodies() {
         val tool = me.rerere.ai.ui.UIMessagePart.Tool("id", "sample", "private-input", listOf(me.rerere.ai.ui.UIMessagePart.Text("private-output")))
         val sample = me.rerere.ai.ui.UIMessage.assistant("ordinary").copy(parts = listOf(tool))
