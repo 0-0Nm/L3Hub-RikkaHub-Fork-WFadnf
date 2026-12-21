@@ -17,6 +17,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import me.rerere.rikkahub.data.model.PortablePlan
 import me.rerere.rikkahub.data.model.TodoItem
+import me.rerere.rikkahub.data.model.treeRows
 import me.rerere.rikkahub.data.model.TodoStatus
 import me.rerere.rikkahub.ui.terminal.TextButton
 import me.rerere.ui.components.AnimatedAlertDialog
@@ -69,7 +70,7 @@ internal fun PlanTransferDialog(
         }
     }
     val load = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) perform("读取失败。请选择 512 KiB 以内的两层清单 JSON，检查重复 ID 和父子关系。") {
+        if (uri != null) perform("读取失败。请选择 512 KiB 以内的最多七层的清单 JSON，检查重复 ID 和父子关系。") {
             preview = withContext(Dispatchers.IO) {
                 requireNotNull(resolver.openInputStream(uri)).use { PortablePlan.read(it) }
             }
@@ -133,14 +134,16 @@ internal fun PlanTransferDialog(
                     if (page > 0) TextButton(onClick = { page-- }) { Text("上一页") }
                     Text("第 ${page + 1} / ${(plan.size + 19) / 20} 页")
                     if ((page + 1) * 20 < plan.size) TextButton(onClick = { page++ }) { Text("下一页") }
-                    plan.drop(page * 20).take(20).forEach { item ->
+                    val order = remember(plan) { plan.treeRows(plan.indices.toList()) }
+                    order.drop(page * 20).take(20).forEach { (index, depth) ->
+                        val item = plan[index]
                         val state = when (item.status) {
                             TodoStatus.PENDING -> "待办"
                             TodoStatus.COMPLETED -> "已完成"
                             TodoStatus.IN_PROGRESS -> "进行中"
                             TodoStatus.CANCELLED -> "已取消"
                         }
-                        Text((if (item.parentId == null) "" else "　↳ ") + "[$state] ${item.content}")
+                        Text(("　".repeat(depth) + if (depth == 0) "" else "↳ ") + "[$state] ${item.content}")
                     }
                 }
             }

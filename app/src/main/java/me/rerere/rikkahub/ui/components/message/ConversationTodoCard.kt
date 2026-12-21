@@ -76,6 +76,7 @@ import me.rerere.rikkahub.data.model.addTodoChild
 import me.rerere.rikkahub.data.model.childProgress
 import me.rerere.rikkahub.data.model.ensureTodoIds
 import me.rerere.rikkahub.data.model.removeTodoAt
+import me.rerere.rikkahub.data.model.treeRows
 import me.rerere.rikkahub.data.model.setTodoStatusAt
 import me.rerere.rikkahub.data.model.toggleTodoCompletedAt
 import me.rerere.rikkahub.data.model.todoDisplayIndices
@@ -141,11 +142,11 @@ internal fun ConversationTodoCard(
     var expandedParents by remember { mutableStateOf(emptySet<String>()) }
     var addingChildFor by remember { mutableStateOf<String?>(null) }
     val groupedIds = remember(todos) { todos.mapNotNull { it.parentId }.toSet() }
-    val leaves = remember(todos, groupedIds) { todos.filterNot { it.parentId == null && it.id in groupedIds } }
+    val leaves = remember(todos, groupedIds) { todos.filterNot { it.id in groupedIds } }
     val displayIndices = remember(todos, openFirst) {
         todoDisplayIndices(todos.map { item ->
             val id = item.id
-            if (item.parentId == null && id != null && id in groupedIds) {
+            if (id != null && id in groupedIds) {
                 val progress = todos.childProgress(id)
                 when {
                     progress.isComplete -> TodoStatus.COMPLETED
@@ -259,89 +260,81 @@ internal fun ConversationTodoCard(
                                 .heightIn(max = 320.dp)
                                 .verticalScroll(todoListScrollState),
                         ) {
-                            val roots = todos.filter { it.parentId == null }.mapNotNull { it.id }.toSet()
-                            val childrenByParent = displayIndices.filter { todos[it].parentId in roots }
-                                .groupBy { todos[it].parentId }
-                            displayIndices.filter { todos[it].parentId !in roots }.forEach { index ->
-                                val item = todos[index]
-                                val parentId = item.id
-                                val children = childrenByParent[parentId].orEmpty()
-                                val showChildren = parentId != null && parentId in expandedParents
-                                val key = parentId ?: "legacy:$index"
-                                val addChild: @Composable () -> Unit = {
-                                    if (editable && item.parentId == null) {
-                                        SmallIconAction(
-                                            icon = HugeIcons.Add01,
-                                            contentDescription = stringResource(R.string.todo_tree_add_child),
-                                            onClick = {
-                                                addingChildFor = key
-                                                if (parentId != null) expandedParents = expandedParents + parentId
-                                            },
-                                        )
-                                    }
-                                }
-                                if (children.isNotEmpty() && parentId != null) {
-                                    val progress = todos.childProgress(parentId)
-                                    val toggleLabel = stringResource(
-                                        if (showChildren) R.string.todo_tree_collapse else R.string.todo_tree_expand,
-                                        item.content,
-                                    )
-                                    Row(Modifier.fillMaxWidth().heightIn(min = 28.dp).testTag("todo_row_$parentId"),
-                                        verticalAlignment = Alignment.CenterVertically) {
-                                        Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
-                                            Text(item.content, Modifier.weight(1f, fill = false).padding(vertical = 3.dp),
-                                                style = MaterialTheme.typography.bodySmall, maxLines = 2,
-                                                overflow = TextOverflow.Ellipsis)
+                            val rows = remember(todos, displayIndices, expandedParents) {
+                                todos.treeRows(displayIndices, expandedParents)
+                            }
+                            rows.forEach { (index, depth) ->
+                                Column(Modifier.fillMaxWidth().padding(start = (depth * 10).dp)) {
+                                    val item = todos[index]
+                                    val parentId = item.id
+                                    val canAdd = depth < 6 && item.status != TodoStatus.CANCELLED
+                                    val showChildren = parentId != null && parentId in expandedParents
+                                    val key = parentId ?: "legacy:$index"
+                                    val addChild: @Composable () -> Unit = {
+                                        if (editable && canAdd) {
                                             SmallIconAction(
-                                                icon = if (showChildren) HugeIcons.ArrowDown01 else HugeIcons.ArrowRight01,
-                                                contentDescription = toggleLabel,
+                                                icon = HugeIcons.Add01,
+                                                contentDescription = stringResource(R.string.todo_tree_add_child),
                                                 onClick = {
-                                                    expandedParents = if (showChildren) expandedParents - parentId else expandedParents + parentId
-                                                    if (showChildren && addingChildFor == key) addingChildFor = null
+                                                    addingChildFor = key
+                                                    if (parentId != null) expandedParents = expandedParents + parentId
                                                 },
                                             )
                                         }
-                                        Text(stringResource(R.string.todo_tree_progress, progress.completed, progress.total),
-                                            style = MaterialTheme.typography.labelSmall)
-                                        addChild()
                                     }
-                                    if (showChildren) children.forEach { childIndex ->
+                                    if (parentId != null && parentId in groupedIds) {
+                                        val progress = todos.childProgress(parentId)
+                                        val toggleLabel = stringResource(
+                                            if (showChildren) R.string.todo_tree_collapse else R.string.todo_tree_expand,
+                                            item.content,
+                                        )
+                                        Row(Modifier.fillMaxWidth().heightIn(min = 28.dp).testTag("todo_row_$parentId"),
+                                            verticalAlignment = Alignment.CenterVertically) {
+                                            Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
+                                                Text(item.content, Modifier.weight(1f, fill = false).padding(vertical = 3.dp),
+                                                    style = MaterialTheme.typography.bodySmall, maxLines = 2,
+                                                    overflow = TextOverflow.Ellipsis)
+                                                SmallIconAction(
+                                                    icon = if (showChildren) HugeIcons.ArrowDown01 else HugeIcons.ArrowRight01,
+                                                    contentDescription = toggleLabel,
+                                                    onClick = {
+                                                        expandedParents = if (showChildren) expandedParents - parentId else expandedParents + parentId
+                                                        if (showChildren && addingChildFor == key) addingChildFor = null
+                                                    },
+                                                )
+                                            }
+                                            Text(stringResource(R.string.todo_tree_progress, progress.completed, progress.total),
+                                                style = MaterialTheme.typography.labelSmall)
+                                            addChild()
+                                        }
+                                    } else {
+                                        TodoRow(
+                                            item = item, editable = editable,
+                                            onToggle = { onTodosChange?.invoke(todos.toggleTodoCompletedAt(index)) },
+                                            onSetStatus = { onTodosChange?.invoke(todos.setTodoStatusAt(index, it)) },
+                                            onRemove = { onTodosChange?.invoke(todos.removeTodoAt(index)) },
+                                            trailing = addChild,
+                                        )
+                                    }
+                                    if (editable && canAdd && addingChildFor == key) {
                                         Box(Modifier.padding(start = 16.dp)) {
-                                            TodoRow(
-                                                item = todos[childIndex], editable = editable,
-                                                onToggle = { onTodosChange?.invoke(todos.toggleTodoCompletedAt(childIndex)) },
-                                                onSetStatus = { onTodosChange?.invoke(todos.setTodoStatusAt(childIndex, it)) },
-                                                onRemove = { onTodosChange?.invoke(todos.removeTodoAt(childIndex)) },
+                                            TodoAddRow(
+                                                adding = true,
+                                                onAddingChange = { if (!it) addingChildFor = null },
+                                                onAdd = { text ->
+                                                    val withIds = todos.ensureTodoIds()
+                                                    val id = withIds[index].id
+                                                    if (id != null) {
+                                                        val updated = withIds.addTodoChild(id, text)
+                                                        if (updated != withIds) {
+                                                            expandedParents = expandedParents + id
+                                                            onTodosChange?.invoke(updated)
+                                                        }
+                                                    }
+                                                    addingChildFor = null
+                                                },
                                             )
                                         }
-                                    }
-                                } else {
-                                    TodoRow(
-                                        item = item, editable = editable,
-                                        onToggle = { onTodosChange?.invoke(todos.toggleTodoCompletedAt(index)) },
-                                        onSetStatus = { onTodosChange?.invoke(todos.setTodoStatusAt(index, it)) },
-                                        onRemove = { onTodosChange?.invoke(todos.removeTodoAt(index)) },
-                                        trailing = addChild,
-                                    )
-                                }
-                                if (editable && item.parentId == null && addingChildFor == key) {
-                                    Box(Modifier.padding(start = 16.dp)) {
-                                        TodoAddRow(
-                                            adding = true,
-                                            onAddingChange = { if (!it) addingChildFor = null },
-                                            onAdd = { text ->
-                                                val withIds = todos.ensureTodoIds()
-                                                val id = withIds[index].id
-                                                if (id != null) {
-                                                    val updated = withIds.addTodoChild(id, text)
-                                                    if (updated != withIds) {
-                                                        expandedParents = expandedParents + id
-                                                        onTodosChange?.invoke(updated)
-                                                    }
-                                                }
-                                                addingChildFor = null
-                                            },
-                                        )
                                     }
                                 }
                             }

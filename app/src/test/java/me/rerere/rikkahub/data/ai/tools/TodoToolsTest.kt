@@ -11,6 +11,15 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class TodoToolsTest {
+    @Test fun appendPreservesSiblingsAndRendersAncestors() {
+        val root = TodoItem("root", id = "r")
+        val child = TodoItem("child", id = "c", parentId = "r")
+        val rows = appendPlanItem(listOf(root, child), "leaf", "c")
+        assertEquals(child, rows[1])
+        assertTrue(buildTodoPrompt(rows).contains("    - [ ] ${rows.last().id} (parentId=c) leaf"))
+        assertTrue(runCatching { appendPlanItem(rows, "leaf", "c") }.isFailure)
+    }
+
     @Test fun longPromptPreservesActiveTailAndRequiresAllIds() {
         val rows = (1..500).map { TodoItem("task $it", id = "id$it") } +
             TodoItem("active tail", TodoStatus.IN_PROGRESS, "tail", "id500")

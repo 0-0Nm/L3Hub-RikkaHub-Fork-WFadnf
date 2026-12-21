@@ -15,7 +15,7 @@ class TodoHierarchyTest {
         assertEquals(1, listOf(root, done.copy(status = TodoStatus.IN_PROGRESS)).todoLeaves().count { it.status == TodoStatus.IN_PROGRESS })
     }
 
-    @Test fun legacyItemsAreRootsAndChildrenCannotNestAgain() {
+    @Test fun legacyRootsAndNestedChildren() {
         val roots = listOf(TodoItem("legacy"), TodoItem("parent", id = "p"))
         assertTrue(roots.hasValidTodoTopology())
         val tree = roots.addTodoChild("p", " child ")
@@ -23,7 +23,19 @@ class TodoHierarchyTest {
         assertEquals("child", child.content)
         assertEquals("p", child.parentId)
         assertTrue(tree.hasValidTodoTopology())
-        assertEquals(tree, tree.addTodoChild(requireNotNull(child.id), "grandchild"))
+        assertEquals(tree.size + 1, tree.addTodoChild(requireNotNull(child.id), "grandchild").size)
+    }
+
+    @Test fun sevenLevelsAndNoOrphans() {
+        val rows = (1..7).map { i -> TodoItem("task$i", id = "$i", parentId = if (i == 1) null else "${i-1}") }
+        assertTrue(rows.hasValidTodoTopology())
+        assertEquals(rows, rows.addTodoChild("7", "too deep"))
+        assertEquals(rows, rows.removeTodoAt(1))
+        assertEquals(1, rows.todoLeaves().size)
+        assertEquals(6, rows.treeRows(rows.indices.toList()).last().second)
+        assertEquals(2, rows.treeRows(rows.indices.toList(), setOf("1")).size)
+        assertFalse((listOf(rows.first().copy(parentId = "7")) + rows.drop(1)).hasValidTodoTopology())
+        assertTrue(rows.setTodoStatusAt(6, TodoStatus.COMPLETED).childProgress("1").isComplete)
     }
 
     @Test fun cancelledChildrenDoNotCountOrImplyDone() {

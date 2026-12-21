@@ -91,6 +91,7 @@ fun List<TodoItem>.setTodoStatusAt(index: Int, status: TodoStatus): List<TodoIte
 /** 移除一条。用户嫌清单太长时用；只想表达「别做这个」用 [setTodoStatusAt] + [TodoStatus.CANCELLED] */
 fun List<TodoItem>.removeTodoAt(index: Int): List<TodoItem> {
     if (index !in indices) return this
+    if (this[index].id?.let { id -> any { it.parentId == id } } == true) return this
     return toMutableList().apply { removeAt(index) }.ensureTodoIds()
 }
 
@@ -110,7 +111,7 @@ fun List<TodoItem>.hasActiveTodo(): Boolean =
 internal fun List<TodoItem>.todoLeaves(): List<TodoItem> {
     val parents = mapNotNull { it.parentId }.toSet()
     if (parents.isEmpty() || !hasValidTodoTopology()) return this
-    return filterNot { it.parentId == null && it.id in parents }
+    return filterNot { it.id in parents }
 }
 
 /**
@@ -131,25 +132,63 @@ internal data class TodoChildProgress(val completed: Int, val total: Int) {
 }
 
 internal fun List<TodoItem>.childProgress(parentId: String): TodoChildProgress {
-    val active = filter { it.parentId == parentId && it.status != TodoStatus.CANCELLED }
-    return TodoChildProgress(active.count { it.status == TodoStatus.COMPLETED }, active.size)
+    val children = groupBy { it.parentId }
+    var total = 0
+    var done = 0
+    fun visit(id: String, depth: Int) {
+        if (depth > 7) return
+        for (row in children[id].orEmpty()) {
+            val child = row.id
+            if (child != null && child in children) visit(child, depth + 1)
+            else if (row.status != TodoStatus.CANCELLED) {
+                total++
+                if (row.status == TodoStatus.COMPLETED) done++
+            }
+        }
+    }
+    visit(parentId, 1)
+    return TodoChildProgress(done, total)
 }
 
 internal fun List<TodoItem>.addTodoChild(parentId: String, content: String): List<TodoItem> {
     val text = content.trim().take(MAX_TODO_TEXT_CHARS)
-    if (text.isEmpty() || parentId.isBlank()) return this
-    if (count { it.id == parentId && it.parentId == null } != 1 || count { it.id == parentId } != 1) return this
-    return (this + TodoItem(content = text, id = newTodoId(), parentId = parentId)).ensureTodoIds()
+    if (text.isEmpty() || parentId.isBlank() || none { it.id == parentId && it.status != TodoStatus.CANCELLED }) return this
+    val result = (this + TodoItem(content = text, id = newTodoId(), parentId = parentId)).ensureTodoIds()
+    return if (result.hasValidTodoTopology()) result else this
 }
 
-/** Reject a corrupt or ambiguous topology rather than silently flattening it. */
 internal fun List<TodoItem>.hasValidTodoTopology(): Boolean {
-    val ids = mapNotNull { it.id }
-    if (ids.any { it.isBlank() } || ids.toSet().size != ids.size) return false
-    val roots = filter { it.parentId == null }.mapNotNull { it.id }.toSet()
-    return all { item ->
-        item.parentId == null || (!item.id.isNullOrBlank() && item.parentId in roots)
+    val byId = mutableMapOf<String, TodoItem>()
+    for (item in this) {
+        val id = item.id
+        if (id == null) { if (item.parentId != null) return false }
+        else if (id.isBlank() || byId.put(id, item) != null) return false
     }
+    for (row in this) {
+        var depth = 1
+        var parent = row.parentId
+        while (parent != null) {
+            if (++depth > 7) return false
+            val p = byId[parent] ?: return false
+            parent = p.parentId
+        }
+    }
+    return true
+}
+
+internal fun List<TodoItem>.treeRows(order: List<Int>, expanded: Set<String>? = null): List<Pair<Int, Int>> {
+    if (!hasValidTodoTopology()) return order.map { it to 0 }
+    val children = order.groupBy { this[it].parentId }
+    val rows = mutableListOf<Pair<Int, Int>>()
+    fun walk(parent: String?, level: Int) {
+        for (index in children[parent].orEmpty()) {
+            rows.add(index to level)
+            val id = this@treeRows[index].id ?: continue
+            if (expanded == null || id in expanded) walk(id, level + 1)
+        }
+    }
+    walk(null, 0)
+    return rows
 }
 
 /** A legacy whole-list write must never clear, move or flatten an existing child. */

@@ -18,6 +18,8 @@ import me.rerere.rikkahub.data.model.TodoItem
 import me.rerere.rikkahub.data.model.TodoStatus
 import me.rerere.rikkahub.data.model.newTodoId
 import me.rerere.rikkahub.data.model.todoLeaves
+import me.rerere.rikkahub.data.model.treeRows
+import me.rerere.rikkahub.data.model.hasValidTodoTopology
 import me.rerere.rikkahub.data.repository.ConversationRepository
 import org.koin.java.KoinJavaComponent.getKoin
 import kotlin.uuid.Uuid
@@ -134,6 +136,24 @@ fun createTodoTools(
         },
     ),
     createTodoUpdateTool(conversationRepository, conversationId),
+    Tool(
+        name = "todo_append",
+        description = "Append one pending task without replacing other rows. Optional parentId; at most seven levels. Do not duplicate an existing task.",
+        parameters = { InputSchema.Obj(properties = buildJsonObject {
+            put("content", buildJsonObject { put("type", "string") })
+            put("parentId", buildJsonObject { put("type", "string") })
+        }, required = listOf("content")) },
+        needsApproval = { false },
+        execute = {
+            val params = it.jsonObject
+            val text = params["content"]?.jsonPrimitive?.contentOrNull.orEmpty().trim()
+            val parent = params["parentId"]?.jsonPrimitive?.contentOrNull
+            val previous = readTodos(conversationRepository, conversationId) ?: error("Plan unavailable")
+            val next = appendPlanItem(previous, text, parent)
+            writeTodos(conversationRepository, conversationId, next, expectedTodos = previous)
+            listOf(UIMessagePart.Text("Added id=${next.last().id} total=${next.size}\n" + formatTodoLines(next)))
+        },
+    ),
     Tool(
         name = "todo_read",
         description = "Read up to 10 current tasks from a zero-based offset, including IDs and parents. Never replace a plan from a partial page.",
@@ -277,6 +297,15 @@ fun buildTodoPrompt(todos: List<TodoItem>): String = buildString {
 }
 
 /** 清单的纯文本形式：一行一条，带状态标记 */
+internal fun appendPlanItem(previous: List<TodoItem>, text: String, parent: String?): List<TodoItem> {
+    require(text.isNotBlank() && text.length <= MAX_TODO_TEXT_CHARS)
+    require(previous.none { it.content == text && it.parentId == parent }) { "Duplicate task; use todo_read" }
+    if (parent != null) require(previous.any { it.id == parent && it.status != TodoStatus.CANCELLED })
+    val next = previous + TodoItem(text, id = newTodoId(), parentId = parent)
+    require(next.hasValidTodoTopology()) { "Invalid hierarchy or depth above seven" }
+    return next
+}
+
 private const val PROMPT_BUDGET = 3400
 
 internal fun todoPage(items: List<TodoItem>, offset: Int): String {
@@ -288,7 +317,7 @@ internal fun todoPage(items: List<TodoItem>, offset: Int): String {
 }
 
 private fun needsSummary(items: List<TodoItem>) = items.sumOf {
-    it.content.length + (it.id?.length ?: 0) + (it.parentId?.length ?: 0) + 24
+    it.content.length + (it.id?.length ?: 0) + (it.parentId?.length ?: 0) + 36
 } > PROMPT_BUDGET
 
 internal fun safePlanReplacement(current: List<TodoItem>, next: List<TodoItem>): Boolean {
@@ -313,10 +342,17 @@ private fun formatTodoLines(todos: List<TodoItem>): String {
     for (state in listOf(TodoStatus.IN_PROGRESS, TodoStatus.PENDING, TodoStatus.CANCELLED, TodoStatus.COMPLETED)) {
         for ((index, item) in todos.withIndex()) {
             if (item.status != state || index in chosen) continue
-            val group = listOfNotNull(item.parentId?.let { parents[it] }, index).distinct().filterNot { it in chosen }
+            val group = mutableListOf(index)
+            var parent = item.parentId
+            while (parent != null && group.size < 7) {
+                val ancestor = parents[parent] ?: break
+                if (ancestor in chosen || ancestor in group) break
+                group.add(ancestor)
+                parent = todos[ancestor].parentId
+            }
             val cost = group.sumOf { i ->
                 val row = todos[i]
-                row.content.length + (row.id?.length ?: 0) + (row.parentId?.length ?: 0) + 24
+                row.content.length + (row.id?.length ?: 0) + (row.parentId?.length ?: 0) + 36
             }
             if (cost <= left) { chosen.addAll(group); left -= cost }
             if (left < 24) break
@@ -327,17 +363,26 @@ private fun formatTodoLines(todos: List<TodoItem>): String {
 }
 
 private fun renderTodoLines(todos: List<TodoItem>, selected: Set<Int>? = null): String = buildString {
-    val roots = todos.filter { it.parentId == null }.mapNotNull { it.id }.toSet()
-    val children = todos.filter { it.parentId in roots }.groupBy { it.parentId }
-    fun appendTask(item: TodoItem, parentId: String? = null) {
-        val group = if (parentId == null) children[item.id].orEmpty() else emptyList()
-        val progress = group.filter { it.status != TodoStatus.CANCELLED }
-        val status = if (group.isEmpty()) item.status else when {
-            progress.isEmpty() -> TodoStatus.CANCELLED
-            progress.all { it.status == TodoStatus.COMPLETED } -> TodoStatus.COMPLETED
-            progress.any { it.status == TodoStatus.IN_PROGRESS } -> TodoStatus.IN_PROGRESS
+    val rows = todos.treeRows(todos.indices.toList())
+    val statuses = HashMap<String, TodoStatus>()
+    val groups = todos.filter { it.parentId != null }.groupBy { it.parentId }
+    for ((index, _) in rows.asReversed()) {
+        val item = todos[index]
+        val id = item.id ?: continue
+        val group = groups[id] ?: continue
+        val active = group.map { statuses[it.id] ?: it.status }.filterNot { it == TodoStatus.CANCELLED }
+        statuses[id] = when {
+            active.isEmpty() -> TodoStatus.CANCELLED
+            active.all { it == TodoStatus.COMPLETED } -> TodoStatus.COMPLETED
+            TodoStatus.IN_PROGRESS in active -> TodoStatus.IN_PROGRESS
             else -> TodoStatus.PENDING
         }
+    }
+    for ((index, depth) in rows) {
+        if (selected != null && index !in selected) continue
+        val item = todos[index]
+        val parentId = item.parentId
+        val status = statuses[item.id] ?: item.status
         val mark = when (status) {
             TodoStatus.COMPLETED -> "[x]"
             TodoStatus.IN_PROGRESS -> "[>]"
@@ -345,15 +390,8 @@ private fun renderTodoLines(todos: List<TodoItem>, selected: Set<Int>? = null): 
             TodoStatus.CANCELLED -> "[-]"
         }
         val id = item.id?.let { "$it " }.orEmpty()
-        val prefix = if (parentId == null) "" else "  "
+        val prefix = "  ".repeat(depth)
         val relation = parentId?.let { "(parentId=$it) " }.orEmpty()
         appendLine("$prefix- $mark $id$relation${item.content}")
-    }
-    val visible = if (selected == null) todos else todos.filterIndexed { i, _ -> i in selected }
-    val visibleChildren = visible.filter { it.parentId in roots }.groupBy { it.parentId }
-    visible.filter { it.parentId !in roots }.forEach { item ->
-        appendTask(item)
-        val id = item.id
-        if (id != null) visibleChildren[id].orEmpty().forEach { appendTask(it, id) }
     }
 }

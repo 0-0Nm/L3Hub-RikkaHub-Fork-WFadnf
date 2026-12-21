@@ -41,7 +41,7 @@ internal fun List<UIMessage>.withTodoState(todos: List<TodoItem>): List<UIMessag
     val alreadyInContext = drop(lastUserIndex + 1).any { message ->
         message.parts.any { part ->
             part is UIMessagePart.Tool &&
-                (part.toolName == TODO_WRITE_TOOL_NAME || part.toolName == TODO_UPDATE_TOOL_NAME)
+                (part.toolName == TODO_WRITE_TOOL_NAME || part.toolName == TODO_UPDATE_TOOL_NAME || part.toolName == "todo_append")
         }
     }
     if (alreadyInContext) return this
