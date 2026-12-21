@@ -1152,7 +1152,8 @@ private fun ChatPageContent(
                         androidx.compose.runtime.key(conversation.id) {
                             RelayStrip(conversation, blocked = loadingJob != null || sessionActivity != null ||
                                 messageQueue.items.isNotEmpty() || messageQueue.guidances.isNotEmpty() || liveGuidanceClaims != null ||
-                                inputState.isEditing() || inputState.textContent.text.isNotEmpty() || inputState.messageContent.isNotEmpty() || showHandover,
+                                inputState.isEditing() || inputState.textContent.text.isNotEmpty() || inputState.messageContent.isNotEmpty() || showHandover ||
+                                previewMode || topBarOverlayOpen || backgroundTasks.any { it.status == me.rerere.rikkahub.service.BackgroundShellStatus.RUNNING },
                                 edit = { showHandover = true }, create = vm::createRelay,
                                 open = { id -> if (latestConversation.id == conversation.id) navigateToChatPage(navController, chatId = id) })
                         }

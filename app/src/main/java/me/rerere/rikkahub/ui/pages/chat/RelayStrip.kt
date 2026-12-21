@@ -29,20 +29,57 @@ internal fun RelayStrip(source: Conversation, blocked: Boolean, edit: () -> Unit
     var uncertain by remember { mutableStateOf(false) }
     var expanded by remember(proposal) { mutableStateOf(false) }
     val ready = relayReady(source, source, blocked, false) && !busy && !uncertain
+    val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    val lifecycle by lifecycleOwner.lifecycle.currentStateFlow.collectAsState()
+    val focused = androidx.compose.ui.platform.LocalWindowInfo.current.isWindowFocused
+    val canSchedule = proposal.requested && mode == 2 && proposal.ticket != null &&
+        proposal.ticket == prefs.getString("ticket", null) && proposal.fields.last().isBlank()
+    var countdown by remember(proposal) { mutableStateOf(false) }
+    var manualOnly by remember(proposal) { mutableStateOf(proposal.appointmentCancelled) }
+    val foreground = focused && lifecycle == androidx.lifecycle.Lifecycle.State.RESUMED
+    val currentBlocked by rememberUpdatedState(blocked)
+    val currentSource by rememberUpdatedState(source)
+    LaunchedEffect(proposal, ready, source, foreground, canSchedule, manualOnly) {
+        if (!ready || !canSchedule || !foreground || manualOnly) return@LaunchedEffect
+        if (proposal.appointmentCancelled) return@LaunchedEffect
+        val snapshot = source
+        countdown = true
+        try { kotlinx.coroutines.delay(5000) } finally { countdown = false }
+        if (busy || currentBlocked || currentSource != snapshot || prefs.getInt("mode", 0) != 2 ||
+            prefs.getString("ticket", null) != proposal.ticket || HandoverCandidates.state.value[source.id] !== proposal ||
+            lifecycleOwner.lifecycle.currentState != androidx.lifecycle.Lifecycle.State.RESUMED) return@LaunchedEffect
+        busy = true
+        proposal.appointmentCancelled = true
+        manualOnly = true
+        scope.launch {
+            try {
+                val id = create(snapshot, "含 AI 候选，需独立核对。\n" + handoverText(proposal.fields), false, proposal.title)
+                HandoverCandidates.drop(source.id, proposal)
+                if (!currentBlocked && currentSource == snapshot && prefs.getInt("mode", 0) == 2 &&
+                    lifecycleOwner.lifecycle.currentState == androidx.lifecycle.Lifecycle.State.RESUMED) open(id)
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) { uncertain = true }
+            finally { busy = false }
+        }
+    }
     Surface(tonalElevation = 3.dp) {
         Column(Modifier.fillMaxWidth().heightIn(max = 196.dp).verticalScroll(rememberScrollState()).padding(horizontal = 12.dp)) {
             Text((if (proposal.requested) "接力申请 · " else "接力 · ") + proposal.title.ifBlank { "原会话标题续号" }, maxLines = 1, style = MaterialTheme.typography.titleSmall)
             Text(when {
                 uncertain -> "结果待核对，请在详情中查看上次接力。"
                 busy -> "正在创建…"
+                countdown -> "5 秒后打开草稿 · 不带清单，不发送"
                 !ready -> "等待生成、审批、引导或输入处理完毕"
                 else -> "AI 候选 · 沿用有效文件夹和工作区绑定 · 不继承审批"
             }, style = MaterialTheme.typography.bodySmall)
+            if (canSchedule && !manualOnly) TextButton(enabled = !busy, onClick = { proposal.appointmentCancelled = true; manualOnly = true }) { Text("取消预约，改为手动") }
             Row {
                 TextButton(onClick = { expanded = !expanded }) { Text(if (expanded) "收起" else "核对") }
-                TextButton(enabled = !busy, onClick = edit) { Text("详情") }
+                TextButton(enabled = !busy, onClick = { proposal.appointmentCancelled = true; manualOnly = true; edit() }) { Text("详情") }
                 Button(enabled = ready, onClick = {
                     if (busy || uncertain || HandoverCandidates.state.value[source.id] !== proposal) return@Button
+                    proposal.appointmentCancelled = true
+                    manualOnly = true
                     busy = true
                     scope.launch {
                         try {
@@ -55,7 +92,7 @@ internal fun RelayStrip(source: Conversation, blocked: Boolean, edit: () -> Unit
                     }
                 }) { Text("接力 · 不发送") }
             }
-            if (source.todos.isNotEmpty()) TextButton(enabled = !busy, onClick = { carry = !carry }) {
+            if ((!canSchedule || manualOnly) && source.todos.isNotEmpty()) TextButton(enabled = !busy, onClick = { carry = !carry }) {
                 Text((if (carry) "✓ 携带" else "不带") + "独立清单 · ${source.todos.size} 项")
             }
             if (expanded) handoverFields.forEachIndexed { i, name ->
@@ -91,12 +128,12 @@ internal fun RelayOptions(close: () -> Unit) {
         text = {
             Column(Modifier.verticalScroll(rememberScrollState())) {
                 Text("仅主会话可申请；工具仍需审批。后继会话只收到未发送草稿，不继承单次授权。")
-                listOf("仅生成初稿", "聊天内一键确认").forEachIndexed { i, name ->
-                    TextButton(onClick = { prefs.edit().putInt("mode", i).apply() }) {
+                listOf("仅生成初稿", "聊天内一键确认", "审批后预约创建并跳转").forEachIndexed { i, name ->
+                    TextButton(onClick = { prefs.edit().putInt("mode", i).putString("ticket", Uuid.random().toString()).apply() }) {
                         Text(if (mode == i) "✓ $name" else name)
                     }
                 }
-                Text("一键确认模式允许 AI 发起申请。候选仅保留在内存中，约 30 分钟后失效。可随时在聊天中撤销。")
+                Text("预约仅用于已结束的事项，确认外部任务已结束后再批准。当前会话在前台、空闲且在途栏为空时，5 秒后创建并打开，不带清单、不发送。候选仅保留在内存中，约 30 分钟后失效。可随时在聊天中撤销。")
             }
         }, confirmButton = { TextButton(onClick = close) { Text("完成") } })
 }

@@ -342,6 +342,7 @@ class ConversationRepository(
         check(source.assistantId == target.assistantId && source.id != target.id)
         insertResolved {
             val stored = checkNotNull(getConversationSummary(source.id))
+            check(stored.todos == source.todos && stored.folderId == source.folderId && stored.title == source.title)
             val folder = source.folderId?.let { database.folderDao().getFolderById(it.toString()) }
             val titles = if (title.isBlank()) getTitlesOfAssistant(source.assistantId) else emptySet()
             target.copy(

@@ -126,6 +126,7 @@ internal fun recoveryHistory(interrupted: Boolean, phase: String?, history: Stri
 
 internal object DevelopmentBackup {
     private val slot = BackupSlot()
+    internal fun relayBlocked() = slot.busy()
     @Volatile private var permissionEpoch = 0L
     private fun snapshotBytes(c: Context): Long {
         val db = c.getDatabasePath(SQLiteConfiguration.DATABASE_NAME)

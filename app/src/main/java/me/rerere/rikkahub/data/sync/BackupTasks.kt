@@ -20,6 +20,7 @@ internal object BackupTasks {
     private var sequence = 0L
     private var restoring = false
 
+    @Synchronized fun relayBlocked() = restoring || changes.value?.running == true
     @Synchronized fun reserveRestore(): Boolean {
         if (restoring || changes.value?.running == true) return false
         restoring = true

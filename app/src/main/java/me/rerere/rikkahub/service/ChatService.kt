@@ -2945,45 +2945,129 @@ class ChatService(
         }
     }
 
-    internal suspend fun findRelay(sourceId: Uuid, targetId: Uuid): Uuid? {
-        val recorded = context.getSharedPreferences("handover-destination-v1", android.content.Context.MODE_PRIVATE)
-            .getString(sourceId.toString(), null)
-        if (targetId.toString() != recorded || targetId == sourceId) return null
-        val source = conversationRepo.getConversationSummary(sourceId) ?: return null
-        val target = conversationRepo.getConversationSummary(targetId) ?: return null
-        return targetId.takeIf { target.assistantId == source.assistantId && target.parentConversationId == null }
+    private fun relayIdentity406(source: Conversation, body: String, copyPlan: Boolean, title: String): Pair<String, Uuid> {
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+        fun field(value: String?) {
+            val bytes = value?.encodeToByteArray(throwOnInvalidSequence = true)
+            digest.update(java.nio.ByteBuffer.allocate(4).putInt(bytes?.size ?: -1).array())
+            if (bytes != null) digest.update(bytes)
+        }
+        val last = source.messageNodes.lastOrNull()
+        field("relay406")
+        field(source.id.toString())
+        field(last?.id?.toString())
+        field(last?.selectIndex?.toString())
+        field(last?.currentMessage?.id?.toString())
+        // Room persists milliseconds, not Instant's sub-millisecond remainder.
+        field(source.updateAt.toEpochMilli().toString())
+        field(body)
+        field(title)
+        field(copyPlan.toString())
+        if (copyPlan) source.todos.forEach {
+            field(it.id); field(it.parentId); field(it.content); field(it.status.name)
+        }
+        val bytes = digest.digest()
+        val request = android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP or android.util.Base64.URL_SAFE)
+        bytes[6] = ((bytes[6].toInt() and 15) or 128).toByte()
+        bytes[8] = ((bytes[8].toInt() and 63) or 128).toByte()
+        return request to Uuid.fromByteArray(bytes.copyOf(16))
+    }
+
+    private fun relayLedger406() = context.getSharedPreferences("handover-destination-v1", android.content.Context.MODE_PRIVATE)
+
+    internal suspend fun findRelay(sourceId: Uuid, targetId: Uuid): Uuid? = withContext(Dispatchers.IO) {
+        val ledger = relayLedger406()
+        val owner = sourceId.toString()
+        val key = targetId.toString()
+        if (sourceId == targetId || (ledger.getString(owner, null) != key &&
+                ledger.getString("owner:$key", null) != owner)) return@withContext null
+        val source = conversationRepo.getConversationSummary(sourceId) ?: return@withContext null
+        val target = conversationRepo.getConversationSummary(targetId) ?: return@withContext null
+        targetId.takeIf { source.parentConversationId == null && target.assistantId == source.assistantId && target.parentConversationId == null }
     }
 
     internal suspend fun createRelay(source: Conversation, body: String, copyPlan: Boolean, title: String = ""): Uuid =
         planLock(source.id).withLock {
             require(body.isNotBlank() && body.encodeToByteArray().size <= 128 * 1024)
             withLoadedSession(source.id, createIfMissing = false) { session ->
+                val incarnation406 = session.incarnation
+                val caller406 = currentCoroutineContext()
                 fun checkSource() {
                     val inbox = session.inbox.state.value
                     check(session.existsInDatabase && relayReady(session.state.value, source,
                         session.hasGenerationWork || session.generationRunId != null || session.activity.value != null || session.submittingMessage != null,
                         inbox.items.isNotEmpty() || inbox.guidances.isNotEmpty()))
                 }
-                checkSource()
-                val target = source.relayTarget(copyPlan, title)
-                withContext(Dispatchers.IO + NonCancellable) {
-                    val drafts = me.rerere.rikkahub.data.chat.ComposerDrafts.prefs(context)
-                    val key = target.id.toString()
-                    check(!drafts.contains(key) && !conversationRepo.existsConversationById(target.id))
-                    try {
-                        check(drafts.edit().putString(key, body).commit())
-                        checkSource()
-                        conversationRepo.insertRelay(source, target, title)
-                    } catch (e: Exception) {
-                        // An index failure can occur AFTER the database transaction. Never delete a published chat.
-                        if (!conversationRepo.existsConversationById(target.id)) {
-                            drafts.edit().remove(key).commit()
-                            throw e
-                        }
+                fun safe406() {
+                    check(!me.rerere.rikkahub.data.sync.BackupTasks.relayBlocked() &&
+                        !me.rerere.rikkahub.data.sync.DevelopmentBackup.relayBlocked())
+                    check(backgroundShellManager.tasks.value.values.none {
+                        it.conversationId == source.id && it.status == BackgroundShellStatus.RUNNING
+                    })
+                    check(sessionManager.snapshot().none {
+                        it.state.value.parentConversationId == source.id && it.hasGenerationWork
+                    })
+                    if (!caller406.isActive) throw kotlinx.coroutines.CancellationException("接力已取消")
+                    check(session.isInitialized && session.incarnation == incarnation406 &&
+                        session.canStartNextTurn && !session.inbox.state.value.paused &&
+                        session.replyMessageId.value == null && session.processingStatus.value == null) { "会话未就绪，请核对后重试" }
+                    checkSource()
+                }
+                withContext(Dispatchers.IO) {
+                    val (request, id) = relayIdentity406(source, body, copyPlan, title)
+                    require(id != source.id && source.parentConversationId == null)
+                    val ledger = relayLedger406()
+                    val owner = source.id.toString()
+                    val key = id.toString()
+                    val slot = "request:$request"
+                    val state = ledger.getString(slot, null)
+                    val pending = "pending:$key"
+                    val done = "done:$key"
+                    check(state == null || state == pending || state == done)
+                    check(ledger.getString("owner:$key", null) == if (state == null) null else owner)
+                    fun record406(phase: String) {
+                        val editor = ledger.edit().putString(slot, phase).putString("owner:$key", owner)
+                        // Force a real prefs write even after commit(false) changed the memory cache.
+                        editor.putString("write:$key", Uuid.random().toString())
+                        if (phase == done) editor.putString(owner, key)
+                        check(editor.commit()) { "接力记录写入失败，请按原内容重试" }
                     }
-                    context.getSharedPreferences("handover-destination-v1", android.content.Context.MODE_PRIVATE)
-                        .edit().putString(source.id.toString(), key).commit()
-                    target.id
+                    // A lookup error is NOT proof of absence. Never touch a published composer.
+                    val existing = conversationRepo.getConversationSummary(id)
+                    if (existing != null) {
+                        check(state != null && findRelay(source.id, id) == id) { "接力目标不匹配" }
+                        record406(done)
+                        return@withContext id
+                    }
+                    check(state != done) { "接力目标已删除，不重复创建" }
+                    safe406()
+                    session.flush()
+                    safe406()
+                    check(conversationRepo.getChildConversationSummaries(source.id).none {
+                        it.subAgentState == SUB_AGENT_STATE_RUNNING || it.subAgentState == SUB_AGENT_STATE_WAITING_APPROVAL
+                    })
+                    val target = source.relayTarget(copyPlan, title).copy(id = id)
+                    val drafts = me.rerere.rikkahub.data.chat.ComposerDrafts.prefs(context)
+                    val draft = drafts.getString(key, null)
+                    check(draft == null || (state == pending && draft == body)) { "目标草稿冲突" }
+                    check(sessionManager.get(id) == null && !conversationRepo.existsConversationById(id))
+                    safe406()
+                    record406(pending)
+                    withContext(NonCancellable) {
+                        safe406()
+                        check(drafts.getString(key, null) == draft)
+                        check(drafts.edit().putString(key, body).commit())
+                        try {
+                            safe406()
+                            conversationRepo.insertRelay(source, target, title)
+                        } catch (failure: Exception) {
+                            // Post-commit errors are possible. Preserve pending + draft on uncertain reads.
+                            if (findRelay(source.id, id) != id) throw failure
+                        }
+                        check(findRelay(source.id, id) == id) { "接力结果待核实，请按原内容重试" }
+                        record406(done)
+                        id
+                    }
                 }
             }
         }
