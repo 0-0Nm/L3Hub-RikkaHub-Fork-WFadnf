@@ -1,6 +1,8 @@
 package me.rerere.rikkahub.ui.pages.backup
 
 import android.util.Log
+import me.rerere.rikkahub.data.sync.BackupTasks
+import me.rerere.rikkahub.data.sync.copyWithProgress
 import androidx.core.net.toUri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -84,9 +86,13 @@ class BackupVM(
         webDavSync.testConnection(settings.value.webDavConfig)
     }
 
-    suspend fun backup() {
-        webDavSync.backup(settings.value.webDavConfig)
-        recordBackupTime()
+    fun startWebDav(): Boolean {
+        val config = settings.value.webDavConfig
+        return BackupTasks.launchBackup("WebDAV") {
+            webDavSync.backup(config)
+            loadBackupFileItems()
+            finishExport("上传完成")
+        }
     }
 
     suspend fun restore(item: WebDavBackupItem) {
@@ -97,12 +103,37 @@ class BackupVM(
         webDavSync.deleteBackupFile(settings.value.webDavConfig, item)
     }
 
-    suspend fun exportToFile(): File {
-        val file = webDavSync.prepareBackupFile(
-            settings.value.webDavConfig.copy(items = localBackupItems.value)
-        )
+    fun startExport(resolver: android.content.ContentResolver, uri: android.net.Uri): Boolean {
+        val config = settings.value.webDavConfig.copy(items = localBackupItems.value.toList())
+        return BackupTasks.launchBackup("本地备份") {
+            val file = webDavSync.prepareBackupFile(config)
+            try {
+                BackupTasks.phase("写入 ZIP")
+                val digest = java.security.MessageDigest.getInstance("SHA-256")
+                val length = file.length()
+                check(length > 0)
+                checkNotNull(resolver.openOutputStream(uri, "wt")).use { out ->
+                    java.security.DigestInputStream(file.inputStream(), digest).use { input ->
+                        check(copyWithProgress(input, out, length) { BackupTasks.phase("写入 ZIP · $it%") } == length)
+                    }
+                    out.flush()
+                }
+                val expected = digest.digest()
+                BackupTasks.phase("回读校验 ZIP")
+                java.security.DigestInputStream(checkNotNull(resolver.openInputStream(uri)), digest).use { input ->
+                    check(copyWithProgress(input, null, length) { BackupTasks.phase("回读校验 · $it%") } == length)
+                }
+                check(expected.contentEquals(digest.digest()))
+            } finally { file.delete() }
+            finishExport("导出完成，回读校验通过")
+        }
+    }
+
+    private suspend fun finishExport(success: String): String = try {
         recordBackupTime()
-        return file
+        success
+    } catch (_: Exception) {
+        "$success，时间记录未更新"
     }
 
     suspend fun restoreFromLocalFile(file: File) {
@@ -253,9 +284,13 @@ class BackupVM(
         s3Sync.testS3(settings.value.s3Config)
     }
 
-    suspend fun backupToS3() {
-        s3Sync.backupToS3(settings.value.s3Config)
-        recordBackupTime()
+    fun startS3(): Boolean {
+        val config = settings.value.s3Config
+        return BackupTasks.launchBackup("S3") {
+            s3Sync.backupToS3(config)
+            loadS3BackupFileItems()
+            finishExport("上传完成")
+        }
     }
 
     suspend fun restoreFromS3(item: S3BackupItem) {

@@ -48,7 +48,8 @@ fun ImportExportTab(
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     val selectedBackupItems by vm.localBackupItems.collectAsStateWithLifecycle()
-    var isExporting by remember { mutableStateOf(false) }
+    val operation by me.rerere.rikkahub.data.sync.BackupTasks.state.collectAsStateWithLifecycle()
+    val isExporting = operation?.running == true
     var isRestoring by remember { mutableStateOf(false) }
     var showImportConfirmDialog by remember { mutableStateOf(false) }
 
@@ -60,37 +61,8 @@ fun ImportExportTab(
         contract = ActivityResultContracts.CreateDocument("application/zip")
     ) { uri ->
         uri?.let { targetUri ->
-            scope.launch {
-                isExporting = true
-                runCatching {
-                    // 导出文件
-                    val exportFile = vm.exportToFile()
-
-                    // 复制到用户选择的位置
-                    try {
-                        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                            checkNotNull(context.contentResolver.openOutputStream(targetUri)).use { output ->
-                                val bytes = FileInputStream(exportFile).use { it.copyTo(output) }
-                                check(bytes > 0 && bytes == exportFile.length())
-                                output.flush()
-                            }
-                        }
-                    } finally {
-                        exportFile.delete()
-                    }
-
-                    toaster.show(
-                        context.getString(R.string.backup_page_backup_success),
-                        type = ToastType.Success
-                    )
-                }.onFailure { e ->
-                    e.printStackTrace()
-                    toaster.show(
-                        context.getString(R.string.backup_page_restore_failed, e.message ?: ""),
-                        type = ToastType.Error
-                    )
-                }
-                isExporting = false
+            if (!vm.startExport(context.applicationContext.contentResolver, targetUri)) {
+                toaster.show("已有备份任务，本次未启动。", type = ToastType.Error)
             }
         }
     }
@@ -101,6 +73,11 @@ fun ImportExportTab(
     ) { uri ->
         uri?.let { sourceUri ->
             scope.launch {
+                if (!me.rerere.rikkahub.data.sync.BackupTasks.reserveRestore()) {
+                    toaster.show("备份或恢复正在进行", type = ToastType.Error)
+                    return@launch
+                }
+                try {
                 isRestoring = true
                 if (importType == "markdown") {
                     runCatching {
@@ -224,7 +201,10 @@ fun ImportExportTab(
                         type = ToastType.Error
                     )
                 }
-                isRestoring = false
+                } finally {
+                    isRestoring = false
+                    me.rerere.rikkahub.data.sync.BackupTasks.releaseRestore()
+                }
             }
         }
     }
@@ -252,7 +232,7 @@ fun ImportExportTab(
                 }
             }
             item(
-                onClick = if (!isExporting) {
+                onClick = if (!isExporting && !isRestoring) {
                     {
                         createDocumentLauncher.launch(LocalBackupName.suggested(context))
                     }
@@ -271,7 +251,7 @@ fun ImportExportTab(
             )
 
             item(
-                onClick = if (!isRestoring) {
+                onClick = if (!isRestoring && !isExporting) {
                     {
                         showImportConfirmDialog = true
                     }
@@ -296,7 +276,7 @@ fun ImportExportTab(
             title = { Text(stringResource(R.string.backup_page_import_from_other_app)) },
         ) {
             item(
-                onClick = if (!isRestoring) {
+                onClick = if (!isRestoring && !isExporting) {
                     {
                         importType = "markdown"
                         openDocumentLauncher.launch(arrayOf("*/*"))
@@ -310,7 +290,7 @@ fun ImportExportTab(
             )
 
             item(
-                onClick = if (!isRestoring) {
+                onClick = if (!isRestoring && !isExporting) {
                     {
                         importType = "xml"
                         openDocumentLauncher.launch(arrayOf("*/*"))
@@ -324,7 +304,7 @@ fun ImportExportTab(
             )
 
             item(
-                onClick = if (!isRestoring) {
+                onClick = if (!isRestoring && !isExporting) {
                     {
                         importType = "chatbox"
                         openDocumentLauncher.launch(arrayOf("application/zip"))
@@ -338,7 +318,7 @@ fun ImportExportTab(
             )
 
             item(
-                onClick = if (!isRestoring) {
+                onClick = if (!isRestoring && !isExporting) {
                     {
                         importType = "cherry"
                         openDocumentLauncher.launch(arrayOf("application/zip"))

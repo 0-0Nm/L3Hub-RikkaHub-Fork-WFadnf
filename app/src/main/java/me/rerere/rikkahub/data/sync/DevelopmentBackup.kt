@@ -151,6 +151,7 @@ internal object DevelopmentBackup {
     private fun phase(c: Context, value: String) {
         prefs(c).edit().putString("phase", value).apply()
         progress.value = value
+        BackupTasks.phase(value)
     }
     @Synchronized fun choose(context: Context, uri: Uri): Boolean {
         if (slot.busy() || uri.scheme != "content" || uri.authority != "com.android.externalstorage.documents" ||
@@ -188,8 +189,13 @@ internal object DevelopmentBackup {
         if (slot.waiting(id)) return true
         if (tree(c) == null || !slot.reserve(id, manual)) return false
         val initial = if (manual) "手动 · 准备备份" else "已预约 · 等待本轮回复保存"
+        if (!BackupTasks.begin(if (manual) "手动保护" else "预约保护", initial)) {
+            slot.release(id, false)
+            return false
+        }
         if (!prefs(c).edit().putBoolean("unfinished", true).putString("phase", initial).commit()) {
             slot.release(id, false)
+            BackupTasks.finish("无法登记备份，未启动", false)
             return false
         }
         progress.value = initial
@@ -220,15 +226,16 @@ internal object DevelopmentBackup {
     @Synchronized fun abandon(context: Context, run: Uuid, reason: String = "生成中断或预约已撤销") {
         if (slot.release(run.toString(), false)) record(context, "$reason，未更新恢复点", true)
     }
-    private fun record(c: Context, result: String, ai: Boolean) {
+    private fun record(c: Context, result: String, ai: Boolean, verified: Boolean = false) {
         val label = "${java.text.DateFormat.getDateTimeInstance().format(java.util.Date())} · $result"
         prefs(c).edit().putString(if (ai) "aiResult" else "manualResult", (if (ai) "预约：" else "手动：") + label).putBoolean("unfinished", false).remove("phase").apply()
         progress.value = result
+        BackupTasks.finish(result, verified)
     }
     private fun start(c: Context, id: String, proof: RecoveryProof) {
         val epoch = permissionEpoch
         if (!slot.start(id)) return
-        progress.value = "正在生成并检查恢复点…"
+        phase(c, "正在生成并检查恢复点…")
         scope.launch {
             val source = if (proof.chat == null) "手动" else "预约"
             var ok = false
@@ -267,7 +274,7 @@ internal object DevelopmentBackup {
                 else "${proof.stage}失败 · ${recoveryErrorCode(e)}，暂缓更新"
             }
             synchronized(this@DevelopmentBackup) {
-                record(c, result, proof.chat != null)
+                record(c, result, proof.chat != null, ok)
                 slot.release(id, true)
             }
             runCatching {

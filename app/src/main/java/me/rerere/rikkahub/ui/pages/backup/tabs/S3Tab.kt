@@ -37,7 +37,8 @@ fun S3Tab(
     val scope = rememberCoroutineScope()
     var showBackupFiles by remember { mutableStateOf(false) }
     var restoringItemId by remember { mutableStateOf<String?>(null) }
-    var isBackingUp by remember { mutableStateOf(false) }
+    val operation by me.rerere.rikkahub.data.sync.BackupTasks.state.collectAsStateWithLifecycle()
+    val isBackingUp = operation?.running == true
 
     fun updateS3Config(newConfig: S3Config) {
         vm.updateSettings { it.copy(s3Config = newConfig) }
@@ -66,24 +67,7 @@ fun S3Tab(
             }
         },
         onBackup = {
-            scope.launch {
-                isBackingUp = true
-                runCatching {
-                    vm.backupToS3()
-                    vm.loadS3BackupFileItems()
-                    toaster.show(
-                        context.getString(R.string.backup_page_backup_success),
-                        type = ToastType.Success
-                    )
-                }.onFailure {
-                    it.printStackTrace()
-                    toaster.show(
-                        it.message ?: context.getString(R.string.backup_page_unknown_error),
-                        type = ToastType.Error
-                    )
-                }
-                isBackingUp = false
-            }
+            if (!vm.startS3()) toaster.show("备份或恢复正在进行，本次未启动。", type = ToastType.Error)
         },
     ) {
         RemoteBackupStatus(
@@ -142,6 +126,11 @@ fun S3Tab(
             },
             onRestore = { item ->
                 scope.launch {
+                    if (!me.rerere.rikkahub.data.sync.BackupTasks.reserveRestore()) {
+                        toaster.show("备份或恢复正在进行", type = ToastType.Error)
+                        return@launch
+                    }
+                    try {
                     restoringItemId = item.displayName
                     runCatching {
                         vm.restoreFromS3(item = item)
@@ -161,7 +150,10 @@ fun S3Tab(
                             type = ToastType.Error
                         )
                     }
-                    restoringItemId = null
+                    } finally {
+                        restoringItemId = null
+                        me.rerere.rikkahub.data.sync.BackupTasks.releaseRestore()
+                    }
                 }
             },
             onDismiss = { showBackupFiles = false },

@@ -371,6 +371,7 @@ class RouteActivity : ComponentActivity() {
                         },
                     ) {
                         AppRoutes()
+                        if (!locked) me.rerere.rikkahub.ui.pages.backup.BackupTaskHost()
                     }
                 }
                 if (locked) {

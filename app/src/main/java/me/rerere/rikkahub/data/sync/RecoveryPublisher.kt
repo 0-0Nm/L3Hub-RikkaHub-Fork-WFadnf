@@ -49,13 +49,15 @@ internal object RecoveryPublisher {
         val digest = MessageDigest.getInstance("SHA-256")
         stage("写入 ZIP")
         checkNotNull(resolver.openOutputStream(target, "w")).use { out ->
-            val length = java.security.DigestInputStream(archive.inputStream(), digest).use { it.copyTo(out, 65536) }
+            val length = java.security.DigestInputStream(archive.inputStream(), digest).use { input ->
+                copyWithProgress(input, out, size) { BackupTasks.phase("写入 ZIP · $it%") }
+            }
             check(length == size)
             out.flush()
         }
         val hash = finish(digest)
         stage("回读 ZIP")
-        check(store.matches(target, size, hash))
+        check(store.matches(target, size, hash) { BackupTasks.phase("回读校验 · $it%") })
         stage("登记恢复点")
         check(prefs.edit().putString(key, "$name|$size|$hash").commit())
         if (previous != null) {
@@ -120,18 +122,10 @@ internal object RecoveryPublisher {
                 Docs.getTreeDocumentId(actual) == Docs.getTreeDocumentId(tree) && Docs.getDocumentId(actual) == "$parent/$name")
             return actual
         }
-        fun matches(uri: Uri, size: Long, hash: String): Boolean {
+        fun matches(uri: Uri, size: Long, hash: String, progress: (Int) -> Unit = {}): Boolean {
             val md = MessageDigest.getInstance("SHA-256")
-            val buf = ByteArray(65536)
-            var total = 0L
-            checkNotNull(resolver.openInputStream(uri)).use { input ->
-                while (true) {
-                    val n = input.read(buf)
-                    if (n < 0) break
-                    check(n > 0 && n <= size - total)
-                    total += n
-                    md.update(buf, 0, n)
-                }
+            val total = java.security.DigestInputStream(checkNotNull(resolver.openInputStream(uri)), md).use {
+                copyWithProgress(it, null, size, progress)
             }
             return total == size && finish(md) == hash
         }
