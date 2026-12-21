@@ -16,11 +16,16 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import me.rerere.rikkahub.data.model.*
 import me.rerere.ui.components.AnimatedAlertDialog
+import me.rerere.rikkahub.data.ai.tools.HandoverCandidates
 
 @Composable
 internal fun HandoverDialog(conversation: Conversation, assistantName: String, blocked: Boolean,
     createRelay: suspend (Conversation, String, Boolean) -> kotlin.uuid.Uuid,
     onCreated: (kotlin.uuid.Uuid) -> Unit, onClose: () -> Unit) {
+    val candidates by HandoverCandidates.state.collectAsState()
+    val candidate = candidates[conversation.id]
+    var review by remember(candidate) { mutableStateOf(false) }
+    var usedAI by remember { mutableStateOf(false) }
     val fields = remember { mutableStateListOf<String>().apply { repeat(handoverFields.size) { add("") } } }
     var editing by remember { mutableIntStateOf(-1) }
     var baseline by remember { mutableStateOf(conversation) }
@@ -94,6 +99,32 @@ internal fun HandoverDialog(conversation: Conversation, assistantName: String, b
                         merged.forEachIndexed { i, text -> fields[i] = text }
                         notice = "已用本地信息填充空栏，手填内容未覆盖。"
                     }) { Text("本地生成初稿") }
+                    if (candidate != null) {
+                        TextButton(onClick = { review = !review }) { Text(if (review) "收起 AI 候选" else "审阅 AI 候选初稿") }
+                        if (review) {
+                            Text("AI 整理的候选并非用户确认。候选缓存约 30 分钟，工具参数可能保留在聊天记录中。")
+                            candidate.fields.forEachIndexed { i, text ->
+                                if (text.isNotBlank()) {
+                                    Text(handoverFields[i], style = MaterialTheme.typography.titleSmall)
+                                    Text(text)
+                                    TextButton(enabled = fields[i].isBlank(), onClick = {
+                                        if (fields[i].isBlank() && HandoverCandidates.state.value[conversation.id] === candidate) {
+                                            fields[i] = text; usedAI = true; editing = i
+                                        }
+                                    }) { Text(if (fields[i].isBlank()) "采纳此栏" else "已有内容，保留原文") }
+                                }
+                            }
+                            TextButton(onClick = {
+                                if (HandoverCandidates.state.value[conversation.id] === candidate) {
+                                    val merged = mergeEmpty(fields, candidate.fields)
+                                    if (fields.toList() != merged) usedAI = true
+                                    merged.forEachIndexed { i, text -> fields[i] = text }
+                                    review = false
+                                }
+                            }) { Text("仅填空栏") }
+                            TextButton(onClick = { HandoverCandidates.drop(conversation.id, candidate) }) { Text("丢弃候选，保留已填内容") }
+                        }
+                    } else Text("需要 AI 初稿时，可在主对话请求「准备交接初稿」，批准工具后到这里审阅。", style = MaterialTheme.typography.bodySmall)
                     if (notice.isNotBlank()) Text(notice)
                     TextButton(onClick = { includeFacts = !includeFacts }) {
                         Text(if (includeFacts) "移除版本与来源（保留填写）" else "附上版本与来源")
@@ -166,7 +197,7 @@ internal fun HandoverDialog(conversation: Conversation, assistantName: String, b
         confirmButton = {
             TextButton(enabled = !busy && (discard || includeFacts || fields.any { it.isNotBlank() }), onClick = {
                 if (discard) onClose()
-                else if (body == null) { notice = ""; baseline = conversation; armed = false; copyPlan = false; preview = handoverText(fields) + sourceInfo() }
+                else if (body == null) { notice = ""; baseline = conversation; armed = false; copyPlan = false; preview = (if (usedAI) "含 AI 候选内容，需独立核对，不代表授权。\n" else "") + handoverText(fields) + sourceInfo() }
                 else try {
                     busy = true
                     export.launch("Studio-Handover-${System.currentTimeMillis()}.md")

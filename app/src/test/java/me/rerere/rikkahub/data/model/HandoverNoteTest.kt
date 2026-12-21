@@ -4,6 +4,15 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class HandoverNoteTest {
+    @Test fun validateCandidateWithoutAdopting() {
+        val fields = me.rerere.rikkahub.data.ai.tools.draftFields(kotlinx.serialization.json.JsonObject(mapOf(
+            "next" to kotlinx.serialization.json.JsonPrimitive("next task"))))
+        assertEquals(7, fields.size)
+        assertEquals("next task", fields[3])
+        assertTrue(runCatching { me.rerere.rikkahub.data.ai.tools.draftFields(kotlinx.serialization.json.JsonObject(mapOf(
+            "verified" to kotlinx.serialization.json.JsonPrimitive("x".repeat(4001))))) }.isFailure)
+    }
+
     @Test fun localDraftDoesNotClaimTaskCompletionAsEvidenceOrReplaceEdits() {
         val local = localHandover("case", "bot", listOf(TodoItem("unverified", TodoStatus.COMPLETED),
             TodoItem("pending"), TodoItem("cancelled", TodoStatus.CANCELLED)), false)

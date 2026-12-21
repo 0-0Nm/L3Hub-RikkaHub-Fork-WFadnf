@@ -2824,6 +2824,7 @@ class ChatService(
             // 数据库那份不知道只在内存里出现过的附件
             previous?.let { filesManager.deleteChatFiles(it.files) }
         }
+        me.rerere.rikkahub.data.ai.tools.HandoverCandidates.drop(conversationId)
         me.rerere.rikkahub.data.chat.ComposerDrafts.discard(context, conversationId)
         context.getSharedPreferences("handover-facts-v1", android.content.Context.MODE_PRIVATE)
             .edit().remove(conversationId.toString()).apply()

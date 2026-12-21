@@ -129,6 +129,10 @@ class ChatToolFactory(
                 addAll(createConversationTools(conversationRepository, assistant.id))
             }
             addAll(workspaceTools)
+            if (conversationId != null && !isSubAgentConversation && !autoApproveTools &&
+                !assistant.planMode && ModelAbility.TOOL in model.abilities) {
+                add(handoverDraftTool(conversationId, conversationRepository))
+            }
             if (conversationId != null && backupRun != null && !isSubAgentConversation && !autoApproveTools &&
                 !assistant.planMode && ModelAbility.TOOL in model.abilities &&
                 me.rerere.rikkahub.data.sync.DevelopmentBackup.enabled(context)
