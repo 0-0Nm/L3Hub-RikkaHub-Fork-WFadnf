@@ -1148,7 +1148,14 @@ private fun ChatPageContent(
             },
             bottomBar = {
                 if (currentMessages.isNotEmpty()) {
-                    Box(Modifier.onGloballyPositioned { inputHeight = it.size.height }) {
+                    Column(Modifier.onGloballyPositioned { inputHeight = it.size.height }) {
+                        androidx.compose.runtime.key(conversation.id) {
+                            RelayStrip(conversation, blocked = loadingJob != null || sessionActivity != null ||
+                                messageQueue.items.isNotEmpty() || messageQueue.guidances.isNotEmpty() || liveGuidanceClaims != null ||
+                                inputState.isEditing() || inputState.textContent.text.isNotEmpty() || inputState.messageContent.isNotEmpty() || showHandover,
+                                edit = { showHandover = true }, create = vm::createRelay,
+                                open = { id -> if (latestConversation.id == conversation.id) navigateToChatPage(navController, chatId = id) })
+                        }
                         ChatInputContent(todos = emptyList())
                     }
                 }

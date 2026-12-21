@@ -86,6 +86,7 @@ internal fun HandoverDialog(conversation: Conversation, assistantName: String, b
             finally { busy = false }
         }
     }
+    var rawView by remember { mutableStateOf(false) }
     val editorScroll = rememberScrollState()
     val readerScroll = rememberScrollState()
     val exitScroll = rememberScrollState()
@@ -278,12 +279,30 @@ internal fun HandoverDialog(conversation: Conversation, assistantName: String, b
                 } else {
                     if (notice.isNotBlank()) Text(notice)
                     Text(successor.ifBlank { "按原会话标题续号" }, style = MaterialTheme.typography.titleMedium)
-                    Text(body, style = MaterialTheme.typography.bodyMedium)
+                    TextButton(onClick = { rawView = !rawView }) { Text(if (rawView) "阅读预览" else "查看 Markdown 原文") }
+                    if (rawView) Text(body, style = MaterialTheme.typography.bodyMedium)
+                    else {
+                        if (usedAI) Text("含 AI 候选，请核对。")
+                        Text("仅供核对，不代表新授权。先查在途结果，不自动重放操作。")
+                        handoverFields.forEachIndexed { i, name ->
+                            Text(name, style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
+                            Text(fields[i].trim().ifBlank { "未填写" })
+                        }
+                        val extra = body.substringAfter(handoverText(fields), "")
+                        if (extra.isNotBlank()) Text(extra.lines().joinToString("\n") { it.removePrefix("## ").replaceFirst(Regex("^- "), "• ") })
+                    }
                     HorizontalDivider()
+                    Text("同一助手及有效原文件夹的当前工作区绑定。仅创建未发送草稿，不复制历史、附件或审批。")
+                }
+            }
+        },
+        confirmButton = {
+            Column(Modifier.heightIn(max = 220.dp).verticalScroll(rememberScrollState())) {
+                if (body != null && !discard) {
                     val stale = tasksFrom != null && tasksFrom != conversation.todos
                     val ready = !uncertain && !stale && body.encodeToByteArray().size <= 131072 && relayReady(conversation, baseline, blocked, false)
                     if (stale) Text("自动填入后任务已变化，请清空未做栏重新填入，或手动核对编辑。")
-                    Text("新会话沿用同一助手，继承仍有效的原文件夹及其当前工作区绑定。只写入上面的未发送草稿，不复制聊天记录、附件、审批或会话授权。")
+
                     if (baseline.todos.isNotEmpty()) Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
                         Checkbox(checked = copyPlan, enabled = !busy && created == null,
                             onCheckedChange = { copyPlan = it; armed = false })
@@ -296,7 +315,7 @@ internal fun HandoverDialog(conversation: Conversation, assistantName: String, b
                     })
                     val target = created
                     if (target != null) TextButton(onClick = { onCreated(target) }) { Text("打开已创建的草稿") }
-                    else TextButton(enabled = !busy && ready, onClick = {
+                    else Button(enabled = !busy && ready, onClick = {
                         if (!armed) armed = true else if (!busy && created == null) {
                             busy = true
                             scope.launch {
@@ -311,9 +330,6 @@ internal fun HandoverDialog(conversation: Conversation, assistantName: String, b
                         }
                     }) { Text(if (armed) "确认创建 · 不发送" else "接力到新会话") }
                 }
-            }
-        },
-        confirmButton = {
             TextButton(enabled = !busy && (discard || excerpts.isNotEmpty() || includeFacts || fields.any { it.isNotBlank() }), onClick = {
                 if (discard) onClose()
                 else if (body == null) { notice = ""; baseline = conversation; armed = false; copyPlan = false; preview = (if (usedAI) "含 AI 候选内容，需独立核对，不代表授权。\n" else "") + handoverText(fields) + sourceInfo() + quoteExcerpts(excerpts) }
@@ -322,6 +338,7 @@ internal fun HandoverDialog(conversation: Conversation, assistantName: String, b
                     export.launch("Studio-Handover-${System.currentTimeMillis()}.md")
                 } catch (_: Exception) { busy = false; notice = "无法打开文件选择器。" }
             }) { Text(if (discard) "放弃修改" else if (body == null) "预览" else "导出 Markdown") }
+            }
         },
         dismissButton = { TextButton(enabled = !busy, onClick = { if (discard) discard = false else close() }) {
             Text(if (discard) "继续编辑" else if (body == null) "关闭" else "返回编辑")
