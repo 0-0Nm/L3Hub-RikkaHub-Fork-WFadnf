@@ -654,9 +654,6 @@ private fun ChatPageContent(
     val previewListState = rememberLazyListState()
     val selectionState = rememberChatSelectionState()
     var showHandover by remember(conversation.id) { mutableStateOf(false) }
-    if (showHandover) androidx.compose.runtime.key(conversation.id) {
-        HandoverDialog(conversation, onClose = { showHandover = false })
-    }
     var showPlanTransfer by remember(conversation.id) { mutableStateOf(false) }
     if (showPlanTransfer) {
         androidx.compose.runtime.key(conversation.id) {
@@ -682,6 +679,18 @@ private fun ChatPageContent(
     var showBackgroundTasks by remember { mutableStateOf(false) }
     val backgroundTasks by vm.backgroundTasks.collectAsStateWithLifecycle()
     val messageQueue by vm.messageQueue.collectAsStateWithLifecycle()
+    if (showHandover) androidx.compose.runtime.key(conversation.id) {
+        HandoverDialog(conversation,
+            blocked = loadingJob != null || sessionActivity != null || messageQueue.items.isNotEmpty() ||
+                messageQueue.guidances.isNotEmpty() || liveGuidanceClaims != null,
+            createRelay = vm::createRelay,
+            onCreated = { id ->
+                if (latestConversation.id == conversation.id) {
+                    showHandover = false
+                    navigateToChatPage(navController, chatId = id)
+                }
+            }, onClose = { showHandover = false })
+    }
 
     val topBarMode = setting.displaySetting.chatTopBarMode
     val idleSeconds = setting.displaySetting.chatTopBarIdleSeconds.coerceIn(1, 60)

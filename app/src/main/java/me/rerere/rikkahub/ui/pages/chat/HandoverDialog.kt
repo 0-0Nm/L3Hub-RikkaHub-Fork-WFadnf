@@ -18,8 +18,15 @@ import me.rerere.rikkahub.data.model.*
 import me.rerere.ui.components.AnimatedAlertDialog
 
 @Composable
-internal fun HandoverDialog(conversation: Conversation, onClose: () -> Unit) {
+internal fun HandoverDialog(conversation: Conversation, blocked: Boolean,
+    createRelay: suspend (Conversation, String, Boolean) -> kotlin.uuid.Uuid,
+    onCreated: (kotlin.uuid.Uuid) -> Unit, onClose: () -> Unit) {
     val fields = remember { mutableStateListOf<String>().apply { repeat(handoverFields.size) { add("") } } }
+    var baseline by remember { mutableStateOf(conversation) }
+    var tasksFrom by remember { mutableStateOf<List<TodoItem>?>(null) }
+    var copyPlan by remember { mutableStateOf(false) }
+    var armed by remember { mutableStateOf(false) }
+    var created by remember { mutableStateOf<kotlin.uuid.Uuid?>(null) }
     var preview by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
     var discard by remember { mutableStateOf(false) }
@@ -102,22 +109,50 @@ internal fun HandoverDialog(conversation: Conversation, onClose: () -> Unit) {
                         if (notice.isNotBlank()) Text(notice)
                     }
                     if (conversation.todos.isNotEmpty()) TextButton(enabled = fields[3].isBlank(), onClick = {
+                        tasksFrom = conversation.todos.toList()
                         fields[3] = pendingForHandover(conversation.todos)
                     }) { Text("填入未做栏 · 最多 8 项") }
                     handoverFields.forEachIndexed { i, name ->
-                        OutlinedTextField(value = fields[i], onValueChange = { fields[i] = it },
+                        OutlinedTextField(value = fields[i], onValueChange = { fields[i] = it; if (i == 3) tasksFrom = null },
                             modifier = Modifier.fillMaxWidth(), label = { Text(name) }, minLines = 2, maxLines = 6)
                     }
                 } else {
                     if (notice.isNotBlank()) Text(notice)
                     Text(body, style = MaterialTheme.typography.bodyMedium)
+                    HorizontalDivider()
+                    val stale = tasksFrom != null && tasksFrom != conversation.todos
+                    val ready = !stale && relayReady(conversation, baseline, blocked, false)
+                    if (stale) Text("自动填入后任务已变化，请清空未做栏重新填入，或手动核对编辑。")
+                    Text("新会话沿用同一助手的默认设置。只写入上面的未发送草稿，不复制聊天记录、附件、审批或会话授权。")
+                    if (baseline.todos.isNotEmpty()) Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                        Checkbox(checked = copyPlan, enabled = !busy && created == null,
+                            onCheckedChange = { copyPlan = it; armed = false })
+                        Text("另带独立清单（${baseline.todos.size} 项，可能随请求发给模型）")
+                    }
+                    if (!ready) Text("会话有变化或仍有生成、审批、排队或引导。请处理后返回编辑并重新预览。")
+                    val target = created
+                    if (target != null) TextButton(onClick = { onCreated(target) }) { Text("打开已创建的草稿") }
+                    else TextButton(enabled = !busy && ready, onClick = {
+                        if (!armed) armed = true else if (!busy && created == null) {
+                            busy = true
+                            scope.launch {
+                                try {
+                                    val id = createRelay(baseline, body, copyPlan)
+                                    created = id
+                                    onCreated(id)
+                                } catch (e: CancellationException) { throw e }
+                                catch (_: Exception) { notice = "未确认接力，请先检查会话列表，不要重复创建。" }
+                                finally { busy = false; armed = false }
+                            }
+                        }
+                    }) { Text(if (armed) "确认创建 · 不发送" else "接力到新会话") }
                 }
             }
         },
         confirmButton = {
             TextButton(enabled = !busy && (discard || fields.any { it.isNotBlank() }), onClick = {
                 if (discard) onClose()
-                else if (body == null) { notice = ""; preview = handoverText(fields) + sourceInfo() }
+                else if (body == null) { notice = ""; baseline = conversation; armed = false; copyPlan = false; preview = handoverText(fields) + sourceInfo() }
                 else try {
                     busy = true
                     export.launch("Studio-Handover-${System.currentTimeMillis()}.md")

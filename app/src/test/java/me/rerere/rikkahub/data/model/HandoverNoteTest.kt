@@ -4,6 +4,25 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class HandoverNoteTest {
+    @Test fun successorIsAnIndependentBlankConversation() {
+        val source = Conversation(assistantId = kotlin.uuid.Uuid.random(), messageNodes = emptyList(),
+            customSystemPrompt = "private", workspaceCwd = "/private", todos = listOf(TodoItem("test", id = "x")))
+        val target = source.relayTarget(true)
+        assertNotEquals(source.id, target.id)
+        assertEquals(source.todos, target.todos)
+        assertTrue(target.todos !== source.todos)
+        assertNull(target.todosOwnerNodeId)
+        assertNull(target.config)
+        assertNull(target.customSystemPrompt)
+        assertNull(target.workspaceCwd)
+        assertTrue(target.messageNodes.isEmpty())
+        assertTrue(source.relayTarget(false).todos.isEmpty())
+        assertTrue(relayReady(source, source, false, false))
+        assertFalse(relayReady(source, source, true, false))
+        assertFalse(relayReady(source, source, false, true))
+        assertFalse(relayReady(source.copy(title = "changed"), source, false, false))
+    }
+
     @Test fun unknownRemoteCannotBorrowBuildNumber() {
         val note = projectEvidence(listOf("project", "new", "", "", ""), "origin", "host", "installed", "now")
         assertTrue(note.contains("远端分支与提交：未知"))

@@ -36,3 +36,13 @@ internal fun projectEvidence(values: List<String>, source: String, host: String,
         appendLine("  - $key：${values[index].trim().replace('\n', ' ').replace('\r', ' ').ifBlank { "未知" }}")
     }
 }
+
+internal fun Conversation.relayTarget(copyPlan: Boolean): Conversation {
+    require(parentConversationId == null)
+    return Conversation(assistantId = assistantId, title = "交接 · ${id.toString().take(8)}",
+        messageNodes = emptyList(), todos = if (copyPlan && todos.isNotEmpty()) PortablePlan.checked(todos) else emptyList())
+}
+
+internal fun relayReady(current: Conversation, baseline: Conversation, busy: Boolean, queued: Boolean): Boolean =
+    !busy && !queued && current.parentConversationId == null && current == baseline &&
+        !current.isAwaitingToolApproval && current.config?.liveGuidanceEntries().isNullOrEmpty()

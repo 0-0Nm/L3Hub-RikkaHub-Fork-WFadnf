@@ -118,6 +118,8 @@ import me.rerere.rikkahub.data.model.getChatModelOf
 import me.rerere.rikkahub.data.model.getStoredAssistantOf
 import me.rerere.rikkahub.data.model.insertContextCheckpoint
 import me.rerere.rikkahub.data.model.isAwaitingToolApproval
+import me.rerere.rikkahub.data.model.relayTarget
+import me.rerere.rikkahub.data.model.relayReady
 import me.rerere.rikkahub.data.model.isContextLimitReached
 import me.rerere.rikkahub.data.model.lastContextTokens
 import me.rerere.rikkahub.data.model.finishLiveGuidance
@@ -2823,6 +2825,8 @@ class ChatService(
             previous?.let { filesManager.deleteChatFiles(it.files) }
         }
         me.rerere.rikkahub.data.chat.ComposerDrafts.discard(context, conversationId)
+        context.getSharedPreferences("handover-facts-v1", android.content.Context.MODE_PRIVATE)
+            .edit().remove(conversationId.toString()).apply()
         // 会话没了草稿也没用了，否则同一个 id 再打开会恢复出已经删掉的内容
         draftStore.clear(conversationId)
         // 待投递的子代理结果没有接收方了
@@ -2936,6 +2940,38 @@ class ChatService(
             }
         }
     }
+
+    internal suspend fun createRelay(source: Conversation, body: String, copyPlan: Boolean): Uuid =
+        planLock(source.id).withLock {
+            require(body.isNotBlank() && body.encodeToByteArray().size <= 128 * 1024)
+            withLoadedSession(source.id, createIfMissing = false) { session ->
+                fun checkSource() {
+                    val inbox = session.inbox.state.value
+                    check(session.existsInDatabase && relayReady(session.state.value, source,
+                        session.hasGenerationWork || session.generationRunId != null || session.activity.value != null || session.submittingMessage != null,
+                        inbox.items.isNotEmpty() || inbox.guidances.isNotEmpty()))
+                }
+                checkSource()
+                val target = source.relayTarget(copyPlan)
+                withContext(Dispatchers.IO + NonCancellable) {
+                    val drafts = me.rerere.rikkahub.data.chat.ComposerDrafts.prefs(context)
+                    val key = target.id.toString()
+                    check(!drafts.contains(key) && !conversationRepo.existsConversationById(target.id))
+                    try {
+                        check(drafts.edit().putString(key, body).commit())
+                        checkSource()
+                        conversationRepo.insertConversation(target)
+                    } catch (e: Exception) {
+                        // An index failure can occur AFTER the database transaction. Never delete a published chat.
+                        if (!conversationRepo.existsConversationById(target.id)) {
+                            drafts.edit().remove(key).commit()
+                            throw e
+                        }
+                    }
+                    target.id
+                }
+            }
+        }
 
     suspend fun forkConversationAtMessage(
         conversationId: Uuid,
