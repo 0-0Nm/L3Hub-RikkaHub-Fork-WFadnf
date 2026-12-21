@@ -132,6 +132,9 @@ class ChatToolFactory(
             if (conversationId != null && !isSubAgentConversation && !autoApproveTools &&
                 !assistant.planMode && ModelAbility.TOOL in model.abilities) {
                 add(handoverDraftTool(conversationId, conversationRepository))
+                if (relayPrefs(context).getInt("mode", 0) >= 1) {
+                    add(handoverDraftTool(conversationId, conversationRepository, context.applicationContext))
+                }
             }
             if (conversationId != null && backupRun != null && !isSubAgentConversation && !autoApproveTools &&
                 !assistant.planMode && ModelAbility.TOOL in model.abilities &&

@@ -116,6 +116,8 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
     val notificationPermission = rememberNotificationPermissionState()
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
+    var relayOptions by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(false) }
+    if (relayOptions) me.rerere.rikkahub.ui.pages.chat.RelayOptions { relayOptions = false }
     val showProviderWarning = settings.isNotConfigured()
     val showLocalNetworkPermission = localNetworkPermission?.allRequiredPermissionsGranted == false
     val showNotificationPermission = notificationPermission?.allRequiredPermissionsGranted == false
@@ -363,6 +365,12 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
                 CardGroup(
                     title = { Text(stringResource(sections[1].titleRes)) },
                 ) {
+                    item(
+                        onClick = { relayOptions = true },
+                        leadingContent = { CardGroupIcon(HugeIcons.Settings03, containerColor = containerColor, contentColor = contentColor) },
+                        headlineContent = { Text("智能会话接力") },
+                        supportingContent = { Text("候选初稿、聊天内确认与接力预约") },
+                    )
                     item(
                         onClick = { navController.navigate(Screen.SettingModels) },
                         heroScreen = Screen.SettingModels,

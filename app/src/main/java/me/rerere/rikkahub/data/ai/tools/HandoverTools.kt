@@ -23,15 +23,15 @@ internal fun draftFields(input: JsonObject): List<String> {
     require(fields.any { it.isNotEmpty() } && fields.all { it.length <= 4000 } && fields.sumOf { it.length } + title.length <= 12000)
     return fields
 }
-internal class Candidate(val fields: List<String>, val created: Long = System.nanoTime(), val title: String = "")
+internal class Candidate(val fields: List<String>, val created: Long = System.nanoTime(), val title: String = "", val requested: Boolean = false)
 internal object HandoverCandidates {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val map = MutableStateFlow<Map<Uuid, Candidate>>(emptyMap())
     val state = map.asStateFlow()
-    @Synchronized fun put(id: Uuid, fields: List<String>, title: String = "") {
+    @Synchronized fun put(id: Uuid, fields: List<String>, title: String = "", requested: Boolean = false) {
         require(id !in map.value) { "Review or discard the existing candidate first" }
         require(map.value.size < 16)
-        val value = Candidate(fields.toList(), title = title)
+        val value = Candidate(fields.toList(), title = title, requested = requested)
         map.value = map.value + (id to value)
         scope.launch { delay(1800000L); drop(id, value) }
     }
@@ -39,9 +39,10 @@ internal object HandoverCandidates {
         if (expected == null || expected === map.value[id]) map.value = map.value - id
     }
 }
-internal fun handoverDraftTool(id: Uuid, repo: ConversationRepository) = Tool(
-    name = "handover_draft",
-    description = "Only when explicitly asked to prepare a handover. Offer a review-only draft in the current chat. No send, no automatic adoption. No credentials, raw logs or private attachments. Optional title: single line, max 120 chars. Include at least one body field. Max 4000 chars per body field, 12000 total including title. Separate user decisions from suggestions.",
+internal fun handoverDraftTool(id: Uuid, repo: ConversationRepository,
+    request: android.content.Context? = null) = Tool(
+    name = if (request == null) "handover_draft" else "request_relay",
+    description = if (request != null) "Only when user explicitly asks to relay this chat at a completed task boundary. No outstanding actions or children. Request a successor draft, never send or grant permissions. Include title and at least one body field. No private data, secrets, logs or attachments. 4000 chars per field, 12000 total. Await native confirmation; not proof of creation." else "Only when explicitly asked to prepare a handover. Offer a review-only draft in the current chat. No send, no automatic adoption. No credentials, raw logs or private attachments. Optional title: single line, max 120 chars. Include at least one body field. Max 4000 chars per body field, 12000 total including title. Separate user decisions from suggestions.",
     parameters = { InputSchema.Obj(properties = buildJsonObject {
         put("title", buildJsonObject {
             put("type", "string")
@@ -53,7 +54,11 @@ internal fun handoverDraftTool(id: Uuid, repo: ConversationRepository) = Tool(
     execute = {
         val fields = draftFields(it.jsonObject)
         require(requireNotNull(repo.getConversationSummary(id)).parentConversationId == null)
-        HandoverCandidates.put(id, fields, title = draftTitle(it.jsonObject))
-        listOf(UIMessagePart.Text("候选初稿已准备，30 分钟内打开 ⋮ → 会话交接审阅。未发送或覆盖。"))
+        if (request != null) check(relayPrefs(request).getInt("mode", 0) >= 1)
+        HandoverCandidates.put(id, fields, title = draftTitle(it.jsonObject), requested = request != null)
+        listOf(UIMessagePart.Text(if (request != null) "接力申请已登记，等待安全点与本机确认。尚未创建或发送。" else "候选初稿已准备，30 分钟内打开 ⋮ → 会话交接审阅。未发送或覆盖。"))
     },
 )
+
+internal fun relayPrefs(context: android.content.Context) =
+    context.applicationContext.getSharedPreferences("studio.relay.v1", android.content.Context.MODE_PRIVATE)
