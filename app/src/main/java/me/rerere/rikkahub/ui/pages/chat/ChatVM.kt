@@ -232,10 +232,10 @@ class ChatVM(
 
     internal suspend fun findRelay(id: Uuid) = chatService.findRelay(_conversationId, id)
 
-    internal suspend fun createRelay(source: Conversation, body: String, copyPlan: Boolean): Uuid {
+    internal suspend fun createRelay(source: Conversation, body: String, copyPlan: Boolean, title: String = ""): Uuid {
         require(source.id == _conversationId)
         saveComposer()
-        return chatService.createRelay(source, body, copyPlan)
+        return chatService.createRelay(source, body, copyPlan, title)
     }
 
     internal suspend fun receivePlan(items: List<TodoItem>) = chatService.receivePlan(_conversationId, items)

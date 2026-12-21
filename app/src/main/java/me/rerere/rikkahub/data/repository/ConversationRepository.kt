@@ -24,6 +24,8 @@ import me.rerere.rikkahub.data.db.fts.MessageFtsManager
 import me.rerere.rikkahub.data.db.fts.MessageSearchSort
 import me.rerere.rikkahub.data.files.FilesManager
 import me.rerere.rikkahub.data.model.Conversation
+import me.rerere.rikkahub.data.model.relayFolderId
+import me.rerere.rikkahub.data.model.relayTitle
 import me.rerere.rikkahub.data.model.MessageNode
 import me.rerere.rikkahub.data.model.TodoItem
 import me.rerere.rikkahub.data.model.preservesExistingTodoChildren
@@ -336,14 +338,33 @@ class ConversationRepository(
         }.toMap()
     }
 
+    internal suspend fun insertRelay(source: Conversation, target: Conversation, title: String) {
+        check(source.assistantId == target.assistantId && source.id != target.id)
+        insertResolved {
+            val stored = checkNotNull(getConversationSummary(source.id))
+            val folder = source.folderId?.let { database.folderDao().getFolderById(it.toString()) }
+            val titles = if (title.isBlank()) getTitlesOfAssistant(source.assistantId) else emptySet()
+            target.copy(
+                title = relayTitle(source.title, title, titles),
+                folderId = source.relayFolderId(stored, folder),
+            )
+        }
+    }
+
     suspend fun insertConversation(conversation: Conversation) {
-        database.withTransaction {
+        insertResolved { conversation }
+    }
+
+    private suspend fun insertResolved(resolve: suspend () -> Conversation) {
+        val published = database.withTransaction {
+            val conversation = resolve()
             conversationDAO.insert(
                 conversationToConversationEntity(conversation)
             )
             saveMessageNodes(conversation.id.toString(), conversation.messageNodes)
+            conversation
         }
-        messageFtsManager.indexConversation(conversation)
+        messageFtsManager.indexConversation(published)
     }
 
     suspend fun updateConversation(conversation: Conversation) {

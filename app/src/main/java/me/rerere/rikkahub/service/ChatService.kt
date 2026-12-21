@@ -2954,7 +2954,7 @@ class ChatService(
         return targetId.takeIf { target.assistantId == source.assistantId && target.parentConversationId == null }
     }
 
-    internal suspend fun createRelay(source: Conversation, body: String, copyPlan: Boolean): Uuid =
+    internal suspend fun createRelay(source: Conversation, body: String, copyPlan: Boolean, title: String = ""): Uuid =
         planLock(source.id).withLock {
             require(body.isNotBlank() && body.encodeToByteArray().size <= 128 * 1024)
             withLoadedSession(source.id, createIfMissing = false) { session ->
@@ -2965,7 +2965,7 @@ class ChatService(
                         inbox.items.isNotEmpty() || inbox.guidances.isNotEmpty()))
                 }
                 checkSource()
-                val target = source.relayTarget(copyPlan)
+                val target = source.relayTarget(copyPlan, title)
                 withContext(Dispatchers.IO + NonCancellable) {
                     val drafts = me.rerere.rikkahub.data.chat.ComposerDrafts.prefs(context)
                     val key = target.id.toString()
@@ -2973,7 +2973,7 @@ class ChatService(
                     try {
                         check(drafts.edit().putString(key, body).commit())
                         checkSource()
-                        conversationRepo.insertConversation(target)
+                        conversationRepo.insertRelay(source, target, title)
                     } catch (e: Exception) {
                         // An index failure can occur AFTER the database transaction. Never delete a published chat.
                         if (!conversationRepo.existsConversationById(target.id)) {

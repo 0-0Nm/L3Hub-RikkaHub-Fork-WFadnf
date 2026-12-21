@@ -4,6 +4,57 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class HandoverNoteTest {
+    @Test fun oldDraftAndEditedTitleRoundTrip() {
+        val json = me.rerere.rikkahub.utils.JsonInstant
+        val old = json.decodeFromString<SavedHandover>(
+            """{"values":["a","","","","","",""],"ai":true,"captured":"2026-12-21T22:00:00+08:00"}"""
+        ).checked()
+        assertEquals("", old.title)
+        val edited = old.copy(title = "用户手改")
+        assertEquals(edited, json.decodeFromString<SavedHandover>(json.encodeToString(edited)).checked())
+        assertTrue(runCatching { old.copy(title = "a\nb").checked() }.isFailure)
+    }
+
+    @Test fun titleIsOptionalMetadataNotAnEighthSection() {
+        fun input(raw: String) = kotlinx.serialization.json.Json.parseToJsonElement(raw) as kotlinx.serialization.json.JsonObject
+        val body = input("""{"next":"go"}""")
+        val titled = input("""{"next":"go","title":"  建议  "}""")
+        assertEquals("", me.rerere.rikkahub.data.ai.tools.draftTitle(body))
+        assertEquals("建议", me.rerere.rikkahub.data.ai.tools.draftTitle(titled))
+        assertEquals(me.rerere.rikkahub.data.ai.tools.draftFields(body),
+            me.rerere.rikkahub.data.ai.tools.draftFields(titled))
+        listOf("""{"title":"only"}""", """{"title":1,"next":"go"}""",
+            """{"title":null,"next":"go"}""", """{"next":"go","folderId":"bad"}""",
+            """{"title":"${"x".repeat(121)}","next":"go"}""").forEach { raw ->
+            assertTrue(runCatching { me.rerere.rikkahub.data.ai.tools.draftFields(input(raw)) }.isFailure)
+        }
+    }
+
+    @Test fun blankContinuesForkSequenceButExplicitTitleWins() {
+        val taken = setOf("项目(3)", "手改")
+        assertEquals("项目(4)", relayTitle("项目(2)", "  ", taken))
+        assertEquals("未命名会话(1)", relayTitle("", "", taken))
+        assertEquals("手改", relayTitle("项目(2)", " 手改 ", taken))
+    }
+
+    @Test fun inheritOnlyCurrentSameAssistantFolderWithoutCopyingWorkspaceState() {
+        val id = kotlin.uuid.Uuid.random()
+        val source = Conversation(assistantId = kotlin.uuid.Uuid.random(), messageNodes = emptyList(),
+            folderId = id, workspaceCwds = mapOf("private" to "/secret"))
+        val row = me.rerere.rikkahub.data.db.entity.FolderEntity(id.toString(), source.assistantId.toString(),
+            "folder", createAt = 0L, workspaceId = kotlin.uuid.Uuid.random().toString())
+        assertEquals(id, source.relayFolderId(source, row))
+        assertNull(source.relayFolderId(source, null))
+        assertNull(source.relayFolderId(source.copy(folderId = null), row))
+        assertNull(source.relayFolderId(source, row.copy(assistantId = "foreign")))
+        assertNull(source.relayFolderId(source, row.copy(id = "other")))
+        assertTrue(runCatching { source.relayFolderId(source.copy(assistantId = kotlin.uuid.Uuid.random()), row) }.isFailure)
+        val target = source.relayTarget(false, "手改")
+        assertEquals("手改", target.title)
+        assertNull(target.config)
+        assertTrue(target.workspaceCwds.isEmpty())
+    }
+
     @Test fun draftRestoresOnlySevenFieldsAndOriginFlag() {
         val draft = SavedHandover(listOf("one", "", "", "two", "", "", ""), true, "2026-12-21T22:00:00+08:00")
         val json = me.rerere.rikkahub.utils.JsonInstant

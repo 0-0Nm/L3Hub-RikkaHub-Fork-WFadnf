@@ -37,9 +37,36 @@ internal fun projectEvidence(values: List<String>, source: String, host: String,
     }
 }
 
-internal fun Conversation.relayTarget(copyPlan: Boolean): Conversation {
+internal const val RELAY_TITLE_LIMIT = 120
+
+internal fun checkedRelayTitle(raw: String): String {
+    val value = raw.trim()
+    require(value.length <= RELAY_TITLE_LIMIT && value.none {
+        it.isISOControl() || it == '\u2028' || it == '\u2029'
+    }) { "标题需为单行，最多 $RELAY_TITLE_LIMIT 个字符" }
+    return value
+}
+
+internal fun relayTitle(source: String, requested: String, existing: Set<String>): String =
+    checkedRelayTitle(requested).ifEmpty {
+        forkConversationTitle(source.trim().ifEmpty { "未命名会话" }, existing)
+    }
+
+// A folder is also a live workspace binding. Never accept an ID from the draft.
+internal fun Conversation.relayFolderId(
+    stored: Conversation,
+    folder: me.rerere.rikkahub.data.db.entity.FolderEntity?,
+): kotlin.uuid.Uuid? {
+    check(stored.id == id && stored.assistantId == assistantId && stored.parentConversationId == null)
+    return folderId?.takeIf { candidate ->
+        stored.folderId == candidate && folder?.id == candidate.toString() &&
+            folder.assistantId == assistantId.toString()
+    }
+}
+
+internal fun Conversation.relayTarget(copyPlan: Boolean, title: String = ""): Conversation {
     require(parentConversationId == null)
-    return Conversation(assistantId = assistantId, title = "交接 · ${id.toString().take(8)}",
+    return Conversation(assistantId = assistantId, title = relayTitle(this.title, title, emptySet()),
         messageNodes = emptyList(), todos = if (copyPlan && todos.isNotEmpty()) PortablePlan.checked(todos) else emptyList())
 }
 
@@ -64,10 +91,11 @@ internal fun mergeEmpty(current: List<String>, draft: List<String>): List<String
 }
 
 @kotlinx.serialization.Serializable
-internal data class SavedHandover(val values: List<String>, val ai: Boolean, val captured: String) {
+internal data class SavedHandover(val values: List<String>, val ai: Boolean, val captured: String, val title: String = "") {
     fun checked(): SavedHandover {
         require(values.size == handoverFields.size && values.any { it.isNotBlank() })
         require(values.sumOf { it.encodeToByteArray().size.toLong() } <= 96L * 1024)
+        checkedRelayTitle(title)
         java.time.OffsetDateTime.parse(captured)
         return this
     }
