@@ -30,6 +30,22 @@ import org.junit.Test
 import kotlin.uuid.Uuid
 
 class ConversationSessionTest {
+    @Test fun planImportRequiresBothStoresToBeEmpty() = runBlocking {
+        val id = Uuid.random()
+        val store = FakeConversationStore(Conversation.ofId(id))
+        val session = ConversationSession(id, Conversation.ofId(id), this, store, {})
+        session.initialize(load = { store.persisted })
+        val tasks = listOf(me.rerere.rikkahub.data.model.TodoItem("kept", id = "x"))
+        assertTrue(runCatching { session.receivePlan(tasks) { error("stale") } }.isFailure)
+        assertTrue(session.state.value.todos.isEmpty())
+        session.receivePlan(tasks) { store.persisted = store.persisted!!.copy(todos = tasks) }
+        assertEquals(tasks, session.state.value.todos)
+        assertNull(session.state.value.todosOwnerNodeId)
+        var attempted = false
+        assertTrue(runCatching { session.receivePlan(tasks) { attempted = true } }.isFailure)
+        assertFalse(attempted)
+    }
+
     @Test fun handledFailureIsScopedToItsJobAndStopRemainsDistinct() = runBlocking {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
         val id = Uuid.random()

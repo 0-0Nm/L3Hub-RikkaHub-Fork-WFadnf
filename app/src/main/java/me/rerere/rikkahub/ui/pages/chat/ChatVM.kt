@@ -210,6 +210,8 @@ class ChatVM(
      * 清单的手动编辑入口：用户在任务卡片上点完成、加一条、取消一条时走这里。
      * 和 todo_write 共用 ChatService.updateTodos 这一个写入口，内存和库里只有一份真值。
      */
+    internal suspend fun receivePlan(items: List<TodoItem>) = chatService.receivePlan(_conversationId, items)
+
     fun updateTodos(todos: List<TodoItem>) {
         // keepOwner：手改的清单不属于任何一条消息，别把归属挪到最新节点上，
         // 否则重新生成那条消息会连清单一起清掉

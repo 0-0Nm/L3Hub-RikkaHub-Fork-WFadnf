@@ -2860,6 +2860,16 @@ class ChatService(
         }
     }
 
+    internal suspend fun receivePlan(conversationId: Uuid, items: List<TodoItem>) {
+        val plan = me.rerere.rikkahub.data.model.PortablePlan.checked(items)
+        withLoadedSession(conversationId, createIfMissing = false) { session ->
+            session.receivePlan(plan) {
+                conversationRepo.updateTodos(conversationId, plan, ownerNodeId = null,
+                    protectChildren = true, expectedTodos = emptyList())
+            }
+        }
+    }
+
     suspend fun forkConversationAtMessage(
         conversationId: Uuid,
         messageId: Uuid,

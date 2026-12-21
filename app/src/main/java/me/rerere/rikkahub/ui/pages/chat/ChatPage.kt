@@ -641,6 +641,12 @@ private fun ChatPageContent(
     var previewMode by rememberSaveable { mutableStateOf(false) }
     val previewListState = rememberLazyListState()
     val selectionState = rememberChatSelectionState()
+    var showPlanTransfer by remember(conversation.id) { mutableStateOf(false) }
+    if (showPlanTransfer) {
+        androidx.compose.runtime.key(conversation.id) {
+            PlanTransferDialog(conversation.todos, vm::receivePlan) { showPlanTransfer = false }
+        }
+    }
     var showDeleteConfirm by remember { mutableStateOf(false) }
     var showCreateFolderDialog by remember { mutableStateOf(false) }
     // 顶栏「详情」展开状态：面板挂在顶栏下面，展开时把聊天内容整体往下让
@@ -1075,6 +1081,7 @@ private fun ChatPageContent(
                         onNewChat = {
                             navigateToChatPage(navController)
                         },
+                        onPlanTransfer = if (conversation.parentConversationId == null) ({ showPlanTransfer = true }) else null,
                         onShowTaskTree = { openPane(ChatSidePane.TaskTree) },
                         onShowModelPicker = { openPane(ChatSidePane.ModelPicker) },
                         onSelectFolder = vm::updateFolder,
@@ -1832,6 +1839,7 @@ private fun TopBar(
     onSelectFolder: (Uuid?) -> Unit,
     onCreateFolder: () -> Unit,
     onShowOverview: () -> Unit,
+    onPlanTransfer: (() -> Unit)?,
     onExport: () -> Unit,
     onDelete: () -> Unit,
     planAttached: Boolean,
@@ -2026,6 +2034,7 @@ private fun TopBar(
                     ChatPageMenu(
                         enabled = hasMessages,
                         onShowOverview = onShowOverview,
+                        onPlanTransfer = onPlanTransfer,
                         onExport = onExport,
                         onDelete = onDelete,
                         onInteraction = onInteraction,
@@ -2382,6 +2391,7 @@ private fun EmptyChatHero(
 private fun ChatPageMenu(
     enabled: Boolean,
     onShowOverview: () -> Unit,
+    onPlanTransfer: (() -> Unit)?,
     onExport: () -> Unit,
     onDelete: () -> Unit,
     onInteraction: () -> Unit,
@@ -2444,16 +2454,19 @@ private fun ChatPageMenu(
                     text = stringResource(R.string.chat_page_conversation_map),
                     icon = HugeIcons.LeftToRightListBullet,
                     index = 0,
-                    count = 2,
+                    count = if (onPlanTransfer == null) 2 else 3,
                     onClick = onShowOverview,
                 )
                 MenuItem(
                     text = stringResource(R.string.export_title),
                     icon = HugeIcons.Share04,
                     index = 1,
-                    count = 2,
+                    count = if (onPlanTransfer == null) 2 else 3,
                     onClick = onExport,
                 )
+                if (onPlanTransfer != null) {
+                    MenuItem("清单接力", HugeIcons.Flowchart01, 2, 3, onClick = onPlanTransfer)
+                }
             }
             Spacer(Modifier.height(MenuDefaults.GroupSpacing))
             DropdownMenuGroup(shapes = MenuDefaults.groupShape(index = 1, count = 1)) {
