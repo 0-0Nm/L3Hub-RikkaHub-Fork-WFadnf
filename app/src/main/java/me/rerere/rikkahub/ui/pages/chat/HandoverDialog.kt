@@ -24,7 +24,23 @@ internal fun HandoverDialog(conversation: Conversation, onClose: () -> Unit) {
     var busy by remember { mutableStateOf(false) }
     var discard by remember { mutableStateOf(false) }
     var notice by remember { mutableStateOf("") }
-    val resolver = LocalContext.current.applicationContext.contentResolver
+    val app = LocalContext.current.applicationContext
+    val resolver = app.contentResolver
+    val facts = remember { mutableStateListOf<String>().apply { repeat(factLabels.size) { add("") } } }
+    var includeFacts by remember { mutableStateOf(false) }
+    val store = remember { app.getSharedPreferences("handover-facts-v1", android.content.Context.MODE_PRIVATE) }
+    val key = conversation.id.toString()
+    fun sourceInfo(): String {
+        if (!includeFacts) return ""
+        val installed = runCatching {
+            @Suppress("DEPRECATION")
+            val pkg = app.packageManager.getPackageInfo(app.packageName, 0)
+            @Suppress("DEPRECATION")
+            "${pkg.versionName} (${pkg.versionCode})"
+        }.getOrDefault("")
+        val host = "${app.packageName} · ${me.rerere.rikkahub.BuildConfig.VERSION_NAME}"
+        return "\n" + projectEvidence(facts, key.take(8), host, installed, java.time.OffsetDateTime.now().toString())
+    }
     val scope = rememberCoroutineScope()
     val export = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/markdown")) { uri ->
         val body = preview
@@ -49,7 +65,7 @@ internal fun HandoverDialog(conversation: Conversation, onClose: () -> Unit) {
     fun close() {
         if (busy) return
         if (preview != null) preview = null
-        else if (fields.any { it.isNotBlank() }) discard = true else onClose()
+        else if (fields.any { it.isNotBlank() } || facts.any { it.isNotBlank() }) discard = true else onClose()
     }
     val body = preview
     AnimatedAlertDialog(
@@ -61,6 +77,30 @@ internal fun HandoverDialog(conversation: Conversation, onClose: () -> Unit) {
                 if (discard) Text("关闭后不保留本次编辑，已导出的文件不受影响。")
                 else if (body == null) {
                     Text("仅在本地编辑。不会自动读取聊天正文或发送。导出前请移除隐私。", style = MaterialTheme.typography.bodySmall)
+                    TextButton(onClick = { includeFacts = !includeFacts }) {
+                        Text(if (includeFacts) "移除版本与来源（保留填写）" else "附上版本与来源")
+                    }
+                    if (includeFacts) {
+                        Text("本机信息在预览时读取。手填资料不自动共享，保存后仅供本会话下次载入。", style = MaterialTheme.typography.bodySmall)
+                        factLabels.forEachIndexed { i, label ->
+                            OutlinedTextField(value = facts[i], onValueChange = { facts[i] = it },
+                                modifier = Modifier.fillMaxWidth(), label = { Text(label) }, singleLine = true)
+                        }
+                        TextButton(enabled = facts.all { it.isBlank() }, onClick = {
+                            val prior = store.getString(key, null)
+                            val values = prior?.let { runCatching { me.rerere.rikkahub.utils.JsonInstant.decodeFromString<List<String>>(it) }.getOrNull() }
+                            if (values?.size == facts.size) { values.forEachIndexed { i, text -> facts[i] = text }; notice = "已载入，提交与时间请重新核实。" }
+                            else notice = "本会话暂无可用记录。"
+                        }) { Text("载入本会话上次记录") }
+                        TextButton(onClick = {
+                            val empty = facts.all { it.isBlank() }
+                            val editor = store.edit()
+                            if (empty) editor.remove(key) else editor.putString(key, me.rerere.rikkahub.utils.JsonInstant.encodeToString(facts.toList()))
+                            editor.apply()
+                            notice = if (empty) "已清除本地记录。" else "已保存本会话记录。"
+                        }) { Text(if (facts.all { it.isBlank() }) "清除本地记录" else "保存手填记录到本机") }
+                        if (notice.isNotBlank()) Text(notice)
+                    }
                     if (conversation.todos.isNotEmpty()) TextButton(enabled = fields[3].isBlank(), onClick = {
                         fields[3] = pendingForHandover(conversation.todos)
                     }) { Text("填入未做栏 · 最多 8 项") }
@@ -77,7 +117,7 @@ internal fun HandoverDialog(conversation: Conversation, onClose: () -> Unit) {
         confirmButton = {
             TextButton(enabled = !busy && (discard || fields.any { it.isNotBlank() }), onClick = {
                 if (discard) onClose()
-                else if (body == null) { notice = ""; preview = handoverText(fields) }
+                else if (body == null) { notice = ""; preview = handoverText(fields) + sourceInfo() }
                 else try {
                     busy = true
                     export.launch("Studio-Handover-${System.currentTimeMillis()}.md")

@@ -22,3 +22,17 @@ internal fun pendingForHandover(items: List<TodoItem>): String {
         if (active.size > 8) appendLine("另有 ${active.size - 8} 项未列出，请核对原清单。")
     }.trim()
 }
+
+internal val factLabels = listOf("项目名称", "开发目标版本", "远端分支与提交", "证据来源", "核对人及核对时间")
+
+internal fun projectEvidence(values: List<String>, source: String, host: String, installed: String, captured: String): String = buildString {
+    require(values.size == factLabels.size)
+    appendLine("## 版本与来源")
+    appendLine("- 来源会话：$source · 采集于 $captured")
+    appendLine("- 当前宿主（应用构建）：$host")
+    appendLine("- 本机在装（系统查询）：${installed.ifBlank { "未知" }}")
+    appendLine("- 以下为手填记录，可能过期，未联网核验：")
+    factLabels.forEachIndexed { index, key ->
+        appendLine("  - $key：${values[index].trim().replace('\n', ' ').replace('\r', ' ').ifBlank { "未知" }}")
+    }
+}

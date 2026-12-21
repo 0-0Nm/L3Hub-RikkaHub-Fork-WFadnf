@@ -4,6 +4,14 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class HandoverNoteTest {
+    @Test fun unknownRemoteCannotBorrowBuildNumber() {
+        val note = projectEvidence(listOf("project", "new", "", "", ""), "origin", "host", "installed", "now")
+        assertTrue(note.contains("远端分支与提交：未知"))
+        assertTrue(note.contains("本机在装（系统查询）：installed"))
+        assertTrue(note.contains("开发目标版本：new"))
+        assertTrue(note.contains("未联网核验"))
+    }
+
     @Test fun distinguishEvidenceFromSuggestions() {
         val note = handoverText(listOf("checked", "not tested", "unknown", "next", "no", "maybe", "pending"))
         assertTrue(note.contains("用户决定与否决\nno"))
