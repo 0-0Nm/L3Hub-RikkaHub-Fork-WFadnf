@@ -155,17 +155,38 @@ fun createTodoTools(
         },
     ),
     Tool(
+        name = "todo_edit",
+        description = "Edit text or reparent one subtree. Get revision via todo_read. Omit parentId to keep parent, empty string moves to root. Never edit cancelled tasks.",
+        parameters = { InputSchema.Obj(properties = buildJsonObject {
+            for (key in listOf("id", "revision", "content", "parentId")) put(key, buildJsonObject { put("type", "string") })
+        }, required = listOf("id", "revision")) },
+        needsApproval = { false },
+        execute = {
+            val args = it.jsonObject
+            val current = readTodos(conversationRepository, conversationId) ?: error("Plan unavailable")
+            val next = editPlanRow(current, args.getValue("revision").jsonPrimitive.content,
+                args.getValue("id").jsonPrimitive.content, args["content"]?.jsonPrimitive?.contentOrNull,
+                args["parentId"]?.jsonPrimitive?.contentOrNull)
+            getKoin().get<me.rerere.rikkahub.service.ChatService>().updateTodos(
+                conversationId, next, keepOwner = true, expectedTodos = current)
+            listOf(UIMessagePart.Text("Updated task\n" + formatTodoLines(next)))
+        },
+    ),
+    Tool(
         name = "todo_read",
-        description = "Read up to 10 current tasks from a zero-based offset, including IDs and parents. Never replace a plan from a partial page.",
+        description = "Read 10 tasks at zero-based offset; optional id selects a subtree, query filters text. Returns revision for todo_edit. Never replace a plan from a partial page.",
         parameters = { InputSchema.Obj(properties = buildJsonObject {
             put("offset", buildJsonObject { put("type", "integer") })
+            put("id", buildJsonObject { put("type", "string") })
+            put("query", buildJsonObject { put("type", "string") })
         }) },
         isReadOnly = true,
         needsApproval = { false },
         execute = {
             val offset = it.jsonObject["offset"]?.let { value -> value.jsonPrimitive.content.toInt() } ?: 0
             val tasks = readTodos(conversationRepository, conversationId) ?: error("Plan not available")
-            listOf(UIMessagePart.Text(todoPage(tasks, offset)))
+            listOf(UIMessagePart.Text(todoPage(tasks, offset, it.jsonObject["id"]?.jsonPrimitive?.contentOrNull,
+                it.jsonObject["query"]?.jsonPrimitive?.contentOrNull)))
         },
     ),
 )
@@ -292,8 +313,9 @@ fun buildTodoPrompt(todos: List<TodoItem>): String = buildString {
         "Marks: [x] done, [>] in progress, [ ] pending, " +
             "[-] cancelled by the user (dropped on purpose, do not redo it).\n"
     )
-    append(formatTodoLines(todos))
+    append(planBody(todos))
     append("Prefer todo_update. Use todo_write only with the full list. It survives context compression; the user sees it as a pinned card and can tick items off by hand, so the statuses here are the shared truth.")
+    append("\nplanRevision=${planRevision(todos)}")
 }
 
 /** 清单的纯文本形式：一行一条，带状态标记 */
@@ -308,13 +330,44 @@ internal fun appendPlanItem(previous: List<TodoItem>, text: String, parent: Stri
 
 private const val PROMPT_BUDGET = 3400
 
-internal fun todoPage(items: List<TodoItem>, offset: Int): String {
-    require(offset in 0..items.size)
-    val end = minOf(offset + 10, items.size)
-    val next = if (end < items.size) end.toString() else "end"
-    return "total=${items.size} offset=$offset next=$next\n" +
-        me.rerere.rikkahub.utils.JsonInstant.encodeToString(items.subList(offset, end))
+internal fun planRevision(items: List<TodoItem>): String {
+    val bytes = me.rerere.rikkahub.utils.JsonInstant.encodeToString(items).encodeToByteArray()
+    return java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(
+        java.security.MessageDigest.getInstance("SHA-256").digest(bytes))
 }
+
+internal fun editPlanRow(items: List<TodoItem>, revision: String, id: String, text: String?, parent: String?): List<TodoItem> {
+    require(planRevision(items) == revision) { "Plan changed; read it again" }
+    require(items.hasValidTodoTopology())
+    val old = items.single { it.id == id }
+    require(old.status != TodoStatus.CANCELLED && (text != null || parent != null))
+    val content = text?.trim() ?: old.content
+    require(content.isNotEmpty() && content.length <= MAX_TODO_TEXT_CHARS)
+    val destination = if (parent == null) old.parentId else parent.ifEmpty { null }
+    if (destination != null && destination != old.parentId) {
+        require(items.any { it.id == destination && it.status != TodoStatus.CANCELLED })
+    }
+    val next = items.map { if (it.id == id) old.copy(content = content, parentId = destination) else it }
+    require(next.hasValidTodoTopology() && PortablePlan.fits(next)) { "Cycle, depth or storage limit" }
+    return next
+}
+
+internal fun todoPage(items: List<TodoItem>, offset: Int, id: String? = null, query: String? = null): String {
+    val rows = items.treeRows(items.indices.toList())
+    val start = if (id == null) 0 else rows.indexOfFirst { items[it.first].id == id }
+    require(start >= 0) { "Unknown task ID" }
+    val selected = if (id == null) rows else rows.drop(start + 1).takeWhile { it.second > rows[start].second }.let { listOf(rows[start]) + it }
+    val matches = selected.map { items[it.first] }.filter { query.isNullOrBlank() || it.content.contains(query, ignoreCase = true) }
+    require(offset in 0..matches.size)
+    val end = minOf(offset + 10, matches.size)
+    val next = if (end < matches.size) end.toString() else "end"
+    return "revision=${planRevision(items)} total=${items.size} matches=${matches.size} offset=$offset next=$next\n" +
+        me.rerere.rikkahub.utils.JsonInstant.encodeToString(matches.subList(offset, end))
+}
+
+internal fun UIMessagePart.Tool.matchesPlan(revision: String): Boolean =
+    toolName in setOf(TODO_WRITE_TOOL_NAME, TODO_UPDATE_TOOL_NAME, "todo_append", "todo_edit", "todo_reminder") &&
+        output.filterIsInstance<UIMessagePart.Text>().any { it.text.trimEnd().endsWith("\nplanRevision=$revision") }
 
 private fun needsSummary(items: List<TodoItem>) = items.sumOf {
     it.content.length + (it.id?.length ?: 0) + (it.parentId?.length ?: 0) + 36
@@ -334,7 +387,10 @@ internal fun safePlanReplacement(current: List<TodoItem>, next: List<TodoItem>):
     }
 }
 
-private fun formatTodoLines(todos: List<TodoItem>): String {
+private fun formatTodoLines(todos: List<TodoItem>): String =
+    planBody(todos) + "planRevision=${planRevision(todos)}\n"
+
+private fun planBody(todos: List<TodoItem>): String {
     if (!needsSummary(todos)) return renderTodoLines(todos)
     val parents = todos.mapIndexedNotNull { i, t -> t.id?.let { it to i } }.toMap()
     val chosen = linkedSetOf<Int>()

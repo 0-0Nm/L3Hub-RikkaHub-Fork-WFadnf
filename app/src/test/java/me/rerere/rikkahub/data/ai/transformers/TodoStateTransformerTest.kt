@@ -54,11 +54,14 @@ class TodoStateTransformerTest {
             UIMessage.user("hi"),
             UIMessage(
                 role = MessageRole.ASSISTANT,
-                parts = listOf(UIMessagePart.Tool(toolCallId = "1", toolName = "todo_update", input = "{}")),
+                parts = listOf(UIMessagePart.Tool(toolCallId = "1", toolName = "todo_update", input = "{}",
+                    output = listOf(UIMessagePart.Text(me.rerere.rikkahub.data.ai.tools.buildTodoPrompt(todos))))),
             ),
         )
 
         assertEquals(messages, messages.withTodoState(todos))
+        val edited = todos.map { it.copy(status = TodoStatus.CANCELLED) }
+        assertTrue(messages.withTodoState(edited).size > messages.size)
     }
 
     @Test

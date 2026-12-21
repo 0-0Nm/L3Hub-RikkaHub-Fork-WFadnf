@@ -13,10 +13,11 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -73,7 +74,7 @@ import me.rerere.rikkahub.data.model.TodoItem
 import me.rerere.rikkahub.data.model.TodoStatus
 import me.rerere.rikkahub.data.model.addTodo
 import me.rerere.rikkahub.data.model.addTodoChild
-import me.rerere.rikkahub.data.model.childProgress
+import me.rerere.rikkahub.data.model.progressIndex
 import me.rerere.rikkahub.data.model.ensureTodoIds
 import me.rerere.rikkahub.data.model.removeTodoAt
 import me.rerere.rikkahub.data.model.treeRows
@@ -138,7 +139,8 @@ internal fun ConversationTodoCard(
     val sort = rememberTaskSortPreferences().checklistOpenFirst
     val openFirst by sort.selected.collectAsState()
     val autoJump = rememberAutoJumpPreference("checklist_auto_jump_bottom")
-    val todoListScrollState = rememberScrollState()
+    val todoListScrollState = rememberLazyListState()
+    val progressIndex = remember(todos) { todos.progressIndex() }
     var expandedParents by remember { mutableStateOf(emptySet<String>()) }
     var addingChildFor by remember { mutableStateOf<String?>(null) }
     val groupedIds = remember(todos) { todos.mapNotNull { it.parentId }.toSet() }
@@ -147,7 +149,7 @@ internal fun ConversationTodoCard(
         todoDisplayIndices(todos.map { item ->
             val id = item.id
             if (id != null && id in groupedIds) {
-                val progress = todos.childProgress(id)
+                val progress = progressIndex.getValue(id)
                 when {
                     progress.isComplete -> TodoStatus.COMPLETED
                     progress.total == 0 -> TodoStatus.CANCELLED
@@ -156,11 +158,12 @@ internal fun ConversationTodoCard(
             } else item.status
         }, openFirst)
     }
-    LaunchedEffect(expanded, openFirst, autoJump.locked, todos) {
+    val rows = remember(todos, displayIndices, expandedParents) { todos.treeRows(displayIndices, expandedParents) }
+    LaunchedEffect(expanded, openFirst, autoJump.locked, todos, rows.size) {
         if (expanded && autoJump.locked && todos.isNotEmpty()) {
             // One jump per open/lock/content change, never a per-frame force-scroll loop.
             withFrameNanos { }
-            todoListScrollState.scrollTo(todoListScrollState.maxValue)
+            if (rows.isNotEmpty()) todoListScrollState.scrollToItem(rows.lastIndex)
         }
     }
     val completed = leaves.count { it.status == TodoStatus.COMPLETED }
@@ -242,7 +245,7 @@ internal fun ConversationTodoCard(
                         onSortClick = sort::toggle,
                         autoJump = autoJump,
                         onJumpBottom = {
-                            todoListScrollState.animateScrollTo(todoListScrollState.maxValue)
+                            if (rows.isNotEmpty()) todoListScrollState.animateScrollToItem(rows.lastIndex)
                         },
                     )
                 }
@@ -253,17 +256,12 @@ internal fun ConversationTodoCard(
                     verticalArrangement = Arrangement.spacedBy(1.dp),
                 ) {
                     if (hasTodos) {
-                        Column(
+                        LazyColumn(
+                            state = todoListScrollState,
                             verticalArrangement = Arrangement.spacedBy(1.dp),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(max = 320.dp)
-                                .verticalScroll(todoListScrollState),
+                            modifier = Modifier.fillMaxWidth().heightIn(max = 320.dp),
                         ) {
-                            val rows = remember(todos, displayIndices, expandedParents) {
-                                todos.treeRows(displayIndices, expandedParents)
-                            }
-                            rows.forEach { (index, depth) ->
+                            items(rows, key = { (i, _) -> "$i:${todos[i].id}" }) { (index, depth) ->
                                 Column(Modifier.fillMaxWidth().padding(start = (depth * 10).dp)) {
                                     val item = todos[index]
                                     val parentId = item.id
@@ -283,7 +281,7 @@ internal fun ConversationTodoCard(
                                         }
                                     }
                                     if (parentId != null && parentId in groupedIds) {
-                                        val progress = todos.childProgress(parentId)
+                                        val progress = progressIndex.getValue(parentId)
                                         val toggleLabel = stringResource(
                                             if (showChildren) R.string.todo_tree_collapse else R.string.todo_tree_expand,
                                             item.content,

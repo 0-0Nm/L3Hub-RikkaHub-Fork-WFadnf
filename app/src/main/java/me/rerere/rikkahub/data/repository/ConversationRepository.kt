@@ -536,7 +536,7 @@ class ConversationRepository(
     ) {
         val id = conversationId.toString()
         database.withTransaction {
-            if (protectChildren) {
+            if (protectChildren || expectedTodos != null) {
                 val row = requireNotNull(conversationDAO.getConversationById(id)) { "Conversation no longer exists" }
                 // Do not treat malformed stored JSON as an empty list for a guarded write.
                 val raw = row.todos.ifBlank { "[]" }.trim()
@@ -548,7 +548,7 @@ class ConversationRepository(
                 } else raw
                 val current = JsonInstant.decodeFromString<List<TodoItem>>(array)
                 require(expectedTodos == null || current == expectedTodos) { "Todo list changed. Refresh before retrying." }
-                require(current.preservesExistingTodoChildren(todos)) {
+                require(!protectChildren || current.preservesExistingTodoChildren(todos)) {
                     "Invalid or changed list. Keep child IDs, parent links and cancelled items unchanged. Refresh before retrying."
                 }
             }

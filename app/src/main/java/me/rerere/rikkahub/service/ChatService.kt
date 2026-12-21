@@ -81,8 +81,8 @@ import me.rerere.rikkahub.data.ai.subagent.formatSubAgentRoundResult
 import me.rerere.rikkahub.data.ai.subagent.settleSubAgentClaims
 import me.rerere.rikkahub.data.ai.subagent.formatSubAgentResults
 import me.rerere.rikkahub.data.ai.tools.InvalidMcpServerNamesException
-import me.rerere.rikkahub.data.ai.tools.TODO_UPDATE_TOOL_NAME
-import me.rerere.rikkahub.data.ai.tools.TODO_WRITE_TOOL_NAME
+import me.rerere.rikkahub.data.ai.tools.matchesPlan
+import me.rerere.rikkahub.data.ai.tools.planRevision
 import me.rerere.rikkahub.data.ai.tools.shouldUseExternalWebSearch
 import me.rerere.rikkahub.data.chat.DraftRestore
 import me.rerere.rikkahub.data.chat.DraftStore
@@ -1509,6 +1509,7 @@ class ChatService(
      * 间隔只挡多轮引导，单轮的当批就插——它只有一次机会。
      */
     private suspend fun ConversationSession.takeInjectionParts(
+        previousPlan: List<TodoItem>,
         current: UIMessage?,
         assistant: Assistant,
     ): List<UIMessagePart> {
@@ -1523,13 +1524,27 @@ class ChatService(
 
         val step = current.stepCount ?: 0
 
-        // 清单：开关关掉就整块跳过；间隔没到也跳过。只有「这一批刚写完清单」时不重复贴，
-        // 那条工具结果里已经是同一份，紧接着再补一遍是回声
-        if (assistant.todoReminderEnabled &&
-            state.value.todos.hasActiveTodo() &&
-            current.todoReminderDue(assistant.todoReminderInterval)
-        ) {
-            todoReminderToolPart(state.value.todos, step)?.let { parts += it }
+        val latest = state.value.todos
+        if (assistant.todoReminderEnabled && (latest.isNotEmpty() || previousPlan.isNotEmpty())) {
+            val changed = previousPlan != latest
+            val revision = planRevision(latest)
+            val fresh = current.getTools().lastOrNull { it.toolName in setOf("todo_write", "todo_update", "todo_append", "todo_edit") }
+            if (changed && fresh?.matchesPlan(revision) != true) {
+                val old = previousPlan.associateBy { it.id }
+                val changedRows = latest.filter { old[it.id] != it }
+                val removed = previousPlan.mapNotNull { it.id }.toSet() - latest.mapNotNull { it.id }.toSet()
+                val delta = "Plan changed: ${changedRows.size} updated, ${removed.size} removed. " +
+                    "Removed IDs: ${removed.take(10)}. Recheck via todo_read.\n" +
+                    me.rerere.rikkahub.utils.JsonInstant.encodeToString(changedRows.take(5)) + "\n"
+                val tool = todoReminderToolPart(latest.ifEmpty { previousPlan }, step)
+                if (tool != null) {
+                    val body = if (latest.isEmpty()) "Plan cleared. Do not resume previous tasks.\nplanRevision=$revision"
+                        else delta + (tool.output.first() as UIMessagePart.Text).text
+                    parts += tool.copy(output = listOf(UIMessagePart.Text(body)))
+                }
+            } else if (!changed && latest.hasActiveTodo() && current.todoReminderDue(assistant.todoReminderInterval, revision)) {
+                todoReminderToolPart(latest, step)?.let { parts += it }
+            }
         }
 
         // 引导按助手的插入间隔走；单轮的不等，它只有一次机会，当批就该生效
@@ -1543,13 +1558,9 @@ class ChatService(
     }
 
     /** 这一批该不该补清单：刚写完清单不补，间隔没到也不补 */
-    private fun UIMessage.todoReminderDue(interval: Int): Boolean {
-        val lastTool = (parts.lastOrNull() as? UIMessagePart.Tool)?.takeIf { it.isExecuted }
-        if (lastTool != null &&
-            (lastTool.toolName == TODO_WRITE_TOOL_NAME || lastTool.toolName == TODO_UPDATE_TOOL_NAME)
-        ) {
-            return false
-        }
+    private fun UIMessage.todoReminderDue(interval: Int, revision: String): Boolean {
+        if (parts.asReversed().takeWhile { it is UIMessagePart.Tool }.filterIsInstance<UIMessagePart.Tool>()
+                .any { it.matchesPlan(revision) && !it.isInjectedTool() }) return false
         val sinceLast = stepsSinceLastTodoReminder()
         return sinceLast == null || sinceLast >= interval.coerceIn(1, 4)
     }
@@ -2001,6 +2012,7 @@ class ChatService(
                 settingsStore.awaitLoaded().getAssistantOf(session.state.value)
             }
             lateinit var savedTurn: Conversation
+            var previousPlan = session.state.value.todos
             var finishReason: AgentFinishReason? = null
             // 上一段是压缩后新开的；摘要加系统提示词本身就超过阈值时再压也没用，这一轮不再压缩
             var afterCompression = false
@@ -2052,7 +2064,10 @@ class ChatService(
                             session.state.value.todos.takeIf { it.hasActiveTodo() } ?: emptyList()
                         },
                         takePendingParts = { current ->
-                            session.takeInjectionParts(current, liveAssistant())
+                            val before = session.state.value.todos
+                            session.takeInjectionParts(previousPlan, current, liveAssistant()).also {
+                                if (current != null && current.parts.lastOrNull()?.isInjectedTool() != true) previousPlan = before
+                            }
                         },
                     )
                     finishReason = null

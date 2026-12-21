@@ -11,6 +11,17 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class TodoToolsTest {
+    @Test fun subtreeReadMoveAndRevisionCheck() {
+        val items = listOf(TodoItem("source", id = "s"), TodoItem("branch", id = "b", parentId = "s"),
+            TodoItem("needle", id = "leaf", parentId = "b"), TodoItem("dest", id = "d"))
+        val revision = planRevision(items)
+        val next = editPlanRow(items, revision, "b", "renamed", "d")
+        assertTrue(todoPage(next, 0, "d", "needle").contains("matches=1"))
+        assertTrue(todoPage(next, 0, "s").contains("matches=1"))
+        assertTrue(runCatching { editPlanRow(next, revision, "b", "overwrite", null) }.isFailure)
+        assertTrue(runCatching { editPlanRow(items, revision, "s", null, "leaf") }.isFailure)
+    }
+
     @Test fun appendPreservesSiblingsAndRendersAncestors() {
         val root = TodoItem("root", id = "r")
         val child = TodoItem("child", id = "c", parentId = "r")

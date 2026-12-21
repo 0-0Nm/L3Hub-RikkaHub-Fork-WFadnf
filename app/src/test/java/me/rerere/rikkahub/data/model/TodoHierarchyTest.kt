@@ -4,6 +4,14 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class TodoHierarchyTest {
+    @Test fun aggregateNestedLeavesOnce() {
+        val roots = listOf(TodoItem("root", id = "r"), TodoItem("branch", id = "b", parentId = "r"))
+        val rows = roots + List(1000) { TodoItem("leaf", TodoStatus.entries[it % 4], "l$it", "b") }
+        val totals = rows.progressIndex()
+        assertEquals(TodoChildProgress(250, 750), totals["r"])
+        assertEquals(totals["r"], totals["b"])
+    }
+
     @Test fun parentSummaryDoesNotKeepFinishedPlanActive() {
         val root = TodoItem("root", TodoStatus.IN_PROGRESS, "p")
         val done = TodoItem("finished", TodoStatus.COMPLETED, "c", "p")

@@ -3,9 +3,8 @@ package me.rerere.rikkahub.data.ai.transformers
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
-import me.rerere.rikkahub.data.ai.hasTodoReminder
-import me.rerere.rikkahub.data.ai.tools.TODO_UPDATE_TOOL_NAME
-import me.rerere.rikkahub.data.ai.tools.TODO_WRITE_TOOL_NAME
+import me.rerere.rikkahub.data.ai.tools.matchesPlan
+import me.rerere.rikkahub.data.ai.tools.planRevision
 import me.rerere.rikkahub.data.ai.tools.buildTodoPrompt
 import me.rerere.rikkahub.data.model.TodoItem
 
@@ -36,20 +35,11 @@ internal fun List<UIMessage>.withTodoState(todos: List<TodoItem>): List<UIMessag
     val lastUserIndex = indexOfLast { it.role == MessageRole.USER }
     if (lastUserIndex < 0) return this
 
-    // todo_update 也要算：它同样带着一份新鲜清单，而 todos 是本轮开始时的快照，
-    // 此时再贴一遍会让请求里同时出现「A 已完成」的工具结果和「A 还没做」的旧清单
-    val alreadyInContext = drop(lastUserIndex + 1).any { message ->
-        message.parts.any { part ->
-            part is UIMessagePart.Tool &&
-                (part.toolName == TODO_WRITE_TOOL_NAME || part.toolName == TODO_UPDATE_TOOL_NAME || part.toolName == "todo_append")
-        }
+    val recent = drop(lastUserIndex + 1).flatMap { it.getTools() }.lastOrNull {
+        it.toolName in setOf("todo_write", "todo_update", "todo_append", "todo_edit", "todo_reminder")
     }
-    if (alreadyInContext) return this
-
+    if (recent != null && recent.matchesPlan(planRevision(todos))) return this
     val prompt = buildTodoPrompt(todos)
-    // 这一轮已经在工具间隙注入过清单（合成的 todo_reminder 工具调用）：那一份来自会话的实时值，
-    // 而这里的 todos 是轮次开始时的快照，再贴一遍只会让同一个请求里出现两份不一样的清单
-    if (lastOrNull()?.hasTodoReminder() == true) return this
     // 最后一条已经是 user 时不要新增一条：连续两条 user 有的 provider 会合并、有的会报错，
     // 直接并进它的 parts。中途（最后一条是 assistant）才追加一条 synthetic user。
     val last = last()

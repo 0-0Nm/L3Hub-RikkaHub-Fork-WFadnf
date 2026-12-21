@@ -131,24 +131,25 @@ internal data class TodoChildProgress(val completed: Int, val total: Int) {
     val isComplete: Boolean get() = total > 0 && completed == total
 }
 
-internal fun List<TodoItem>.childProgress(parentId: String): TodoChildProgress {
-    val children = groupBy { it.parentId }
-    var total = 0
-    var done = 0
-    fun visit(id: String, depth: Int) {
-        if (depth > 7) return
-        for (row in children[id].orEmpty()) {
-            val child = row.id
-            if (child != null && child in children) visit(child, depth + 1)
-            else if (row.status != TodoStatus.CANCELLED) {
-                total++
-                if (row.status == TodoStatus.COMPLETED) done++
-            }
+internal fun List<TodoItem>.progressIndex(): Map<String, TodoChildProgress> {
+    val groups = mapNotNull { it.parentId }.associateWith { intArrayOf(0, 0) }
+    val parents = associate { it.id to it.parentId }
+    for (leaf in this) {
+        if (leaf.id in groups || leaf.status == TodoStatus.CANCELLED) continue
+        var parent = leaf.parentId
+        var depth = 0
+        while (parent != null && depth++ < 7) {
+            val stats = groups[parent] ?: break
+            stats[1]++
+            if (leaf.status == TodoStatus.COMPLETED) stats[0]++
+            parent = parents[parent]
         }
     }
-    visit(parentId, 1)
-    return TodoChildProgress(done, total)
+    return groups.mapValues { TodoChildProgress(it.value[0], it.value[1]) }
 }
+
+internal fun List<TodoItem>.childProgress(parentId: String): TodoChildProgress =
+    progressIndex()[parentId] ?: TodoChildProgress(0, 0)
 
 internal fun List<TodoItem>.addTodoChild(parentId: String, content: String): List<TodoItem> {
     val text = content.trim().take(MAX_TODO_TEXT_CHARS)
