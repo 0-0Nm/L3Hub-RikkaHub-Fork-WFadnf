@@ -82,7 +82,21 @@ class ChatVM(
     var chatListInitialized by mutableStateOf(false) // 聊天列表是否已经滚动到底部
 
     // 聊天输入状态 - 保存在 ViewModel 中避免 TransactionTooLargeException
-    val inputState = ChatInputState()
+    private val draftHandle = me.rerere.rikkahub.data.chat.ComposerDrafts.open(context, _conversationId)
+    val inputState = ChatInputState { me.rerere.rikkahub.data.chat.ComposerDrafts.prefs(context).getString(_conversationId.toString(), null) }.apply {
+        draftHandle.initial?.let { setMessageText(it) }
+    }
+    private var externalHandled = false
+    internal fun acceptExternalInput(): Boolean {
+        if (externalHandled) return false
+        externalHandled = true
+        return true
+    }
+    internal fun saveComposer() {
+        if (inputState.isEditing()) return
+        val value = inputState.textContent.text.toString()
+        if (draftHandle.save(value) && value.isNotBlank()) chatService.retainDraftEntry(_conversationId)
+    }
 
     // Shared by portrait and landscape hosts; this VM is scoped to one conversation.
     var liveGuidanceDraft by mutableStateOf("")
@@ -125,6 +139,7 @@ class ChatVM(
         // 初始化对话
         viewModelScope.launch {
             chatService.initializeConversation(_conversationId)
+            if (draftHandle.initial != null) chatService.retainDraftEntry(_conversationId)
         }
 
         // 记住对话ID, 方便下次启动恢复
@@ -132,6 +147,8 @@ class ChatVM(
     }
 
     override fun onCleared() {
+        saveComposer()
+        draftHandle.close()
         voiceSession.stop()
         super.onCleared()
         // 移除对话引用

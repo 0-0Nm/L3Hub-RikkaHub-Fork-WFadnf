@@ -9,7 +9,7 @@ import androidx.compose.runtime.setValue
 import me.rerere.ai.ui.UIMessagePart
 import kotlin.uuid.Uuid
 
-class ChatInputState {
+class ChatInputState(private val beforeEdit: (() -> String?)? = null) {
     val textContent = TextFieldState()
     var messageContent by mutableStateOf(listOf<UIMessagePart>())
     var editingMessage by mutableStateOf<Uuid?>(null)
@@ -21,7 +21,8 @@ class ChatInputState {
     private var editingAttachmentUrls: Set<String> = emptySet()
 
     fun clearInput() {
-        textContent.setTextAndPlaceCursorAtEnd("")
+        val draft = if (editingMessage != null) beforeEdit?.invoke() else null
+        textContent.setTextAndPlaceCursorAtEnd(draft.orEmpty())
         messageContent = emptyList()
         editingMessage = null
         editingReasoning = null

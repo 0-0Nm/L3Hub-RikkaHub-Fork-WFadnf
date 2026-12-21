@@ -170,6 +170,18 @@ class ConversationSession(
         expectedIncarnation = expectedIncarnation,
     )
 
+    // Keep a brand-new chat reachable in the drawer, without exposing unsent text as a message or title.
+    internal suspend fun retainDraftEntry(generation: Int) {
+        writeMutex.withLock {
+            if (!isInitialized || existsInDatabase || incarnation != generation) return@withLock
+            val current = state.value
+            if (current.parentConversationId != null || hasGenerationWork) return@withLock
+            store.write(previous = null, current = current)
+            lastWritten = current
+            existsInDatabase = true
+        }
+    }
+
     // A rejected import must not survive in memory and be saved by a later flush.
     internal suspend fun receivePlan(items: List<TodoItem>, expected: List<TodoItem> = emptyList(), persist: suspend () -> Unit) {
         writeMutex.withLock {

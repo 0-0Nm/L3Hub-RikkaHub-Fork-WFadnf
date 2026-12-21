@@ -461,6 +461,21 @@ class ChatService(
         sessionManager.acquire(conversationId)
     }
 
+    internal fun retainDraftEntry(conversationId: Uuid) {
+        val session = sessionManager.get(conversationId) ?: return
+        if (!session.isInitialized || session.existsInDatabase) return
+        val generation = session.incarnation
+        appScope.launch {
+            try {
+                if (me.rerere.rikkahub.data.chat.ComposerDrafts.has(context, conversationId)) {
+                    session.retainDraftEntry(generation)
+                }
+            } catch (e: Exception) {
+                addError(e, conversationId, "未能保存草稿入口")
+            }
+        }
+    }
+
     fun removeConversationReference(conversationId: Uuid) {
         sessionManager.release(conversationId)
     }
@@ -2805,6 +2820,7 @@ class ChatService(
             // 数据库那份不知道只在内存里出现过的附件
             previous?.let { filesManager.deleteChatFiles(it.files) }
         }
+        me.rerere.rikkahub.data.chat.ComposerDrafts.discard(context, conversationId)
         // 会话没了草稿也没用了，否则同一个 id 再打开会恢复出已经删掉的内容
         draftStore.clear(conversationId)
         // 待投递的子代理结果没有接收方了

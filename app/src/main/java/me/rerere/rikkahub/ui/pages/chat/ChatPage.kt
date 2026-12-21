@@ -115,6 +115,7 @@ import dev.chrisbanes.haze.hazeSource
 import dev.chrisbanes.haze.rememberHazeState
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -312,7 +313,18 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null) {
     val inputState = vm.inputState
 
     // 初始化输入状态（处理传入的 files 和 text 参数）
-    LaunchedEffect(files, text) {
+    DisposableEffect(vm) { onDispose { vm.saveComposer() } }
+    LaunchedEffect(vm) {
+        androidx.compose.runtime.snapshotFlow { inputState.isEditing() to inputState.textContent.text.toString() }
+            .collectLatest { (editing, value) ->
+                if (!editing) {
+                    if (value.isNotBlank()) kotlinx.coroutines.delay(250)
+                    vm.saveComposer()
+                }
+            }
+    }
+    LaunchedEffect(vm, files, text) {
+        if (!vm.acceptExternalInput()) return@LaunchedEffect
         if (files.isNotEmpty()) {
             val localFiles = filesManager.createChatFilesByContents(files)
             val contentTypes = files.mapNotNull { file ->
@@ -334,7 +346,7 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null) {
         }
         text?.base64Decode()?.let { decodedText ->
             if (decodedText.isNotEmpty()) {
-                inputState.setMessageText(decodedText)
+                if (decodedText != inputState.textContent.text.toString()) inputState.appendText(decodedText)
             }
         }
     }
@@ -579,7 +591,7 @@ private fun ChatPageContent(
 
     fun clearAcceptedComposerSnapshot(snapshot: ComposerSendSnapshot, textOnly: Boolean = false) {
         if (composerOwnerActive.value && latestInputState === inputState) {
-            inputState.clearAcceptedSnapshot(snapshot, latestConversation.id, accepted = true, textOnly = textOnly)
+            if (inputState.clearAcceptedSnapshot(snapshot, latestConversation.id, accepted = true, textOnly = textOnly)) vm.saveComposer()
         }
     }
 
@@ -1204,6 +1216,7 @@ private fun ChatPageContent(
                             vm.regenerateAtMessage(it)
                         },
                         onEdit = {
+                            vm.saveComposer()
                             inputState.editingMessage = it.id
                             inputState.setContents(it.parts)
                         },

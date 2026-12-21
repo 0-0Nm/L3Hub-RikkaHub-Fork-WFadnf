@@ -306,6 +306,7 @@ private fun ConversationItem(
                             modifier = Modifier.size(16.dp),
                         )
                     }
+                    me.rerere.rikkahub.ui.pages.chat.ComposerDraftBadge(conversation.id)
                     Text(
                         text = conversation.title.ifBlank { stringResource(R.string.history_page_new_conversation) }
                             .trim(),
