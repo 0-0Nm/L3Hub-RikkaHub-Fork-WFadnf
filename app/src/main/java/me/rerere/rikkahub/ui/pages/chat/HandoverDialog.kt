@@ -20,6 +20,8 @@ import me.rerere.rikkahub.data.ai.tools.HandoverCandidates
 @Composable
 internal fun HandoverDialog(conversation: Conversation, assistantName: String, blocked: Boolean,
     createRelay: suspend (Conversation, String, Boolean, String) -> kotlin.uuid.Uuid,
+    preparedNote: List<String>?,
+    verifyPrior: suspend (kotlin.uuid.Uuid, kotlin.uuid.Uuid) -> Boolean,
     findRelay: suspend (kotlin.uuid.Uuid) -> kotlin.uuid.Uuid?,
     onCreated: (kotlin.uuid.Uuid) -> Unit, onClose: () -> Unit) {
     val candidates by HandoverCandidates.state.collectAsState()
@@ -52,6 +54,7 @@ internal fun HandoverDialog(conversation: Conversation, assistantName: String, b
     var confirmSave by remember { mutableStateOf(false) }
     var uncertain by remember { mutableStateOf(false) }
     val receipts = remember { app.getSharedPreferences("handover-destination-v1", android.content.Context.MODE_PRIVATE) }
+    val previous = remember(key) { receipts.getString("owner:$key", null) }
     var link by remember { mutableStateOf(receipts.getString(key, null)) }
     fun sourceInfo(): String {
         if (!includeFacts) return ""
@@ -95,6 +98,13 @@ internal fun HandoverDialog(conversation: Conversation, assistantName: String, b
     var successor by remember { mutableStateOf("") }
     var touched by remember { mutableStateOf(false) }
     var savedTitle by remember { mutableStateOf("") }
+    LaunchedEffect(key) {
+        if (preparedNote != null && fields.all { it.isEmpty() }) {
+            preparedNote.forEachIndexed { i, value -> fields[i] = value }
+            tasksFrom = conversation.todos.toList()
+            notice = "本地初稿仅据清单生成，没有读取聊天正文或替换已存草稿。"
+        }
+    }
     val draftDirty = fields.toList() != savedFields || successor != savedTitle
     val factsDirty = facts.toList() != savedFacts
     fun saveDraft(exit: Boolean) {
@@ -153,7 +163,19 @@ internal fun HandoverDialog(conversation: Conversation, assistantName: String, b
                                 successor = value; touched = true
                             }
                         })
-                    if (link != null) TextButton(enabled = !busy, onClick = {
+                    if (previous != null) TextButton(enabled = !busy && !draftDirty && !factsDirty && excerpts.isEmpty(), onClick = {
+                        busy = true
+                        scope.launch {
+                            try {
+                                val prior = kotlin.uuid.Uuid.parse(previous)
+                                if (verifyPrior(prior, conversation.id)) onCreated(prior)
+                                else notice = "来源已失效或不属于当前助手。"
+                            } catch (e: CancellationException) { throw e }
+                            catch (_: Exception) { notice = "暂时无法核对来源。" }
+                            finally { busy = false }
+                        }
+                    }) { Text("回看上一段会话") }
+                    if (link != null) TextButton(enabled = !busy && !draftDirty && !factsDirty && excerpts.isEmpty(), onClick = {
                         val raw = link ?: return@TextButton
                         busy = true
                         scope.launch {

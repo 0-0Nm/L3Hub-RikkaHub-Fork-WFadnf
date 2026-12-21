@@ -100,3 +100,7 @@ internal data class SavedHandover(val values: List<String>, val ai: Boolean, val
         return this
     }
 }
+
+internal fun relayThreshold(used: Int?, limit: Int?, percent: Int): Boolean =
+    percent in setOf(70, 80, 90) && limit != null && limit > 0 && used != null && used > 0 &&
+        used.toLong() * 100 >= limit.toLong() * percent

@@ -653,6 +653,7 @@ private fun ChatPageContent(
     var previewMode by rememberSaveable { mutableStateOf(false) }
     val previewListState = rememberLazyListState()
     val selectionState = rememberChatSelectionState()
+    var preparedNote by remember(conversation.id) { mutableStateOf<List<String>?>(null) }
     var showHandover by remember(conversation.id) { mutableStateOf(false) }
     var showPlanTransfer by remember(conversation.id) { mutableStateOf(false) }
     if (showPlanTransfer) {
@@ -683,14 +684,17 @@ private fun ChatPageContent(
         HandoverDialog(conversation, assistantName = assistant.name,
             blocked = loadingJob != null || sessionActivity != null || messageQueue.items.isNotEmpty() ||
                 messageQueue.guidances.isNotEmpty() || liveGuidanceClaims != null,
+            preparedNote = preparedNote,
             createRelay = vm::createRelay,
+            verifyPrior = vm::verifyRelayPrior,
             findRelay = vm::findRelay,
             onCreated = { id ->
                 if (latestConversation.id == conversation.id) {
+                    preparedNote = null
                     showHandover = false
                     navigateToChatPage(navController, chatId = id)
                 }
-            }, onClose = { showHandover = false })
+            }, onClose = { preparedNote = null; showHandover = false })
     }
 
     val topBarMode = setting.displaySetting.chatTopBarMode
@@ -1150,10 +1154,12 @@ private fun ChatPageContent(
                 if (currentMessages.isNotEmpty()) {
                     Column(Modifier.onGloballyPositioned { inputHeight = it.size.height }) {
                         androidx.compose.runtime.key(conversation.id) {
-                            RelayStrip(conversation, blocked = loadingJob != null || sessionActivity != null ||
+                            RelayStrip(conversation, contextTokens, currentChatModel?.maxContextTokens, assistant.name,
+                                blocked = loadingJob != null || sessionActivity != null ||
                                 messageQueue.items.isNotEmpty() || messageQueue.guidances.isNotEmpty() || liveGuidanceClaims != null ||
-                                inputState.isEditing() || inputState.textContent.text.isNotEmpty() || inputState.messageContent.isNotEmpty() || showHandover ||
+                                inputState.isEditing() || inputState.textContent.text.isNotEmpty() || inputState.messageContent.isNotEmpty() || showHandover || planExpanded || showPlanTransfer ||
                                 previewMode || topBarOverlayOpen || backgroundTasks.any { it.status == me.rerere.rikkahub.service.BackgroundShellStatus.RUNNING },
+                                prepare = { preparedNote = it; showHandover = true },
                                 edit = { showHandover = true }, create = vm::createRelay,
                                 open = { id -> if (latestConversation.id == conversation.id) navigateToChatPage(navController, chatId = id) })
                         }

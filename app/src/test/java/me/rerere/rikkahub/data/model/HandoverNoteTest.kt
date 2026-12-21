@@ -4,6 +4,14 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class HandoverNoteTest {
+    @Test fun budgetReminderRequiresRealUsageAndExplicitThreshold() {
+        assertFalse(relayThreshold(null, 100, 80))
+        assertFalse(relayThreshold(100, 0, 80))
+        assertFalse(relayThreshold(100, 100, 0))
+        assertFalse(relayThreshold(799, 1000, 80))
+        assertTrue(relayThreshold(800, 1000, 80))
+        assertTrue(relayThreshold(Int.MAX_VALUE, Int.MAX_VALUE, 90))
+    }
     @Test fun oldDraftAndEditedTitleRoundTrip() {
         val json = me.rerere.rikkahub.utils.JsonInstant
         val old = json.decodeFromString<SavedHandover>(

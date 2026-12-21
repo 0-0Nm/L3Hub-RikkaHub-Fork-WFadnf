@@ -16,13 +16,35 @@ import me.rerere.rikkahub.data.ai.tools.HandoverCandidates
 import me.rerere.rikkahub.data.model.*
 
 @Composable
-internal fun RelayStrip(source: Conversation, blocked: Boolean, edit: () -> Unit,
+internal fun RelayStrip(source: Conversation, tokens: Int?, capacity: Int?, assistantName: String, blocked: Boolean, prepare: (List<String>) -> Unit, edit: () -> Unit,
     create: suspend (Conversation, String, Boolean, String) -> Uuid, open: (Uuid) -> Unit) {
     val prefs = relayPrefs(LocalContext.current)
     val mode by observeMode(prefs)
-    if (mode == 0) return
+    if (source.parentConversationId != null) return
     val candidates by HandoverCandidates.state.collectAsState()
-    val proposal = candidates[source.id] ?: return
+    val proposal = candidates[source.id]
+    if (proposal == null || mode == 0) {
+        val threshold = prefs.getInt("threshold", 0)
+        var hidden by remember(threshold) { mutableStateOf(false) }
+        if (proposal == null && !hidden && !blocked && relayThreshold(tokens, capacity, threshold)) {
+            val preview = remember(source.title, assistantName, source.todos) {
+                localHandover(source.title, assistantName, source.todos, false)
+            }
+            Surface(tonalElevation = 3.dp) {
+                Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
+                    Text("上次上下文 $tokens / $capacity · 已准备本地摘要", style = MaterialTheme.typography.bodySmall)
+                    Text(preview.first(), maxLines = 2, style = MaterialTheme.typography.bodySmall)
+                    Row {
+                        TextButton(onClick = { hidden = true }) { Text("稍后") }
+                        TextButton(onClick = {
+                            prepare(preview)
+                        }) { Text("核对本地初稿") }
+                    }
+                }
+            }
+        }
+        return
+    }
     val scope = rememberCoroutineScope()
     var carry by remember(proposal, source.todos) { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
@@ -74,7 +96,7 @@ internal fun RelayStrip(source: Conversation, blocked: Boolean, edit: () -> Unit
             }, style = MaterialTheme.typography.bodySmall)
             if (canSchedule && !manualOnly) TextButton(enabled = !busy, onClick = { proposal.appointmentCancelled = true; manualOnly = true }) { Text("取消预约，改为手动") }
             Row {
-                TextButton(onClick = { expanded = !expanded }) { Text(if (expanded) "收起" else "核对") }
+                TextButton(onClick = { proposal.appointmentCancelled = true; manualOnly = true; expanded = !expanded }) { Text(if (expanded) "收起" else "核对") }
                 TextButton(enabled = !busy, onClick = { proposal.appointmentCancelled = true; manualOnly = true; edit() }) { Text("详情") }
                 Button(enabled = ready, onClick = {
                     if (busy || uncertain || HandoverCandidates.state.value[source.id] !== proposal) return@Button
@@ -124,6 +146,7 @@ private fun observeMode(prefs: android.content.SharedPreferences): State<Int> {
 internal fun RelayOptions(close: () -> Unit) {
     val prefs = relayPrefs(LocalContext.current)
     val mode by observeMode(prefs)
+    var threshold by remember { mutableIntStateOf(prefs.getInt("threshold", 0)) }
     AlertDialog(onDismissRequest = close, title = { Text("智能会话接力") },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState())) {
@@ -131,6 +154,12 @@ internal fun RelayOptions(close: () -> Unit) {
                 listOf("仅生成初稿", "聊天内一键确认", "审批后预约创建并跳转").forEachIndexed { i, name ->
                     TextButton(onClick = { prefs.edit().putInt("mode", i).putString("ticket", Uuid.random().toString()).apply() }) {
                         Text(if (mode == i) "✓ $name" else name)
+                    }
+                }
+                Text("上次请求用量达到模型上限的以下比例时，准备本地摘要。不会中断生成或自动接力。")
+                listOf(0, 70, 80, 90).forEach { n ->
+                    TextButton(onClick = { prefs.edit().putInt("threshold", n).apply(); threshold = n }) {
+                        Text((if (threshold == n) "✓ " else "") + if (n == 0) "关闭提醒" else "$n%")
                     }
                 }
                 Text("预约仅用于已结束的事项，确认外部任务已结束后再批准。当前会话在前台、空闲且在途栏为空时，5 秒后创建并打开，不带清单、不发送。候选仅保留在内存中，约 30 分钟后失效。可随时在聊天中撤销。")
