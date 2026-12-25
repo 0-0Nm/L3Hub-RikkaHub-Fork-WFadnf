@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
@@ -59,6 +60,7 @@ import kotlin.uuid.Uuid
  * 条目渲染与扁平列表共用同一批组件，长按菜单、多选和折叠行为保持一致。
  * 文件夹段与周分组都能收起：收起状态由 [ChatDrawerVM] 持有，本组件只负责渲染与回调。
  */
+@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
 fun ColumnScope.ConversationSectionList(
     currentConversationId: Uuid,
@@ -84,25 +86,23 @@ fun ColumnScope.ConversationSectionList(
     onBindFolderWorkspace: (Uuid) -> Unit = {},
     onDeleteSelected: (List<Conversation>) -> Unit = {},
     onPinSelected: (List<Conversation>) -> Unit = {},
+    scopeReady: Boolean = true,
+    horizontalHistory: Boolean = false,
+    pinnedFolders: (@Composable () -> Unit)? = null,
 ) {
-    var hasScrolledToCurrent by remember(currentConversationId) { mutableStateOf(false) }
-    var selectionMode by remember { mutableStateOf(false) }
-    val selectedIds = remember { mutableStateListOf<Uuid>() }
+    var hasScrolledToCurrent by remember(currentConversationId, scopeKey) { mutableStateOf(false) }
+    var selectionMode by remember(scopeKey) { mutableStateOf(false) }
+    val selectedIds = remember(scopeKey) { mutableStateListOf<Uuid>() }
     fun selectedConversations(): List<Conversation> = items
         .filterIsInstance<ConversationListItem.Item>()
         .map { it.conversation }
         .filter { it.id in selectedIds }
-    val headerCount = if (header != null) 1 else 0
+    val headerCount = (if (header != null) 1 else 0) + (if (pinnedFolders != null) 1 else 0)
 
-    var lastScopeKey by remember { mutableStateOf(scopeKey) }
-    LaunchedEffect(scopeKey) {
-        if (lastScopeKey == scopeKey) return@LaunchedEffect
-        lastScopeKey = scopeKey
-        selectionMode = false
-        selectedIds.clear()
-        hasScrolledToCurrent = true
-        listState.scrollToItem(0)
-    }
+    // 首份有效快照是恢复，不是从临时的“全部”切换。纵向换助手仍按当前会话定位。
+    var hasReadyScope by remember { mutableStateOf(false) }
+    var lastReadyScope by remember { mutableStateOf<Any?>(null) }
+    var lastHorizontal by remember { mutableStateOf(false) }
 
     // 每个下标属于哪个文件夹、哪一周：文件夹头重置分段，日期头开新段，会话沿用当前段
     val metas = remember(items) {
@@ -181,13 +181,28 @@ fun ColumnScope.ConversationSectionList(
     }
 
     LaunchedEffect(
+        scopeReady,
+        scopeKey,
+        horizontalHistory,
+        listState,
+        headerCount,
         currentConversationId,
         items,
         metas,
         collapsedDates,
         collapsedFolders,
-        hasScrolledToCurrent,
     ) {
+        if (!scopeReady) return@LaunchedEffect
+        val reset = hasReadyScope && (lastHorizontal != horizontalHistory ||
+            (horizontalHistory && lastReadyScope != scopeKey))
+        lastReadyScope = scopeKey
+        lastHorizontal = horizontalHistory
+        hasReadyScope = true
+        if (reset) {
+            hasScrolledToCurrent = true
+            listState.scrollToItem(0)
+            return@LaunchedEffect
+        }
         if (hasScrolledToCurrent) return@LaunchedEffect
         val itemIndex = items.indexOfFirst {
             (it as? ConversationListItem.Item)?.conversation?.id == currentConversationId
@@ -205,9 +220,13 @@ fun ColumnScope.ConversationSectionList(
         }
 
         val currentIndex = itemIndex + headerCount
-        val isVisible = listState.layoutInfo.visibleItemsInfo.any { it.index == currentIndex }
+        val stickyHeight = if (pinnedFolders == null) 0 else
+            listState.layoutInfo.visibleItemsInfo.firstOrNull { it.key == "folder-strip" }?.size ?: 0
+        val isVisible = listState.layoutInfo.visibleItemsInfo.any {
+            it.index == currentIndex && (pinnedFolders == null || it.offset >= stickyHeight)
+        }
         if (!isVisible) {
-            listState.scrollToItem(currentIndex)
+            listState.scrollToItem(currentIndex, -stickyHeight)
         }
         hasScrolledToCurrent = true
     }
@@ -244,6 +263,13 @@ fun ColumnScope.ConversationSectionList(
                     Box(modifier = Modifier.padding(bottom = 8.dp)) {
                         header()
                     }
+                }
+            }
+
+            if (pinnedFolders != null) {
+                stickyHeader(key = "folder-strip") {
+                    Box(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceContainerLow)
+                        .padding(vertical = 4.dp)) { pinnedFolders() }
                 }
             }
 
@@ -391,6 +417,7 @@ private fun FolderSectionHeader(
                     onClick = onToggle,
                     onLongClick = { if (folderId != null) menuExpanded = true },
                 )
+                .heightIn(min = 48.dp)
                 .padding(horizontal = 8.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -518,6 +545,8 @@ internal fun DrawerFolderStrip(
                             onClick = { onSelect(tab.key) },
                             onLongClick = if (tab.id == null) null else ({ menu = true }),
                         )
+                        .heightIn(min = 48.dp)
+                        .widthIn(min = 48.dp)
                         .padding(horizontal = 12.dp, vertical = 9.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),

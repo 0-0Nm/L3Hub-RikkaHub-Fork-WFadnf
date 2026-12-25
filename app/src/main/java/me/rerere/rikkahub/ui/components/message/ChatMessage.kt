@@ -401,6 +401,7 @@ fun ChatMessage(
                             },
                         ) {
                             MessagePartsBlock(
+                                messageKey = "${node.id}:${message.id}",
                                 assistant = assistant,
                                 role = message.role,
                                 parts = message.parts,
@@ -583,6 +584,7 @@ private const val COLLAPSED_VISIBLE_STEPS = 2
 
 @Composable
 private fun MessagePartsBlock(
+    messageKey: String,
     assistant: Assistant?,
     role: MessageRole,
     model: Model?,
@@ -761,6 +763,7 @@ private fun MessagePartsBlock(
                             is ThinkingStep.ToolStep -> {
                                 key(step.tool.toolCallId.ifBlank { step.hashCode().toString() }) {
                                     ChatMessageToolStep(
+                                        messageKey = messageKey,
                                         tool = step.tool,
                                         loading = loading && !step.tool.isExecuted,
                                         assistant = assistant,

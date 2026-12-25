@@ -196,10 +196,11 @@ fun ChatDrawerContent(
     val windowHeight = LocalWindowInfo.current.containerDpSize.height
     val windowWidth = LocalWindowInfo.current.containerDpSize.width
     val drawerWidth = widthOverride ?: minOf(DRAWER_WIDTH_BASE * DRAWER_WIDTH_SCALE, windowWidth)
-    val scrollableHeader = windowHeight < (if (horizontal) 700.dp else 640.dp) ||
+    val scrollableHeader = windowHeight < (if (horizontal) 800.dp else 740.dp) ||
         LocalDensity.current.fontScale >= 1.3f
     // header 是否占掉 LazyColumn 的第 0 位，决定保存/恢复滚动位置时要不要补一位
-    val listHeaderCount = if (scrollableHeader) 1 else 0
+    val pinStrip = horizontal && scrollableHeader && windowHeight >= 360.dp
+    val listHeaderCount = if (pinStrip) 2 else if (scrollableHeader) 1 else 0
 
     val drawerSortOrder = settings.displaySetting.conversationSortOrder
     // 换排序方式时重建列表状态，回到顶部，不留在另一种排序下的位置
@@ -314,6 +315,18 @@ fun ChatDrawerContent(
     }
 
     // 抽屉顶部：更新/备份提醒、用户信息、常用入口和排序
+    val folderStrip: @Composable () -> Unit = {
+            if (horizontal && history != null) {
+                DrawerFolderStrip(
+                    history = history,
+                    selection = selectedFolder,
+                    onSelect = { savedFolder = it },
+                    onRename = renameFolder,
+                    onDelete = deleteFolder,
+                    onBindWorkspace = bindFolder,
+                )
+            }
+    }
     val drawerHeader: @Composable () -> Unit = {
         Column(
             modifier = Modifier.fillMaxWidth(),
@@ -344,6 +357,7 @@ fun ChatDrawerContent(
                         .weight(1f)
                         .padding(start = 8.dp),
                 )
+                DrawerLayoutToggle(horizontal, grid = false) { horizontal = it }
                 ConversationSortButton(
                     sortOrder = settings.displaySetting.conversationSortOrder,
                     onSortOrderChange = { sortOrder ->
@@ -358,18 +372,8 @@ fun ChatDrawerContent(
                         drawerVm.resetScrollPositions()
                     },
                 )
-                DrawerLayoutToggle(horizontal, grid = false) { horizontal = it }
             }
-            if (horizontal && history != null) {
-                DrawerFolderStrip(
-                    history = history,
-                    selection = selectedFolder,
-                    onSelect = { savedFolder = it },
-                    onRename = renameFolder,
-                    onDelete = deleteFolder,
-                    onBindWorkspace = bindFolder,
-                )
-            }
+            if (!pinStrip) folderStrip()
         }
     }
 
@@ -405,7 +409,11 @@ fun ChatDrawerContent(
                 drawerHeader()
             }
 
-            LaunchedEffect(verticalListState, listHeaderCount) {
+            // 等待本助手的快照时，空行和可滚动头不能把真实列表的位置压到 0。
+            val ready = history != null
+            val loadingListState = remember { LazyListState() }
+            LaunchedEffect(verticalListState, listHeaderCount, ready) {
+                if (!ready) return@LaunchedEffect
                 snapshotFlow {
                     verticalListState.firstVisibleItemIndex to verticalListState.firstVisibleItemScrollOffset
                 }
@@ -422,12 +430,15 @@ fun ChatDrawerContent(
                 currentConversationId = currentConversationId,
                 items = verticalItems,
                 conversationJobs = conversationJobs.keys,
-                listState = verticalListState,
+                listState = if (ready) verticalListState else loadingListState,
                 collapsedDates = collapsedDates,
                 onToggleDate = drawerVm::toggleDateCollapsed,
                 collapsedFolders = if (horizontal) emptySet() else collapsedFolders,
                 onToggleFolder = drawerVm::toggleFolderCollapsed,
                 scopeKey = settings.assistantId to filter,
+                scopeReady = ready,
+                horizontalHistory = horizontal,
+                pinnedFolders = if (pinStrip && ready) folderStrip else null,
                 header = if (scrollableHeader) drawerHeader else null,
                 modifier = Modifier
                     .fillMaxWidth()
@@ -767,36 +778,38 @@ private fun DrawerActions(navController: Navigator) {
             modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Surface(
-                onClick = { collapsed = !collapsed },
-                modifier = Modifier.weight(1f),
-                shape = MaterialTheme.shapes.medium,
-                color = Color.Transparent,
+            val shortcuts = stringResource(R.string.chat_page_shortcuts)
+            val toggle = { collapsed = !collapsed }
+            Box(
+                modifier = Modifier.weight(1f).clip(MaterialTheme.shapes.medium)
+                    .clickable(onClick = toggle).heightIn(min = 48.dp).padding(start = 8.dp),
+                contentAlignment = Alignment.CenterStart,
             ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text = stringResource(R.string.chat_page_shortcuts),
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.weight(1f),
-                    )
-                    Icon(
-                        imageVector = if (collapsed) HugeIcons.ArrowDown01 else HugeIcons.ArrowUp01,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp),
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
+                Text(
+                    text = shortcuts,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
             if (grid) {
-                Box(Modifier.size(36.dp).clip(CircleShape).clickable(onClick = search), Alignment.Center) {
+                Box(Modifier.size(48.dp).clip(CircleShape).clickable(onClick = search), Alignment.Center) {
                     Icon(HugeIcons.Search01, stringResource(R.string.chat_page_search_chats), Modifier.size(18.dp))
                 }
             }
             DrawerLayoutToggle(grid, grid = true) { grid = it }
+            Box(
+                Modifier.size(48.dp).clip(CircleShape).toggleable(!collapsed) { collapsed = !it },
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = if (collapsed) HugeIcons.ArrowDown01 else HugeIcons.ArrowUp01,
+                    contentDescription = shortcuts,
+                    modifier = Modifier.size(18.dp),
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
         }
         AnimatedVisibility(visible = !collapsed) {
             if (grid) {
@@ -864,8 +877,8 @@ private fun DrawerLayoutToggle(active: Boolean, grid: Boolean, onChange: (Boolea
     }
     Tooltip(tooltip = { Text(label) }) {
         Canvas(
-            modifier = Modifier.size(36.dp).clip(CircleShape)
-                .toggleable(active, onValueChange = onChange).padding(9.dp),
+            modifier = Modifier.size(48.dp).clip(CircleShape)
+                .toggleable(active, onValueChange = onChange).padding(15.dp),
             contentDescription = label,
         ) {
             val u = size.width / 18f
@@ -898,7 +911,7 @@ private fun DrawerEntry(
         shape = MaterialTheme.shapes.medium,
         color = glassColor(MaterialTheme.colorScheme.surfaceContainerLow),
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
+        Row(modifier = Modifier.heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
             Row(
                 modifier = Modifier
                     .weight(1f)
@@ -919,11 +932,9 @@ private fun DrawerEntry(
                 )
             }
             if (trailingIcon != null) {
-                // 不用 IconButton，它的 48dp 最小尺寸会把这一行撑得比其他行高
                 Box(
                     modifier = Modifier
-                        .padding(end = 4.dp)
-                        .size(32.dp)
+                        .size(48.dp)
                         .clip(CircleShape)
                         .clickable(onClick = onTrailingClick),
                     contentAlignment = Alignment.Center,
@@ -1087,6 +1098,7 @@ private fun ConversationSortButton(
     Box {
         Surface(
             onClick = { menuExpanded = true },
+            modifier = Modifier.size(48.dp),
             shape = CircleShape,
             color = glassColor(MaterialTheme.colorScheme.surfaceContainerLow),
         ) {
@@ -1096,9 +1108,7 @@ private fun ConversationSortButton(
                 Icon(
                     imageVector = HugeIcons.Sorting01,
                     contentDescription = stringResource(R.string.chat_page_sort_conversations),
-                    modifier = Modifier
-                        .padding(8.dp)
-                        .size(16.dp),
+                    modifier = Modifier.padding(15.dp).size(18.dp),
                 )
             }
         }

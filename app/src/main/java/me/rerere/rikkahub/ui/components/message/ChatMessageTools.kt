@@ -32,18 +32,24 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
@@ -213,6 +219,7 @@ fun ChainOfThoughtScope.TodoReminderToolStep(text: String) {
 
 @Composable
 fun ChainOfThoughtScope.ChatMessageToolStep(
+    messageKey: String,
     tool: UIMessagePart.Tool,
     loading: Boolean = false,
     assistant: Assistant? = null,
@@ -232,7 +239,10 @@ fun ChainOfThoughtScope.ChatMessageToolStep(
 
     // ask_user 是交互式问答流程, 不走注册式渲染框架
     if (tool.toolName == ASK_USER_TOOL_NAME) {
-        AskUserToolStep(tool = tool, loading = loading, onToolAnswer = onToolAnswer)
+        val focus = LocalAskFocus409.current
+        key(focus?.conversationId, messageKey, tool.toolCallId, tool.isPending) {
+            AskUserToolStep(tool, loading, onToolAnswer, onToolApproval, focus, messageKey)
+        }
         return
     }
 
@@ -443,12 +453,52 @@ private fun rememberToolDuration(tool: UIMessagePart.Tool, loading: Boolean): Du
     }
 }
 
+internal data class AskFocus409(
+    val conversationId: String,
+    val callId: String,
+    val showChat: Boolean,
+    val toggle: () -> Unit,
+)
+
+internal val LocalAskFocus409 = staticCompositionLocalOf<AskFocus409?> { null }
+
+private data class AskCall409(val conversationId: String, val messageKey: String, val callId: String)
+private data class AskAnswer409(
+    val field: TextFieldValue = TextFieldValue(),
+    val selected: Set<String> = emptySet(),
+)
+
+// UI thread only. Cache edited calls, never callbacks, windows or saveable state.
+// Eviction and process death discard drafts. Never share a fallback conversation ID.
+private object AskDrafts409 {
+    private val calls = LinkedHashMap<AskCall409, Map<AskUserQuestion, AskAnswer409>>()
+
+    fun restore(id: AskCall409?) = id?.let { calls[it] }.orEmpty()
+
+    fun save(id: AskCall409?, answers: Map<AskUserQuestion, AskAnswer409>) {
+        if (id == null) return
+        calls.remove(id)
+        calls[id] = answers.mapValues { (_, answer) ->
+            // Keep selection, but never resume another IME session's composing range.
+            answer.copy(field = TextFieldValue(answer.field.text, answer.field.selection))
+        }
+        while (calls.size > 24) calls.remove(calls.keys.first())
+    }
+
+    fun forget(id: AskCall409?) {
+        if (id != null) calls.remove(id)
+    }
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ChainOfThoughtScope.AskUserToolStep(
     tool: UIMessagePart.Tool,
     loading: Boolean,
     onToolAnswer: ((toolCallId: String, answer: String) -> Unit)?,
+    onToolApproval: ((String, Boolean, String) -> Unit)?,
+    focus: AskFocus409?,
+    messageKey: String,
 ) {
     val isPending = tool.isPending
     val isAnswered = tool.approvalState is ToolApprovalState.Answered
@@ -469,10 +519,31 @@ private fun ChainOfThoughtScope.AskUserToolStep(
         }.getOrElse { emptyList() }
     }
 
-    // Track answers for text/single questions
-    val answers = remember { mutableStateMapOf<String, String>() }
-    // Track selected options for multi questions
-    val multiAnswers = remember { mutableStateMapOf<String, Set<String>>() }
+    val call = focus?.conversationId?.takeIf { it.isNotBlank() && tool.toolCallId.isNotBlank() }
+        ?.let { AskCall409(it, messageKey, tool.toolCallId) }
+    val matchingFocus = focus?.takeIf { call != null && it.callId == tool.toolCallId }
+    val validIds = questions.isNotEmpty() && questions.all { it.id.isNotBlank() } &&
+        questions.distinctBy { it.id }.size == questions.size
+    var answers by remember(call, questions, isPending) {
+        mutableStateOf(AskDrafts409.restore(call).filterKeys { isPending && it in questions })
+    }
+    fun update(q: AskUserQuestion, answer: AskAnswer409) {
+        answers = answers + (q to answer)
+        AskDrafts409.save(call, answers)
+    }
+    if (isAnswered || tool.isExecuted || tool.approvalState is ToolApprovalState.Denied) {
+        LaunchedEffect(call) { AskDrafts409.forget(call) }
+    }
+    var confirmCancel by remember(call) { mutableStateOf(false) }
+    if (confirmCancel && isPending && onToolApproval != null) {
+        ToolDenyReasonDialog(
+            onDismiss = { confirmCancel = false },
+            onConfirm = { reason ->
+                confirmCancel = false
+                onToolApproval(tool.toolCallId, false, reason)
+            },
+        )
+    }
 
     val firstQuestion = questions.firstOrNull()?.question ?: "..."
 
@@ -511,7 +582,8 @@ private fun ChainOfThoughtScope.AskUserToolStep(
                 verticalArrangement = Arrangement.spacedBy(12.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
-                questions.forEach { q ->
+                questions.forEachIndexed { index, q ->
+                    val answer = answers[q] ?: AskAnswer409()
                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Text(
                             text = q.question,
@@ -519,29 +591,31 @@ private fun ChainOfThoughtScope.AskUserToolStep(
                             color = MaterialTheme.colorScheme.onSurface,
                         )
 
-                        if (isPending && onToolAnswer != null) {
+                        if (isPending && onToolAnswer != null && validIds) {
                             if (q.options.isNotEmpty()) {
                                 FlowRow(
                                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                                     verticalArrangement = Arrangement.spacedBy(4.dp),
                                 ) {
                                     q.options.forEach { option ->
-                                        val selectedOptions = multiAnswers[q.id] ?: emptySet()
+                                        val selectedOptions = answer.selected
                                         FilterChip(
                                             selected = if (q.selectionType == "multi") {
                                                 option in selectedOptions
                                             } else {
-                                                answers[q.id] == option
+                                                answer.field.text == option
                                             },
                                             onClick = {
+                                                val current = answers[q] ?: AskAnswer409()
                                                 if (q.selectionType == "multi") {
-                                                    multiAnswers[q.id] = if (option in selectedOptions) {
-                                                        selectedOptions - option
-                                                    } else {
-                                                        selectedOptions + option
-                                                    }
+                                                    val options = current.selected
+                                                    update(q, current.copy(selected =
+                                                        if (option in options) options - option else options + option
+                                                    ))
                                                 } else {
-                                                    answers[q.id] = option
+                                                    update(q, current.copy(field = TextFieldValue(
+                                                        option, TextRange(option.length)
+                                                    )))
                                                 }
                                             },
                                             label = {
@@ -555,11 +629,15 @@ private fun ChainOfThoughtScope.AskUserToolStep(
                                 }
                             }
 
-                            AskUserAnswerField(
-                                question = q.question,
-                                value = answers[q.id].orEmpty(),
-                                onValueChange = { answers[q.id] = it },
-                            )
+                            key(index, q) {
+                                AskUserAnswerField(
+                                    question = q.question,
+                                    value = answer.field,
+                                    onValueChange = { field ->
+                                        update(q, (answers[q] ?: AskAnswer409()).copy(field = field))
+                                    },
+                                )
+                            }
                         } else if (isAnswered) {
                             // Show the user's answer
                             val answeredState = tool.approvalState as ToolApprovalState.Answered
@@ -578,43 +656,58 @@ private fun ChainOfThoughtScope.AskUserToolStep(
                     }
                 }
 
-                // Submit button
                 if (isPending && onToolAnswer != null) {
-                    FilledTonalButton(
-                        onClick = {
-                            val answerPayload = buildJsonObject {
-                                put("answers", buildJsonObject {
-                                    questions.forEach { q ->
-                                        when (q.selectionType) {
-                                            "multi" -> put(q.id, JsonPrimitive(
-                                                (multiAnswers[q.id].orEmpty().toList() +
-                                                    listOfNotNull(answers[q.id]?.takeIf { it.isNotBlank() }))
-                                                    .joinToString(", ")
-                                            ))
-                                            else -> put(q.id, JsonPrimitive(answers[q.id] ?: ""))
-                                        }
-                                    }
-                                })
-                            }
-                            onToolAnswer(tool.toolCallId, answerPayload.toString())
-                        },
-                        enabled = questions.all { q ->
-                            when (q.selectionType) {
-                                "multi" -> !multiAnswers[q.id].isNullOrEmpty() || !answers[q.id].isNullOrBlank()
-                                else -> !answers[q.id].isNullOrBlank()
-                            }
-                        },
-                        modifier = Modifier.align(Alignment.End),
+                    if (!validIds) {
+                        Text("问题 ID 缺失或重复，请取消后重试", color = MaterialTheme.colorScheme.error)
+                    }
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.End),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
-                        Icon(
-                            imageVector = HugeIcons.Tick01,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Text(
-                            text = stringResource(R.string.chat_message_tool_submit),
-                            modifier = Modifier.padding(start = 4.dp),
-                        )
+                        if (onToolApproval != null) {
+                            TextButton(onClick = { confirmCancel = true }) {
+                                Text(stringResource(R.string.cancel))
+                            }
+                        }
+                        if (matchingFocus != null) {
+                            TextButton(onClick = matchingFocus.toggle) {
+                                Text(if (matchingFocus.showChat) "收起" else "聊天")
+                            }
+                        }
+                        FilledTonalButton(
+                            onClick = {
+                                val answerPayload = buildJsonObject {
+                                    put("answers", buildJsonObject {
+                                        questions.forEach { q ->
+                                            when (q.selectionType) {
+                                                "multi" -> put(q.id, JsonPrimitive(
+                                                    (answers[q]?.selected.orEmpty().toList() +
+                                                        listOfNotNull(answers[q]?.field?.text?.takeIf { it.isNotBlank() }))
+                                                        .joinToString(", ")
+                                                ))
+                                                else -> put(q.id, JsonPrimitive(answers[q]?.field?.text.orEmpty()))
+                                            }
+                                        }
+                                    })
+                                }
+                                onToolAnswer(tool.toolCallId, answerPayload.toString())
+                            },
+                            enabled = validIds && questions.all { q ->
+                                !answers[q]?.field?.text.isNullOrBlank() ||
+                                    (q.selectionType == "multi" && !answers[q]?.selected.isNullOrEmpty())
+                            },
+                        ) {
+                            Icon(
+                                imageVector = HugeIcons.Tick01,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = stringResource(R.string.chat_message_tool_submit),
+                                modifier = Modifier.padding(start = 4.dp),
+                            )
+                        }
                     }
                 }
             }
@@ -625,15 +718,15 @@ private fun ChainOfThoughtScope.AskUserToolStep(
 @Composable
 private fun AskUserAnswerField(
     question: String,
-    value: String,
-    onValueChange: (String) -> Unit,
+    value: TextFieldValue,
+    onValueChange: (TextFieldValue) -> Unit,
 ) {
     var fullscreen by remember(question) { mutableStateOf(false) }
     val focusManager = LocalFocusManager.current
     Column(modifier = Modifier.fillMaxWidth()) {
         OutlinedTextField(
             value = value,
-            onValueChange = onValueChange,
+            onValueChange = { if (!fullscreen) onValueChange(it) },
             modifier = Modifier.fillMaxWidth(),
             textStyle = MaterialTheme.typography.bodyMedium,
             minLines = 4,
@@ -641,8 +734,9 @@ private fun AskUserAnswerField(
         )
         TextButton(
             onClick = {
-                focusManager.clearFocus()
                 fullscreen = true
+                onValueChange(value.copy(composition = null))
+                focusManager.clearFocus()
             },
             modifier = Modifier.align(Alignment.End),
         ) {
@@ -651,8 +745,12 @@ private fun AskUserAnswerField(
     }
 
     if (fullscreen) {
+        val closeEditor = {
+            fullscreen = false
+            onValueChange(value.copy(composition = null))
+        }
         Dialog(
-            onDismissRequest = { fullscreen = false },
+            onDismissRequest = closeEditor,
             properties = DialogProperties(
                 usePlatformDefaultWidth = false,
                 decorFitsSystemWindows = false,
@@ -672,14 +770,17 @@ private fun AskUserAnswerField(
                                 modifier = Modifier.weight(1f).heightIn(max = questionLimit)
                                     .verticalScroll(rememberScrollState()),
                             )
-                            TextButton(onClick = { fullscreen = false }) {
+                            TextButton(onClick = closeEditor) {
                                 Text(stringResource(R.string.chat_message_collapse_content))
                             }
                         }
+                        val editorFocus = remember { FocusRequester() }
+                        LaunchedEffect(editorFocus) { editorFocus.requestFocus() }
                         OutlinedTextField(
                             value = value,
-                            onValueChange = onValueChange,
-                            modifier = Modifier.padding(top = 8.dp).fillMaxWidth().weight(1f),
+                            onValueChange = { if (fullscreen) onValueChange(it) },
+                            modifier = Modifier.padding(top = 8.dp).fillMaxWidth().weight(1f)
+                                .focusRequester(editorFocus),
                             textStyle = MaterialTheme.typography.bodyLarge,
                             singleLine = false,
                         )

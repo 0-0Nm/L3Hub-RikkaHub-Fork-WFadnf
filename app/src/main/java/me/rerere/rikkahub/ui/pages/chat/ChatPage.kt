@@ -183,6 +183,9 @@ import me.rerere.rikkahub.ui.components.ai.rememberModelListState
 import me.rerere.rikkahub.ui.components.message.ConversationUsageDetails
 import me.rerere.rikkahub.ui.components.message.tools.LocalToolDetailHost
 import me.rerere.rikkahub.ui.components.message.tools.ToolDetailHostState
+import me.rerere.rikkahub.ui.components.message.AskFocus409
+import me.rerere.rikkahub.ui.components.message.LocalAskFocus409
+import me.rerere.rikkahub.ui.context.LocalASRState
 import me.rerere.rikkahub.ui.components.message.EditedFilesList
 import me.rerere.rikkahub.ui.components.message.LocalTurnChangesInSidePanel
 import me.rerere.rikkahub.ui.components.message.LocalConversationStatusInSidePanel
@@ -833,6 +836,28 @@ private fun ChatPageContent(
     val lastAssistantMessage = remember(currentMessages) {
         currentMessages.lastOrNull { it.role == MessageRole.ASSISTANT }
     }
+    // Only the active assistant turn owns the composer. Old branch cards must not hide it.
+    val askCall = remember(lastAssistantMessage) { activeAskCall(lastAssistantMessage) }
+    val voice409 by vm.voiceSession.state.collectAsStateWithLifecycle()
+    val asr409 by LocalASRState.current.state.collectAsStateWithLifecycle()
+    val focusAllowed = askCall != null && !inputState.isEditing() &&
+        voice409.phase == VoicePhase.Off && !asr409.isRecording
+    var showComposer by remember(conversation.id, lastAssistantMessage?.id, askCall) { mutableStateOf(false) }
+    val compactAsk = focusAllowed && !showComposer && !previewMode
+    val askUi = remember(conversation.id, lastAssistantMessage?.id, askCall, focusAllowed, showComposer) {
+        AskFocus409(conversation.id.toString(), if (focusAllowed) askCall.orEmpty() else "", showComposer) {
+            showComposer = !showComposer
+        }
+    }
+    val askFocusManager = LocalFocusManager.current
+    val askKeyboard = LocalSoftwareKeyboardController.current
+    LaunchedEffect(compactAsk, previewMode) {
+        if (compactAsk || previewMode) {
+            if (compactAsk) vm.saveComposer()
+            askFocusManager.clearFocus(force = true)
+            askKeyboard?.hide()
+        }
+    }
     val turnEditedFiles = remember(lastAssistantMessage) {
         lastAssistantMessage?.let { editedFilesIn(it.parts) }.orEmpty()
     }
@@ -958,7 +983,7 @@ private fun ChatPageContent(
     val attachPlan = !threePane && !showDetails && !previewMode
     var inputHeight by remember(conversation.id) { mutableIntStateOf(0) }
     LaunchedEffect(attachPlan) { if (!attachPlan) planExpanded = false }
-    val bottomClearance = with(LocalDensity.current) { if (currentMessages.isEmpty()) 0.dp else inputHeight.toDp() }
+    val bottomClearance = with(LocalDensity.current) { if (currentMessages.isEmpty() || previewMode) 0.dp else inputHeight.toDp() }
     @Composable fun PlanLayer(width: Dp, height: Dp, placement: Modifier) {
         CurrentPlanOverlay(
             todos = conversation.todos, assistant = assistant,
@@ -1090,6 +1115,7 @@ private fun ChatPageContent(
         )
         // 横屏三栏：本轮改动那一行收进右栏，消息下面不再重复
         CompositionLocalProvider(
+            LocalAskFocus409 provides askUi,
             LocalTurnChangesInSidePanel provides threePane,
             // 横屏时清单与引导收进右栏，输入区不再重复渲染
             LocalConversationStatusInSidePanel provides threePane,
@@ -1151,10 +1177,10 @@ private fun ChatPageContent(
                     )
             },
             bottomBar = {
-                if (currentMessages.isNotEmpty()) {
+                if (!previewMode && currentMessages.isNotEmpty()) {
                     Column(Modifier.onGloballyPositioned { inputHeight = it.size.height }) {
                         androidx.compose.runtime.key(conversation.id) {
-                            RelayStrip(conversation, contextTokens, currentChatModel?.maxContextTokens, assistant.name,
+                            if (!compactAsk) RelayStrip(conversation, contextTokens, currentChatModel?.maxContextTokens, assistant.name,
                                 blocked = loadingJob != null || sessionActivity != null ||
                                 messageQueue.items.isNotEmpty() || messageQueue.guidances.isNotEmpty() || liveGuidanceClaims != null ||
                                 inputState.isEditing() || inputState.textContent.text.isNotEmpty() || inputState.messageContent.isNotEmpty() || showHandover || planExpanded || showPlanTransfer ||
@@ -1163,7 +1189,18 @@ private fun ChatPageContent(
                                 edit = { showHandover = true }, create = vm::createRelay,
                                 open = { id -> if (latestConversation.id == conversation.id) navigateToChatPage(navController, chatId = id) })
                         }
-                        ChatInputContent(todos = emptyList())
+                        if (compactAsk) {
+                            // Fallback if the question is collapsed or scrolled away.
+                            Row(Modifier.fillMaxWidth().navigationBarsPadding().imePadding(),
+                                verticalAlignment = Alignment.CenterVertically) {
+                                TextButton(onClick = { showComposer = true }) { Text("展开聊天") }
+                                if (loadingJob != null) {
+                                    TextButton(onClick = { vm.stopGeneration() }) { Text("停止生成") }
+                                }
+                            }
+                        } else {
+                            ChatInputContent(todos = emptyList())
+                        }
                     }
                 }
             },
