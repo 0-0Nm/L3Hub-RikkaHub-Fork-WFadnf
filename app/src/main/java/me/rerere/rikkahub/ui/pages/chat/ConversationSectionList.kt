@@ -2,6 +2,8 @@ package me.rerere.rikkahub.ui.pages.chat
 
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -268,8 +270,7 @@ fun ColumnScope.ConversationSectionList(
 
             if (pinnedFolders != null) {
                 stickyHeader(key = "folder-strip") {
-                    Box(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceContainerLow)
-                        .padding(vertical = 4.dp)) { pinnedFolders() }
+                    Box(Modifier.fillMaxWidth().padding(vertical = 4.dp)) { pinnedFolders() }
                 }
             }
 
@@ -308,7 +309,19 @@ fun ColumnScope.ConversationSectionList(
                 }
 
                 CollapsibleSectionItem(visible = visible) {
-                    Box(modifier = Modifier.padding(bottom = 8.dp)) {
+                    // Clip the scrolling row, not the translucent folder strip or its menus.
+                    val row = if (pinnedFolders == null) Modifier else Modifier.drawWithContent {
+                        val layout = listState.layoutInfo.visibleItemsInfo
+                        val strip = layout.firstOrNull { it.key == "folder-strip" }
+                        val itemTop = layout.firstOrNull { it.key == meta?.key }?.offset
+                        if (strip == null || itemTop == null || itemTop >= strip.offset + strip.size) {
+                            drawContent()
+                        } else {
+                            val cut = (strip.offset + strip.size - itemTop).toFloat()
+                            if (cut < size.height) clipRect(top = cut) { this@drawWithContent.drawContent() }
+                        }
+                    }
+                    Box(modifier = row.padding(bottom = 8.dp)) {
                         when (item) {
                             is ConversationListItem.FolderHeader -> {
                                 FolderSectionHeader(

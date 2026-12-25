@@ -40,6 +40,9 @@ import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
@@ -457,6 +460,7 @@ internal data class AskFocus409(
     val conversationId: String,
     val callId: String,
     val showChat: Boolean,
+    val inlineVisible: androidx.compose.runtime.MutableState<Boolean>,
     val toggle: () -> Unit,
 )
 
@@ -671,8 +675,17 @@ private fun ChainOfThoughtScope.AskUserToolStep(
                             }
                         }
                         if (matchingFocus != null) {
-                            TextButton(onClick = matchingFocus.toggle) {
-                                Text(if (matchingFocus.showChat) "收起" else "聊天")
+                            val visible = matchingFocus.inlineVisible
+                            DisposableEffect(visible) {
+                                onDispose { visible.value = false }
+                            }
+                            androidx.compose.foundation.layout.Box(Modifier.onGloballyPositioned { coords ->
+                                val bounds = coords.boundsInWindow()
+                                visible.value = bounds.width > 0f && bounds.height >= coords.size.height * 0.5f
+                            }) {
+                                TextButton(onClick = matchingFocus.toggle) {
+                                    Text(if (matchingFocus.showChat) "收起" else "聊天")
+                                }
                             }
                         }
                         FilledTonalButton(

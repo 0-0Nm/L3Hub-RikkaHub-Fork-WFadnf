@@ -844,8 +844,11 @@ private fun ChatPageContent(
         voice409.phase == VoicePhase.Off && !asr409.isRecording
     var showComposer by remember(conversation.id, lastAssistantMessage?.id, askCall) { mutableStateOf(false) }
     val compactAsk = focusAllowed && !showComposer && !previewMode
+    val inlineVisible = remember(conversation.id, lastAssistantMessage?.id, askCall, focusAllowed) {
+        mutableStateOf(false)
+    }
     val askUi = remember(conversation.id, lastAssistantMessage?.id, askCall, focusAllowed, showComposer) {
-        AskFocus409(conversation.id.toString(), if (focusAllowed) askCall.orEmpty() else "", showComposer) {
+        AskFocus409(conversation.id.toString(), if (focusAllowed) askCall.orEmpty() else "", showComposer, inlineVisible) {
             showComposer = !showComposer
         }
     }
@@ -1190,10 +1193,7 @@ private fun ChatPageContent(
                                 open = { id -> if (latestConversation.id == conversation.id) navigateToChatPage(navController, chatId = id) })
                         }
                         if (compactAsk) {
-                            // Fallback if the question is collapsed or scrolled away.
-                            Row(Modifier.fillMaxWidth().navigationBarsPadding().imePadding(),
-                                verticalAlignment = Alignment.CenterVertically) {
-                                TextButton(onClick = { showComposer = true }) { Text("展开聊天") }
+                            Box(Modifier.fillMaxWidth().navigationBarsPadding().imePadding()) {
                                 if (loadingJob != null) {
                                     TextButton(onClick = { vm.stopGeneration() }) { Text("停止生成") }
                                 }
@@ -1380,6 +1380,14 @@ private fun ChatPageContent(
                         onCollapse = { showDetails = false },
                         modifier = Modifier.padding(top = 4.dp, bottom = 6.dp),
                     )
+                }
+            }
+        }
+        // Overlay: changing visibility must not change the viewport and trigger a layout loop.
+        if (compactAsk && !inlineVisible.value) {
+            Box(Modifier.align(Alignment.BottomEnd).navigationBarsPadding().imePadding().padding(8.dp)) {
+                androidx.compose.material3.FilledTonalButton(onClick = { showComposer = true }) {
+                    Text("展开聊天")
                 }
             }
         }

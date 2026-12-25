@@ -3,11 +3,8 @@ package me.rerere.rikkahub.ui.pages.chat
 import androidx.activity.ComponentActivity
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.selection.toggleable
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.platform.LocalDensity
 import me.rerere.rikkahub.ui.hooks.rememberSharedPreferenceString
 import androidx.compose.foundation.layout.Arrangement
@@ -75,6 +72,8 @@ import me.rerere.hugeicons.stroke.ArrowDown01
 import me.rerere.hugeicons.stroke.ArrowUp01
 import me.rerere.hugeicons.stroke.ChartColumn
 import me.rerere.hugeicons.stroke.Folder01
+import me.rerere.hugeicons.stroke.GridView
+import me.rerere.hugeicons.stroke.LeftToRightListBullet
 import me.rerere.hugeicons.stroke.Image02
 import me.rerere.hugeicons.stroke.ImageToVideo
 import me.rerere.hugeicons.stroke.InLove
@@ -867,30 +866,25 @@ private fun DrawerShortcutGrid(entries: List<DrawerShortcut>) {
 
 @Composable
 private fun DrawerLayoutToggle(active: Boolean, grid: Boolean, onChange: (Boolean) -> Unit) {
-    val tint = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
     val zh = LocalContext.current.resources.configuration.locales[0].language == "zh"
     val label = when {
-        grid && zh -> "快捷入口网格布局"
-        grid -> "Shortcut grid"
-        zh -> "横向文件夹栏"
-        else -> "Horizontal folder bar"
+        grid && active -> if (zh) "切换为快捷入口列表" else "Show shortcut list"
+        grid -> if (zh) "切换为快捷入口网格" else "Show shortcut grid"
+        active -> if (zh) "切换为纵向文件夹" else "Show vertical folders"
+        else -> if (zh) "切换为横向文件夹" else "Show horizontal folders"
     }
     Tooltip(tooltip = { Text(label) }) {
-        Canvas(
+        Icon(
+            imageVector = when {
+                active -> HugeIcons.LeftToRightListBullet
+                grid -> HugeIcons.GridView
+                else -> HugeIcons.Folder01
+            },
+            contentDescription = label,
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.size(48.dp).clip(CircleShape)
                 .toggleable(active, onValueChange = onChange).padding(15.dp),
-            contentDescription = label,
-        ) {
-            val u = size.width / 18f
-            if (active) {
-                repeat(3) { drawRect(tint, Offset(u, (2 + it * 6) * u), Size(16 * u, 2 * u)) }
-            } else if (grid) {
-                repeat(4) { drawRect(tint, Offset((it % 2) * 10 * u, (it / 2) * 10 * u), Size(8 * u, 8 * u)) }
-            } else {
-                repeat(3) { drawRect(tint, Offset(it * 6 * u, u), Size(5 * u, 5 * u)) }
-                repeat(2) { drawRect(tint, Offset(0f, (9 + it * 5) * u), Size(17 * u, 2 * u)) }
-            }
-        }
+        )
     }
 }
 
