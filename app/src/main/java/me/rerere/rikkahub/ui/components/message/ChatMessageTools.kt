@@ -3,17 +3,24 @@ package me.rerere.rikkahub.ui.components.message
 import android.content.res.Configuration
 
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LocalContentColor
@@ -21,6 +28,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SheetValue
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
@@ -33,10 +41,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import kotlinx.coroutines.delay
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -544,14 +555,10 @@ private fun ChainOfThoughtScope.AskUserToolStep(
                                 }
                             }
 
-                            OutlinedTextField(
-                                value = answers[q.id] ?: "",
+                            AskUserAnswerField(
+                                question = q.question,
+                                value = answers[q.id].orEmpty(),
                                 onValueChange = { answers[q.id] = it },
-                                modifier = Modifier.fillMaxWidth(),
-                                textStyle = MaterialTheme.typography.bodySmall,
-                                singleLine = false,
-                                minLines = 1,
-                                maxLines = 3,
                             )
                         } else if (isAnswered) {
                             // Show the user's answer
@@ -613,6 +620,74 @@ private fun ChainOfThoughtScope.AskUserToolStep(
             }
         },
     )
+}
+
+@Composable
+private fun AskUserAnswerField(
+    question: String,
+    value: String,
+    onValueChange: (String) -> Unit,
+) {
+    var fullscreen by remember(question) { mutableStateOf(false) }
+    val focusManager = LocalFocusManager.current
+    Column(modifier = Modifier.fillMaxWidth()) {
+        OutlinedTextField(
+            value = value,
+            onValueChange = onValueChange,
+            modifier = Modifier.fillMaxWidth(),
+            textStyle = MaterialTheme.typography.bodyMedium,
+            minLines = 4,
+            maxLines = 10,
+        )
+        TextButton(
+            onClick = {
+                focusManager.clearFocus()
+                fullscreen = true
+            },
+            modifier = Modifier.align(Alignment.End),
+        ) {
+            Text(stringResource(R.string.text_area_fullscreen_edit))
+        }
+    }
+
+    if (fullscreen) {
+        Dialog(
+            onDismissRequest = { fullscreen = false },
+            properties = DialogProperties(
+                usePlatformDefaultWidth = false,
+                decorFitsSystemWindows = false,
+            ),
+        ) {
+            Surface(modifier = Modifier.fillMaxSize()) {
+                BoxWithConstraints(
+                    modifier = Modifier.fillMaxSize().safeDrawingPadding().imePadding()
+                        .padding(horizontal = 16.dp, vertical = 8.dp),
+                ) {
+                    val questionLimit = maxHeight * 0.35f
+                    Column(modifier = Modifier.fillMaxSize()) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                text = question,
+                                style = MaterialTheme.typography.titleSmall,
+                                modifier = Modifier.weight(1f).heightIn(max = questionLimit)
+                                    .verticalScroll(rememberScrollState()),
+                            )
+                            TextButton(onClick = { fullscreen = false }) {
+                                Text(stringResource(R.string.chat_message_collapse_content))
+                            }
+                        }
+                        OutlinedTextField(
+                            value = value,
+                            onValueChange = onValueChange,
+                            modifier = Modifier.padding(top = 8.dp).fillMaxWidth().weight(1f),
+                            textStyle = MaterialTheme.typography.bodyLarge,
+                            singleLine = false,
+                        )
+                    }
+                }
+            }
+        }
+    }
 }
 
 private data class AskUserQuestion(

@@ -1,6 +1,12 @@
 package me.rerere.rikkahub.ui.pages.chat
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -49,7 +55,7 @@ import kotlin.uuid.Uuid
 /**
  * 竖向排序下的侧边栏列表：文件夹段 → 置顶 / 日期分组 → 会话。
  *
- * 纵向分段不参与分页，数据由 [ChatDrawerVM.verticalItems] 归好堆后整份传进来；
+ * 纵向分段不参与分页，数据由 [ChatDrawerVM.buildVerticalItems] 归好堆后整份传进来；
  * 条目渲染与扁平列表共用同一批组件，长按菜单、多选和折叠行为保持一致。
  * 文件夹段与周分组都能收起：收起状态由 [ChatDrawerVM] 持有，本组件只负责渲染与回调。
  */
@@ -95,6 +101,7 @@ fun ColumnScope.ConversationSectionList(
         selectionMode = false
         selectedIds.clear()
         hasScrolledToCurrent = true
+        listState.scrollToItem(0)
     }
 
     // 每个下标属于哪个文件夹、哪一周：文件夹头重置分段，日期头开新段，会话沿用当前段
@@ -417,35 +424,110 @@ private fun FolderSectionHeader(
                 tint = MaterialTheme.colorScheme.primary,
             )
         }
-        if (folderId != null) {
-            DropdownMenu(
-                expanded = menuExpanded,
-                onDismissRequest = { menuExpanded = false },
-            ) {
-                DropdownMenuItem(
-                    text = { Text(stringResource(R.string.chat_page_rename)) },
-                    leadingIcon = { Icon(HugeIcons.PencilEdit01, null) },
-                    onClick = {
-                        menuExpanded = false
-                        onRename(folderId)
-                    },
-                )
-                DropdownMenuItem(
-                    text = { Text(stringResource(R.string.chat_page_folder_bind_workspace)) },
-                    leadingIcon = { Icon(HugeIcons.Codesandbox, null) },
-                    onClick = {
-                        menuExpanded = false
-                        onBindWorkspace(folderId)
-                    },
-                )
-                DropdownMenuItem(
-                    text = { Text(stringResource(R.string.chat_page_delete)) },
-                    leadingIcon = { Icon(HugeIcons.Delete01, null) },
-                    onClick = {
-                        menuExpanded = false
-                        onDelete(folderId)
-                    },
-                )
+        DrawerFolderMenu(folderId, menuExpanded, { menuExpanded = false }, onRename, onDelete, onBindWorkspace)
+    }
+}
+
+@Composable
+private fun DrawerFolderMenu(
+    folderId: Uuid?,
+    menuExpanded: Boolean,
+    dismiss: () -> Unit,
+    onRename: (Uuid) -> Unit,
+    onDelete: (Uuid) -> Unit,
+    onBindWorkspace: (Uuid) -> Unit,
+) {
+    if (folderId != null) {
+        DropdownMenu(
+            expanded = menuExpanded,
+            onDismissRequest = { dismiss() },
+        ) {
+            DropdownMenuItem(
+                text = { Text(stringResource(R.string.chat_page_rename)) },
+                leadingIcon = { Icon(HugeIcons.PencilEdit01, null) },
+                onClick = {
+                    dismiss()
+                    onRename(folderId)
+                },
+            )
+            DropdownMenuItem(
+                text = { Text(stringResource(R.string.chat_page_folder_bind_workspace)) },
+                leadingIcon = { Icon(HugeIcons.Codesandbox, null) },
+                onClick = {
+                    dismiss()
+                    onBindWorkspace(folderId)
+                },
+            )
+            DropdownMenuItem(
+                text = { Text(stringResource(R.string.chat_page_delete)) },
+                leadingIcon = { Icon(HugeIcons.Delete01, null) },
+                onClick = {
+                    dismiss()
+                    onDelete(folderId)
+                },
+            )
+        }
+    }
+}
+
+private data class DrawerTab(val key: String, val name: String, val count: Int, val id: Uuid? = null)
+
+@Composable
+internal fun DrawerFolderStrip(
+    history: DrawerHistory,
+    selection: String,
+    onSelect: (String) -> Unit,
+    onRename: (Uuid) -> Unit,
+    onDelete: (Uuid) -> Unit,
+    onBindWorkspace: (Uuid) -> Unit,
+) {
+    val all = stringResource(R.string.stats_page_range_all)
+    val unfiled = stringResource(R.string.chat_page_folder_default)
+    val tabs = remember(history, all, unfiled) {
+        buildList {
+            add(DrawerTab(DRAWER_ALL, all, history.conversations.size))
+            add(DrawerTab(DRAWER_UNFILED, unfiled, history.buckets[DRAWER_UNFILED].orEmpty().size))
+            history.folders.forEach { folder ->
+                val key = folder.id.toString()
+                add(DrawerTab(key, folder.name, history.buckets[key].orEmpty().size, folder.id))
+            }
+        }
+    }
+    val state = rememberLazyListState()
+    val index = tabs.indexOfFirst { it.key == selection }.coerceAtLeast(0)
+    LaunchedEffect(history.assistantId, selection, index) {
+        val layout = state.layoutInfo
+        val visible = layout.visibleItemsInfo.any {
+            it.key == selection && it.offset >= layout.viewportStartOffset &&
+                it.offset + it.size <= layout.viewportEndOffset
+        }
+        if (!visible) state.scrollToItem(index)
+    }
+    LazyRow(Modifier.fillMaxWidth(), state = state, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        itemsIndexed(tabs, key = { _, tab -> tab.key }) { _, tab ->
+            val active = selection == tab.key
+            var menu by remember { mutableStateOf(false) }
+            val colors = MaterialTheme.colorScheme
+            Box {
+                Row(
+                    modifier = Modifier
+                        .clip(MaterialTheme.shapes.large)
+                        .background(if (active) colors.secondaryContainer else colors.surfaceContainerHigh)
+                        .semantics { selected = active }
+                        .combinedClickable(
+                            onClick = { onSelect(tab.key) },
+                            onLongClick = if (tab.id == null) null else ({ menu = true }),
+                        )
+                        .padding(horizontal = 12.dp, vertical = 9.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    val tint = if (active) colors.onSecondaryContainer else colors.onSurfaceVariant
+                    Text(tab.name, Modifier.widthIn(max = 152.dp), color = tint,
+                        style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(tab.count.toString(), color = tint, style = MaterialTheme.typography.labelMedium)
+                }
+                DrawerFolderMenu(tab.id, menu, { menu = false }, onRename, onDelete, onBindWorkspace)
             }
         }
     }

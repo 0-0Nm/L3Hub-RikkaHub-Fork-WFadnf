@@ -5,10 +5,30 @@ import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Update
+import kotlinx.coroutines.flow.Flow
 import me.rerere.rikkahub.data.db.entity.MessageNodeEntity
+
+data class AnswerCandidate(val id: String, val selectedIndex: Int)
 
 @Dao
 interface MessageNodeDAO {
+    // 只投影候选节点，命中的文本可能来自未选分支或普通聊天，不能直接当作待回答。
+    @Query(
+        "SELECT id, select_index AS selectedIndex FROM message_node " +
+            "WHERE conversation_id = :conversationId AND instr(messages, :toolName) > 0 " +
+            "AND instr(messages, 'pending') > 0"
+    )
+    fun observeAnswerCandidates(conversationId: String, toolName: String): Flow<List<AnswerCandidate>>
+
+    // SQLite substr 按字符切分，避免长节点超过 Android CursorWindow。
+    @Query(
+        "SELECT substr(messages, :start, :chunkSize) FROM message_node " +
+            "WHERE id = :nodeId AND conversation_id = :conversationId AND select_index = :selectedIndex"
+    )
+    suspend fun answerChunk(
+        conversationId: String, nodeId: String, selectedIndex: Int, start: Int, chunkSize: Int
+    ): String?
+
     // 使用与 messages 相同的 JSON 编码，保守保留所有分支中出现的 URL。
     @Query("SELECT EXISTS(SELECT 1 FROM message_node WHERE instr(messages, :encodedFileUrl) > 0)")
     suspend fun hasFileReference(encodedFileUrl: String): Boolean

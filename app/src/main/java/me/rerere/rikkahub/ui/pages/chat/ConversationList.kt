@@ -546,7 +546,7 @@ internal fun ConversationItem(
                     }
                 }
             }
-            me.rerere.rikkahub.ui.pages.chat.ComposerDraftBadge(conversation.id)
+            ConversationTitleBadges(conversation.id)
             Text(
                 text = conversation.title.ifBlank { stringResource(id = R.string.chat_page_new_message) },
                 maxLines = 1,

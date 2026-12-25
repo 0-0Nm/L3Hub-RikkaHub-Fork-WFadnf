@@ -3,6 +3,13 @@ package me.rerere.rikkahub.ui.pages.chat
 import androidx.activity.ComponentActivity
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.platform.LocalDensity
+import me.rerere.rikkahub.ui.hooks.rememberSharedPreferenceString
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -169,13 +176,28 @@ fun ChatDrawerContent(
     val memoryDreaming by drawerVm.memoryDreaming.collectAsStateWithLifecycle()
     val collapsedDates by drawerVm.collapsedDates.collectAsStateWithLifecycle()
     val collapsedFolders by drawerVm.collapsedFolders.collectAsStateWithLifecycle()
-    val verticalItems by drawerVm.verticalItems.collectAsStateWithLifecycle()
+    var horizontal by rememberSharedPreferenceBoolean("drawer_history_horizontal", false)
+    val snapshot by drawerVm.history.collectAsStateWithLifecycle()
+    val history = snapshot?.takeIf { it.assistantId == settings.assistantId }
+    // 偏好钩子的 setter 会记住第一次的键，切助手时必须重建整个钩子。
+    var savedFolder by key(settings.assistantId) {
+        rememberSharedPreferenceString(drawerFolderPreference(settings.assistantId.toString()))
+    }
+    val selectedFolder = history?.let { drawerFolderSelection(savedFolder, it.folderIds) } ?: DRAWER_ALL
+    LaunchedEffect(settings.assistantId, history?.folderIds, savedFolder) {
+        if (history != null && savedFolder != null && savedFolder != selectedFolder) savedFolder = DRAWER_ALL
+    }
+    val filter = selectedFolder.takeIf { horizontal }
+    val verticalItems = remember(history, filter) {
+        history?.let { drawerVm.buildVerticalItems(it, filter) }.orEmpty()
+    }
 
     // 矮屏（如手表、横屏手机）上顶部固定会把会话列表挤没，改为跟随列表一起滚动
     val windowHeight = LocalWindowInfo.current.containerDpSize.height
     val windowWidth = LocalWindowInfo.current.containerDpSize.width
     val drawerWidth = widthOverride ?: minOf(DRAWER_WIDTH_BASE * DRAWER_WIDTH_SCALE, windowWidth)
-    val scrollableHeader = windowHeight < 640.dp
+    val scrollableHeader = windowHeight < (if (horizontal) 700.dp else 640.dp) ||
+        LocalDensity.current.fontScale >= 1.3f
     // header 是否占掉 LazyColumn 的第 0 位，决定保存/恢复滚动位置时要不要补一位
     val listHeaderCount = if (scrollableHeader) 1 else 0
 
@@ -282,6 +304,15 @@ fun ChatDrawerContent(
         }
     }
 
+    val renameFolder: (Uuid) -> Unit = { id -> folderToRename = folders.find { it.id == id } }
+    val deleteFolder: (Uuid) -> Unit = { id -> folderToDelete = folders.find { it.id == id } }
+    val bindFolder: (Uuid) -> Unit = { id ->
+        folders.find { it.id == id }?.let { folder ->
+            folderWorkspaceDraft = folder.allWorkspaceIds
+            folderToBindWorkspace = folder
+        }
+    }
+
     // 抽屉顶部：更新/备份提醒、用户信息、常用入口和排序
     val drawerHeader: @Composable () -> Unit = {
         Column(
@@ -326,6 +357,17 @@ fun ChatDrawerContent(
                         // 换排序后回到顶部，否则会停留在原来滚动到的位置
                         drawerVm.resetScrollPositions()
                     },
+                )
+                DrawerLayoutToggle(horizontal, grid = false) { horizontal = it }
+            }
+            if (horizontal && history != null) {
+                DrawerFolderStrip(
+                    history = history,
+                    selection = selectedFolder,
+                    onSelect = { savedFolder = it },
+                    onRename = renameFolder,
+                    onDelete = deleteFolder,
+                    onBindWorkspace = bindFolder,
                 )
             }
         }
@@ -383,9 +425,9 @@ fun ChatDrawerContent(
                 listState = verticalListState,
                 collapsedDates = collapsedDates,
                 onToggleDate = drawerVm::toggleDateCollapsed,
-                collapsedFolders = collapsedFolders,
+                collapsedFolders = if (horizontal) emptySet() else collapsedFolders,
                 onToggleFolder = drawerVm::toggleFolderCollapsed,
-                scopeKey = settings.assistantId to "vertical",
+                scopeKey = settings.assistantId to filter,
                 header = if (scrollableHeader) drawerHeader else null,
                 modifier = Modifier
                     .fillMaxWidth()
@@ -402,18 +444,9 @@ fun ChatDrawerContent(
                 onPin = onPinConversation,
                 onMoveToAssistant = onMoveConversationToAssistant,
                 onMoveToFolder = onMoveConversationToFolder,
-                onRenameFolder = { folderId ->
-                    folders.firstOrNull { it.id == folderId }?.let { folderToRename = it }
-                },
-                onDeleteFolder = { folderId ->
-                    folders.firstOrNull { it.id == folderId }?.let { folderToDelete = it }
-                },
-                onBindFolderWorkspace = { folderId ->
-                    folders.firstOrNull { it.id == folderId }?.let { folder ->
-                        folderWorkspaceDraft = folder.allWorkspaceIds
-                        folderToBindWorkspace = folder
-                    }
-                },
+                onRenameFolder = renameFolder,
+                onDeleteFolder = deleteFolder,
+                onBindFolderWorkspace = bindFolder,
                 onDeleteSelected = onDeleteSelectedConversations,
                 onPinSelected = onPinSelectedConversations,
             )
@@ -718,78 +751,131 @@ fun ChatDrawerContent(
 
 @Composable
 private fun DrawerActions(navController: Navigator) {
-    // 上方这几行入口可以整体收起，给会话列表腾地方
     var collapsed by rememberSharedPreferenceBoolean("drawer_actions_collapsed", false)
+    var grid by rememberSharedPreferenceBoolean("drawer_actions_grid", false)
+    val search: () -> Unit = { navController.navigate(Screen.MessageSearch) }
+    val entries = listOf(
+        DrawerShortcut(HugeIcons.TransactionHistory, R.string.chat_page_history) { navController.navigate(Screen.History) },
+        DrawerShortcut(HugeIcons.ImageToVideo, R.string.media_creation_title) { navController.navigate(Screen.MediaCreationSessions) },
+        DrawerShortcut(HugeIcons.LanguageCircle, R.string.chat_page_menu_ai_translator) { navController.navigate(Screen.Translator) },
+        DrawerShortcut(HugeIcons.LookTop, R.string.assistant_page_title) { navController.navigate(Screen.Assistant) },
+        DrawerShortcut(HugeIcons.InLove, R.string.favorite_page_title) { navController.navigate(Screen.Favorite) },
+        DrawerShortcut(HugeIcons.ChartColumn, R.string.chat_page_stats) { navController.navigate(Screen.Stats) },
+    )
     Column {
-        Surface(
-            onClick = { collapsed = !collapsed },
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 4.dp),
-            shape = MaterialTheme.shapes.medium,
-            color = Color.Transparent,
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            Row(
-                modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
+            Surface(
+                onClick = { collapsed = !collapsed },
+                modifier = Modifier.weight(1f),
+                shape = MaterialTheme.shapes.medium,
+                color = Color.Transparent,
             ) {
-                Text(
-                    text = stringResource(R.string.chat_page_shortcuts),
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.weight(1f),
-                )
-                Icon(
-                    imageVector = if (collapsed) HugeIcons.ArrowDown01 else HugeIcons.ArrowUp01,
-                    contentDescription = null,
-                    modifier = Modifier.size(16.dp),
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+                Row(
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = stringResource(R.string.chat_page_shortcuts),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Icon(
+                        imageVector = if (collapsed) HugeIcons.ArrowDown01 else HugeIcons.ArrowUp01,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
             }
+            if (grid) {
+                Box(Modifier.size(36.dp).clip(CircleShape).clickable(onClick = search), Alignment.Center) {
+                    Icon(HugeIcons.Search01, stringResource(R.string.chat_page_search_chats), Modifier.size(18.dp))
+                }
+            }
+            DrawerLayoutToggle(grid, grid = true) { grid = it }
         }
         AnimatedVisibility(visible = !collapsed) {
-            Column {
-                // 历史记录入口，行尾是搜索入口
-                DrawerEntry(
-                    icon = HugeIcons.TransactionHistory,
-                    text = stringResource(R.string.chat_page_history),
-                    onClick = { navController.navigate(Screen.History) },
-                    trailingIcon = HugeIcons.Search01,
-                    trailingDescription = stringResource(R.string.chat_page_search_chats),
-                    onTrailingClick = { navController.navigate(Screen.MessageSearch) },
-                )
+            if (grid) {
+                DrawerShortcutGrid(entries)
+            } else {
+                Column {
+                    entries.forEachIndexed { index, entry ->
+                        DrawerEntry(
+                            icon = entry.icon,
+                            text = stringResource(entry.label),
+                            onClick = entry.open,
+                            trailingIcon = if (index == 0) HugeIcons.Search01 else null,
+                            trailingDescription = stringResource(R.string.chat_page_search_chats),
+                            onTrailingClick = search,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
 
-                // 媒体创作入口
-                DrawerEntry(
-                    icon = HugeIcons.ImageToVideo,
-                    text = stringResource(R.string.media_creation_title),
-                    onClick = { navController.navigate(Screen.MediaCreationSessions) },
-                )
+private class DrawerShortcut(val icon: ImageVector, val label: Int, val open: () -> Unit)
 
-                // 翻译入口
-                DrawerEntry(
-                    icon = HugeIcons.LanguageCircle,
-                    text = stringResource(R.string.chat_page_menu_ai_translator),
-                    onClick = { navController.navigate(Screen.Translator) },
-                )
+@Composable
+private fun DrawerShortcutGrid(entries: List<DrawerShortcut>) {
+    BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = 4.dp)) {
+        val columns = drawerGridColumns(maxWidth.value, LocalDensity.current.fontScale)
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            entries.chunked(columns).forEach { row ->
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    row.forEach { entry ->
+                        Surface(
+                            onClick = entry.open,
+                            modifier = Modifier.weight(1f),
+                            shape = MaterialTheme.shapes.medium,
+                            color = glassColor(MaterialTheme.colorScheme.surfaceContainerLow),
+                        ) {
+                            Column(
+                                modifier = Modifier.fillMaxWidth().padding(horizontal = 3.dp, vertical = 8.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Icon(entry.icon, null, Modifier.size(20.dp))
+                                Text(stringResource(entry.label), style = MaterialTheme.typography.labelMedium,
+                                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
 
-                DrawerEntry(
-                    icon = HugeIcons.LookTop,
-                    text = stringResource(R.string.assistant_page_title),
-                    onClick = { navController.navigate(Screen.Assistant) },
-                )
-
-                DrawerEntry(
-                    icon = HugeIcons.InLove,
-                    text = stringResource(R.string.favorite_page_title),
-                    onClick = { navController.navigate(Screen.Favorite) },
-                )
-
-                DrawerEntry(
-                    icon = HugeIcons.ChartColumn,
-                    text = stringResource(R.string.chat_page_stats),
-                    onClick = { navController.navigate(Screen.Stats) },
-                )
+@Composable
+private fun DrawerLayoutToggle(active: Boolean, grid: Boolean, onChange: (Boolean) -> Unit) {
+    val tint = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+    val zh = LocalContext.current.resources.configuration.locales[0].language == "zh"
+    val label = when {
+        grid && zh -> "快捷入口网格布局"
+        grid -> "Shortcut grid"
+        zh -> "横向文件夹栏"
+        else -> "Horizontal folder bar"
+    }
+    Tooltip(tooltip = { Text(label) }) {
+        Canvas(
+            modifier = Modifier.size(36.dp).clip(CircleShape)
+                .toggleable(active, onValueChange = onChange).padding(9.dp),
+            contentDescription = label,
+        ) {
+            val u = size.width / 18f
+            if (active) {
+                repeat(3) { drawRect(tint, Offset(u, (2 + it * 6) * u), Size(16 * u, 2 * u)) }
+            } else if (grid) {
+                repeat(4) { drawRect(tint, Offset((it % 2) * 10 * u, (it / 2) * 10 * u), Size(8 * u, 8 * u)) }
+            } else {
+                repeat(3) { drawRect(tint, Offset(it * 6 * u, u), Size(5 * u, 5 * u)) }
+                repeat(2) { drawRect(tint, Offset(0f, (9 + it * 5) * u), Size(17 * u, 2 * u)) }
             }
         }
     }

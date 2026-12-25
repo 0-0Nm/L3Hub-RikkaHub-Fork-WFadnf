@@ -4,7 +4,6 @@ import android.app.Application
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
-import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -13,6 +12,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
@@ -41,6 +41,16 @@ import java.time.LocalDate
 import java.time.ZoneId
 import java.time.temporal.TemporalAdjusters
 import kotlin.uuid.Uuid
+
+internal data class DrawerHistory(
+    val assistantId: Uuid,
+    val folders: List<Folder>,
+    val conversations: List<Conversation>,
+    val sort: ConversationSortOrder,
+) {
+    val folderIds = folders.mapTo(mutableSetOf()) { it.id.toString() }
+    val buckets = conversations.groupBy { drawerFolderBucket(it.folderId?.toString(), folderIds) }
+}
 
 class ChatDrawerVM(
     private val context: Application,
@@ -85,17 +95,20 @@ class ChatDrawerVM(
     // 当前助手的文件夹列表（Room Flow，增删改自动刷新）。
     // 顺序由内容决定，不看手工排列：按分组里最新一条会话的时间倒序，
     // 没有会话的分组沉到最后，彼此之间保持建立顺序（sortedWith 是稳定排序）
-    val folders: StateFlow<List<Folder>> = assistantIdFlow
+    private val folderSnapshot = assistantIdFlow
         .flatMapLatest { assistantId ->
             combine(
                 folderRepo.getFoldersOfAssistant(assistantId),
                 folderRepo.getFolderLatestActivity(assistantId),
             ) { list, latestAt ->
-                list.sortedWith(
+                assistantId to list.sortedWith(
                     compareByDescending<Folder> { latestAt[it.id] ?: Instant.MIN },
                 )
             }
         }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
+
+    val folders: StateFlow<List<Folder>> = folderSnapshot.map { it?.second.orEmpty() }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     // 文件夹能绑定的工作区
@@ -111,32 +124,22 @@ class ChatDrawerVM(
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
 
-    // 所有会话按文件夹归堆，再依次插文件夹头、置顶头和周标题
-    private val lightConversations: Flow<List<Conversation>> =
-        combine(assistantIdFlow, sortOrderFlow) { assistantId, sortOrder -> assistantId to sortOrder }
-            .flatMapLatest { (assistantId, sortOrder) ->
-                conversationRepo.getLightConversationsOfAssistant(assistantId, sortOrder)
-            }
+    // 不把初始空值或上一个助手的文件夹当成已加载的数据。
+    internal val history: StateFlow<DrawerHistory?> =
+        combine(assistantIdFlow, sortOrderFlow) { id, order -> id to order }
+            .flatMapLatest { (id, order) ->
+                combine(folderSnapshot.filterNotNull(), conversationRepo.getLightConversationsOfAssistant(id, order)) { snapshot, rows ->
+                    if (snapshot.first != id) null
+                    else DrawerHistory(id, snapshot.second, rows.filter { it.assistantId == id }, order)
+                }
+            }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
 
-    val verticalItems: StateFlow<List<ConversationListItem>> =
-        combine(assistantIdFlow, sortOrderFlow, folders, lightConversations) { assistantId, sortOrder, folderList, conversations ->
-            buildVerticalItems(
-                folders = folderList,
-                conversations = conversations.filter { it.assistantId == assistantId },
-                sortOrder = sortOrder,
-            )
-        }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
-
-    private fun buildVerticalItems(
-        folders: List<Folder>,
-        conversations: List<Conversation>,
-        sortOrder: ConversationSortOrder,
-    ): List<ConversationListItem> {
-        val byFolder = conversations.groupBy { it.folderId }
+    internal fun buildVerticalItems(history: DrawerHistory, filter: String?): List<ConversationListItem> {
+        val sortOrder = history.sort
         val items = mutableListOf<ConversationListItem>()
 
         fun appendSection(folder: Folder?, conversationsOfFolder: List<Conversation>) {
-            items += ConversationListItem.FolderHeader(
+            if (filter == null) items += ConversationListItem.FolderHeader(
                 folderId = folder?.id,
                 label = folder?.name ?: context.getString(R.string.chat_page_folder_default),
             )
@@ -163,10 +166,14 @@ class ChatDrawerVM(
             }
         }
 
-        // 「未归类」排在最前，其余按文件夹自己的顺序；空文件夹也留下标题，拖拽排序时看得见落点
-        val unfiled = byFolder[null].orEmpty()
-        if (unfiled.isNotEmpty()) appendSection(null, unfiled)
-        folders.forEach { folder -> appendSection(folder, byFolder[folder.id].orEmpty()) }
+        if (filter != null) {
+            // 全部直接沿用仓库排序，不能按文件夹拼接，否则同一周会出现重复键。
+            appendSection(null, if (filter == DRAWER_ALL) history.conversations else history.buckets[filter].orEmpty())
+        } else {
+            val unfiled = history.buckets[DRAWER_UNFILED].orEmpty()
+            if (unfiled.isNotEmpty()) appendSection(null, unfiled)
+            history.folders.forEach { appendSection(it, history.buckets[it.id.toString()].orEmpty()) }
+        }
         return items
     }
 

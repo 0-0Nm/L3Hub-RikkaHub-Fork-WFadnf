@@ -8,11 +8,15 @@ import androidx.paging.PagingSource
 import androidx.paging.map
 import androidx.room.withTransaction
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import me.rerere.ai.ui.UIMessage
 import me.rerere.rikkahub.data.ai.tools.TODO_WRITE_TOOL_NAME
+import me.rerere.rikkahub.data.ai.tools.local.ASK_USER_TOOL_NAME
 import me.rerere.rikkahub.data.datastore.ConversationSortOrder
 import me.rerere.rikkahub.data.db.AppDatabase
 import me.rerere.rikkahub.data.db.dao.ConversationDAO
@@ -44,6 +48,39 @@ class ConversationRepository(
     companion object {
         private const val PAGE_SIZE = 20
         private const val INITIAL_LOAD_SIZE = 40
+    }
+
+    fun observePendingAnswer(id: Uuid): Flow<Boolean> {
+        val conversationId = id.toString()
+        return messageNodeDAO.observeAnswerCandidates(conversationId, ASK_USER_TOOL_NAME)
+            // 同一节点回答后 id 和 select_index 可能不变，必须在判定后才去重。
+            .map { candidates ->
+                candidates.any { candidate ->
+                    val raw = readAnswerNode(conversationId, candidate.id, candidate.selectedIndex)
+                    raw != null && hasSelectedPendingAnswer(raw, candidate.selectedIndex)
+                }
+            }
+            .distinctUntilChanged()
+            .flowOn(Dispatchers.IO)
+    }
+
+    private suspend fun readAnswerNode(conversationId: String, nodeId: String, index: Int): String? {
+        val size = 128 * 1024
+        suspend fun chunk(start: Int) = messageNodeDAO.answerChunk(conversationId, nodeId, index, start, size)
+        val first = chunk(1) ?: return null
+        if (first.length < size) return first
+        // 多段必须在同一快照重读，不能拼接两次保存的内容。SQLite 偏移不是 UTF-16 下标。
+        return database.withTransaction {
+            val result = StringBuilder()
+            var start = 1
+            while (true) {
+                val part = chunk(start) ?: return@withTransaction null
+                result.append(part)
+                if (part.length < size) break
+                start += size
+            }
+            result.toString()
+        }
     }
 
     suspend fun hasFileReference(fileUrl: String): Boolean =
@@ -683,6 +720,19 @@ data class ConversationPageResult(
     val items: List<Conversation>,
     val nextOffset: Int?,
 )
+
+internal fun hasSelectedPendingAnswer(raw: String, selectedIndex: Int): Boolean {
+    val messages = try {
+        JsonInstant.decodeFromString<List<UIMessage>>(raw)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Exception) {
+        return false
+    }
+    return messages.getOrNull(selectedIndex)?.getTools()?.any {
+        it.toolName == ASK_USER_TOOL_NAME && it.isPending
+    } == true
+}
 
 // Legacy arrays infer ownership. Explicit owner=null means independent, not unknown.
 internal fun encodeTodos(todos: List<TodoItem>, ownerNodeId: Uuid?): String =
