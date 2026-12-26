@@ -19,7 +19,7 @@ internal fun draftTitle(input: JsonObject): String {
     return me.rerere.rikkahub.data.model.checkedRelayTitle(title.content)
 }
 internal fun draftFields(input: JsonObject): List<String> {
-    require(input.keys.all { it in draftKeys || it == "title" })
+    require(input.keys.all { it in draftKeys || it == "title" || it == "planAdvice" })
     val title = draftTitle(input)
     val fields = draftKeys.map { k -> input[k]?.jsonPrimitive?.let { require(it.isString); it.content.trim() }.orEmpty() }
     require(fields.any { it.isNotEmpty() } && fields.all { it.length <= 4000 } && fields.sumOf { it.length } + title.length <= 12000)
@@ -33,7 +33,7 @@ internal enum class RelayPhase { Ready, Paused, Stale, Creating, Uncertain }
 
 internal class Candidate(
     val fields: List<String>, val created: Long = System.nanoTime(), val title: String = "",
-    val requested: Boolean = false, val ticket: String? = null, val users: List<Uuid>? = null,
+    val requested: Boolean = false, val ticket: String? = null, val users: List<Uuid>? = null, val planAdvice: String? = null,
 ) {
     // Keep the latch with the candidate, not with a transient bottom bar.
     private val status = MutableStateFlow(RelayPhase.Ready)
@@ -52,10 +52,10 @@ internal object HandoverCandidates {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val map = MutableStateFlow<Map<Uuid, Candidate>>(emptyMap())
     val state = map.asStateFlow()
-    @Synchronized fun put(id: Uuid, fields: List<String>, title: String = "", requested: Boolean = false, ticket: String? = null, users: List<Uuid>? = null) {
+    @Synchronized fun put(id: Uuid, fields: List<String>, title: String = "", requested: Boolean = false, ticket: String? = null, users: List<Uuid>? = null, planAdvice: String? = null) {
         require(id !in map.value) { "Review or discard the existing candidate first" }
         require(map.value.size < 16)
-        val value = Candidate(fields.toList(), title = title, requested = requested, ticket = ticket, users = users?.toList())
+        val value = Candidate(fields.toList(), title = title, requested = requested, ticket = ticket, users = users?.toList(), planAdvice = planAdvice)
         map.value = map.value + (id to value)
         scope.launch { delay(1800000L); drop(id, value) }
     }
@@ -72,6 +72,10 @@ internal fun handoverDraftTool(id: Uuid, repo: ConversationRepository,
             put("type", "string")
             put("description", "Optional suggested successor chat title, single line, max 120 chars")
         })
+        put("planAdvice", buildJsonObject {
+            put("type", "string")
+            put("description", "Optional recommendation to include or omit the task list and short reason. Single line, max 64 characters. Advisory only.")
+        })
         draftKeys.forEach { k -> put(k, buildJsonObject { put("type", "string") }) }
     }) },
     needsApproval = { true },
@@ -81,6 +85,8 @@ internal fun handoverDraftTool(id: Uuid, repo: ConversationRepository,
         require(source.parentConversationId == null)
         if (request != null) check(relayPrefs(request).getInt("mode", 0) >= 1)
         HandoverCandidates.put(id, fields, title = draftTitle(it.jsonObject), requested = request != null,
+            planAdvice = it.jsonObject["planAdvice"]?.jsonPrimitive?.takeIf { p -> p.isString }?.content
+                ?.trim()?.takeIf { text -> text.length in 1..64 && text.none { ch -> ch.isISOControl() } },
             users = if (request != null) source.relayUsers() else null,
             ticket = request?.let { context ->
                 val prefs = relayPrefs(context)

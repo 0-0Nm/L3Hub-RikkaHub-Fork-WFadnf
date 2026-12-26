@@ -1,6 +1,8 @@
 package me.rerere.rikkahub.ui.pages.chat
 
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.ui.platform.LocalContext
 import me.rerere.rikkahub.data.ai.tools.relayPrefs
 import androidx.compose.foundation.rememberScrollState
@@ -155,32 +157,55 @@ private fun observeRelaySettings(prefs: android.content.SharedPreferences): Stat
 }
 
 @Composable
-private fun observeMode(prefs: android.content.SharedPreferences): State<Int> {
-    val settings = observeRelaySettings(prefs)
-    return remember(settings) { derivedStateOf { settings.value.first } }
-}
-
-@Composable
 internal fun RelayOptions(close: () -> Unit) {
     val prefs = relayPrefs(LocalContext.current)
-    val mode by observeMode(prefs)
-    var threshold by remember { mutableIntStateOf(prefs.getInt("threshold", 0)) }
-    AlertDialog(onDismissRequest = close, title = { Text("会话接力") },
-        text = {
-            Column(Modifier.verticalScroll(rememberScrollState())) {
-                Text("仅主会话可申请；工具仍需审批。后继会话只收到未发送草稿，不继承单次授权。")
-                listOf("仅生成初稿", "聊天内一键确认", "审批后预约创建并跳转").forEachIndexed { i, name ->
-                    TextButton(onClick = { prefs.edit().putInt("mode", i).putString("ticket", Uuid.random().toString()).apply() }) {
-                        Text(if (mode == i) "✓ $name" else name)
-                    }
+    val settings by observeRelaySettings(prefs)
+    val (mode, _, threshold) = settings
+    androidx.compose.ui.window.Dialog(onDismissRequest = close, properties = androidx.compose.ui.window.DialogProperties(
+        usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
+        Surface(Modifier.fillMaxSize()) {
+            Column(Modifier.fillMaxSize().safeDrawingPadding().padding(horizontal = 16.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("会话接力", Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
+                    TextButton(onClick = close) { Text("完成") }
                 }
-                Text("上次请求用量达到模型上限的以下比例时，准备本地摘要。不会中断生成或自动接力。")
-                listOf(0, 70, 80, 90).forEach { n ->
-                    TextButton(onClick = { prefs.edit().putInt("threshold", n).apply(); threshold = n }) {
-                        Text((if (threshold == n) "✓ " else "") + if (n == 0) "关闭提醒" else "$n%")
+                Column(Modifier.weight(1f).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text("接力方式", color = MaterialTheme.colorScheme.primary)
+                    Surface(shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.surfaceContainer) {
+                        Column(Modifier.selectableGroup()) {
+                            listOf("手动接力" to "只准备初稿，在会话菜单里编辑。", "一键接力" to "在聊天中确认后打开新会话。",
+                                "自动接力" to "批准申请后，等待回复结束且会话空闲。倒计时 5 秒，可暂停，不带清单。")
+                                .forEachIndexed { i, (title, hint) ->
+                                    Row(Modifier.fillMaxWidth().selectable(mode == i, role = androidx.compose.ui.semantics.Role.RadioButton) {
+                                        if (mode != i) prefs.edit().putInt("mode", i).putString("ticket", Uuid.random().toString()).apply()
+                                    }.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+                                        Column(Modifier.weight(1f).padding(end = 12.dp)) {
+                                            Text(title, style = MaterialTheme.typography.titleMedium)
+                                            Text(hint, style = MaterialTheme.typography.bodySmall)
+                                        }
+                                        RadioButton(selected = mode == i, onClick = null)
+                                    }
+                                }
+                        }
                     }
+                    Text("只创建未发送的草稿，不继承单次审批。请先核实外部任务已结束。", style = MaterialTheme.typography.bodySmall)
+                    Text("上下文提醒", color = MaterialTheme.colorScheme.primary)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("接近模型上限时提醒", Modifier.weight(1f))
+                        Switch(checked = threshold > 0, onCheckedChange = { enabled ->
+                            prefs.edit().putInt("threshold", if (enabled) prefs.getInt("lastThreshold", 80) else 0)
+                                .also { if (!enabled) it.putInt("lastThreshold", threshold) }.apply()
+                        })
+                    }
+                    if (threshold > 0) Row(Modifier.fillMaxWidth().selectableGroup()) {
+                        listOf(70, 80, 90).forEach { n ->
+                            FilterChip(selected = threshold == n, onClick = { prefs.edit().putInt("threshold", n).apply() },
+                                label = { Text("$n%") }, modifier = Modifier.weight(1f).padding(horizontal = 3.dp))
+                        }
+                    }
+                    Text("按上次请求用量准备本地摘要；提醒不会中断生成，也不会触发接力。", style = MaterialTheme.typography.bodySmall)
                 }
-                Text("预约仅用于已结束的事项，确认外部任务已结束后再批准。当前会话在前台、空闲且在途栏为空时，5 秒后创建并打开，不带清单、不发送。候选仅保留在内存中，约 30 分钟后失效。可随时在聊天中撤销。")
             }
-        }, confirmButton = { TextButton(onClick = close) { Text("完成") } })
+        }
+    }
 }

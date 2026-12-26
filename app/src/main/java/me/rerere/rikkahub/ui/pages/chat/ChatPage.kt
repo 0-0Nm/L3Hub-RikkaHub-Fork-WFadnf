@@ -706,6 +706,32 @@ private fun ChatPageContent(
     var showBackgroundTasks by remember { mutableStateOf(false) }
     val backgroundTasks by vm.backgroundTasks.collectAsStateWithLifecycle()
     val messageQueue by vm.messageQueue.collectAsStateWithLifecycle()
+    val relayLinks = remember(context) { context.getSharedPreferences("handover-destination-v1", android.content.Context.MODE_PRIVATE) }
+    var previousLink by remember(conversation.id) { mutableStateOf(relayLinks.getString("owner:${conversation.id}", null)) }
+    var nextLink by remember(conversation.id) { mutableStateOf(relayLinks.getString(conversation.id.toString(), null)) }
+    DisposableEffect(relayLinks, conversation.id) {
+        val listener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { store, _ ->
+            previousLink = store.getString("owner:${conversation.id}", null)
+            nextLink = store.getString(conversation.id.toString(), null)
+        }
+        relayLinks.registerOnSharedPreferenceChangeListener(listener)
+        onDispose { relayLinks.unregisterOnSharedPreferenceChangeListener(listener) }
+    }
+    fun openLinked(raw: String?, prior: Boolean) {
+        if (raw == null) return
+        relayCandidate?.pause()
+        scope.launch {
+            try {
+                val target = Uuid.parse(raw)
+                val valid = if (prior) vm.verifyRelayPrior(target, conversation.id) else vm.findRelay(target) == target
+                if (valid && latestConversation.id == conversation.id) {
+                    vm.saveComposer()
+                    navigateToChatPage(navController, chatId = target)
+                } else toaster.show("会话关联已失效", type = ToastType.Error)
+            } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+            catch (_: Exception) { toaster.show("暂时无法核对接力记录", type = ToastType.Error) }
+        }
+    }
     if (showHandover) androidx.compose.runtime.key(conversation.id) {
         HandoverDialog(conversation, assistantName = assistant.name,
             blocked = loadingJob != null || sessionActivity != null || messageQueue.items.isNotEmpty() ||
@@ -1185,6 +1211,8 @@ private fun ChatPageContent(
                             navigateToChatPage(navController)
                         },
                         onHandover = { relayCandidate?.pause(); showHandover = true },
+                        onPreviousRelay = if (previousLink == null) null else ({ openLinked(previousLink, true) }),
+                        onNextRelay = if (nextLink == null) null else ({ openLinked(nextLink, false) }),
                         onPlanTransfer = if (conversation.parentConversationId == null) ({ showPlanTransfer = true }) else null,
                         onShowTaskTree = { openPane(ChatSidePane.TaskTree) },
                         onShowModelPicker = { openPane(ChatSidePane.ModelPicker) },
@@ -1992,6 +2020,8 @@ private fun TopBar(
     onCreateFolder: () -> Unit,
     onShowOverview: () -> Unit,
     onHandover: () -> Unit,
+    onPreviousRelay: (() -> Unit)?,
+    onNextRelay: (() -> Unit)?,
     onPlanTransfer: (() -> Unit)?,
     onExport: () -> Unit,
     onDelete: () -> Unit,
@@ -2188,6 +2218,8 @@ private fun TopBar(
                         enabled = hasMessages,
                         onShowOverview = onShowOverview,
                         onHandover = onHandover,
+                        onPreviousRelay = onPreviousRelay,
+                        onNextRelay = onNextRelay,
                         onPlanTransfer = onPlanTransfer,
                         onExport = onExport,
                         onDelete = onDelete,
@@ -2546,6 +2578,8 @@ private fun ChatPageMenu(
     enabled: Boolean,
     onShowOverview: () -> Unit,
     onHandover: () -> Unit,
+    onPreviousRelay: (() -> Unit)?,
+    onNextRelay: (() -> Unit)?,
     onPlanTransfer: (() -> Unit)?,
     onExport: () -> Unit,
     onDelete: () -> Unit,
@@ -2558,6 +2592,7 @@ private fun ChatPageMenu(
         onMenuVisibilityChanged(expanded)
     }
 
+    val itemCount = if (onPlanTransfer == null) 2 else 4 + listOfNotNull(onPreviousRelay, onNextRelay).size
     @Composable
     fun MenuItem(
         text: String,
@@ -2609,19 +2644,21 @@ private fun ChatPageMenu(
                     text = stringResource(R.string.chat_page_conversation_map),
                     icon = HugeIcons.LeftToRightListBullet,
                     index = 0,
-                    count = if (onPlanTransfer == null) 2 else 4,
+                    count = itemCount,
                     onClick = onShowOverview,
                 )
                 MenuItem(
                     text = stringResource(R.string.export_title),
                     icon = HugeIcons.Share04,
                     index = 1,
-                    count = if (onPlanTransfer == null) 2 else 4,
+                    count = itemCount,
                     onClick = onExport,
                 )
                 if (onPlanTransfer != null) {
-                    MenuItem("清单接力", HugeIcons.Flowchart01, 2, 4, onClick = onPlanTransfer)
-                    MenuItem("会话接力", HugeIcons.Layers01, 3, 4, onClick = onHandover)
+                    MenuItem("清单接力", HugeIcons.Flowchart01, 2, itemCount, onClick = onPlanTransfer)
+                    MenuItem("会话接力", HugeIcons.Layers01, 3, itemCount, onClick = onHandover)
+                    if (onPreviousRelay != null) MenuItem("上一段会话", HugeIcons.Layers01, 4, itemCount, onClick = onPreviousRelay)
+                    if (onNextRelay != null) MenuItem("下一段会话", HugeIcons.Layers01, itemCount - 1, itemCount, onClick = onNextRelay)
                 }
             }
             Spacer(Modifier.height(MenuDefaults.GroupSpacing))
