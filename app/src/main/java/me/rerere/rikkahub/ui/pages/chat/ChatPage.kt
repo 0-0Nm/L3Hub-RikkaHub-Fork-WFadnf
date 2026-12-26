@@ -157,6 +157,9 @@ import me.rerere.rikkahub.data.model.Folder
 import me.rerere.rikkahub.data.model.GuidanceMode
 import me.rerere.rikkahub.data.model.TodoItem
 import me.rerere.rikkahub.data.model.effectiveContextWindow
+import me.rerere.rikkahub.data.ai.tools.Candidate
+import me.rerere.rikkahub.data.ai.tools.HandoverCandidates
+import me.rerere.rikkahub.data.ai.tools.relayUsers
 import me.rerere.rikkahub.data.model.isAwaitingToolApproval
 import me.rerere.rikkahub.data.model.isContextLimitReached
 import me.rerere.rikkahub.data.model.lastContextTokens
@@ -657,6 +660,26 @@ private fun ChatPageContent(
     val previewListState = rememberLazyListState()
     val selectionState = rememberChatSelectionState()
     var preparedNote by remember(conversation.id) { mutableStateOf<List<String>?>(null) }
+    var preparedCandidate by remember(conversation.id) { mutableStateOf<Candidate?>(null) }
+    val relayCandidates by HandoverCandidates.state.collectAsStateWithLifecycle()
+    val relayCandidate = relayCandidates[conversation.id]
+    fun relayInput() = when {
+        inputState.isEditing() -> "正在编辑消息"
+        inputState.textContent.text.isNotEmpty() -> "有未发送文字"
+        inputState.messageContent.isNotEmpty() -> "有未发送内容"
+        else -> null
+    }
+    // Observe even when preview/compact Ask removes the entire bottom bar.
+    LaunchedEffect(relayCandidate, inputState, vm) {
+        val item = relayCandidate ?: return@LaunchedEffect
+        if (item.ticket == null) return@LaunchedEffect
+        launch {
+            androidx.compose.runtime.snapshotFlow { relayInput() != null }.collectLatest { if (it) item.pause() }
+        }
+        vm.conversation.collectLatest { live ->
+            if (live.id == conversation.id && live.messageNodes.isNotEmpty() && live.relayUsers() != item.users) item.invalidate()
+        }
+    }
     var showHandover by remember(conversation.id) { mutableStateOf(false) }
     var showPlanTransfer by remember(conversation.id) { mutableStateOf(false) }
     if (showPlanTransfer) {
@@ -688,16 +711,23 @@ private fun ChatPageContent(
             blocked = loadingJob != null || sessionActivity != null || messageQueue.items.isNotEmpty() ||
                 messageQueue.guidances.isNotEmpty() || liveGuidanceClaims != null,
             preparedNote = preparedNote,
-            createRelay = vm::createRelay,
+            preparedCandidate = preparedCandidate,
+            createRelay = { baseline, body, carry, title ->
+                val seed = preparedCandidate
+                vm.createRelay(baseline, body, carry, title).also {
+                    if (seed != null) HandoverCandidates.drop(baseline.id, seed)
+                }
+            },
             verifyPrior = vm::verifyRelayPrior,
             findRelay = vm::findRelay,
             onCreated = { id ->
                 if (latestConversation.id == conversation.id) {
                     preparedNote = null
+                    preparedCandidate = null
                     showHandover = false
                     navigateToChatPage(navController, chatId = id)
                 }
-            }, onClose = { preparedNote = null; showHandover = false })
+            }, onClose = { preparedNote = null; preparedCandidate = null; showHandover = false })
     }
 
     val topBarMode = setting.displaySetting.chatTopBarMode
@@ -1154,7 +1184,7 @@ private fun ChatPageContent(
                         onNewChat = {
                             navigateToChatPage(navController)
                         },
-                        onHandover = { showHandover = true },
+                        onHandover = { relayCandidate?.pause(); showHandover = true },
                         onPlanTransfer = if (conversation.parentConversationId == null) ({ showPlanTransfer = true }) else null,
                         onShowTaskTree = { openPane(ChatSidePane.TaskTree) },
                         onShowModelPicker = { openPane(ChatSidePane.ModelPicker) },
@@ -1184,12 +1214,34 @@ private fun ChatPageContent(
                     Column(Modifier.onGloballyPositioned { inputHeight = it.size.height }) {
                         androidx.compose.runtime.key(conversation.id) {
                             if (!compactAsk) RelayStrip(conversation, contextTokens, currentChatModel?.maxContextTokens, assistant.name,
-                                blocked = loadingJob != null || sessionActivity != null ||
-                                messageQueue.items.isNotEmpty() || messageQueue.guidances.isNotEmpty() || liveGuidanceClaims != null ||
-                                inputState.isEditing() || inputState.textContent.text.isNotEmpty() || inputState.messageContent.isNotEmpty() || showHandover || planExpanded || showPlanTransfer ||
-                                previewMode || topBarOverlayOpen || backgroundTasks.any { it.status == me.rerere.rikkahub.service.BackgroundShellStatus.RUNNING },
+                                proposal = relayCandidate,
+                                blocker = {
+                                    val queue = vm.messageQueue.value
+                                    val input = relayInput()
+                                    when {
+                                        vm.conversation.value != conversation -> "会话正在更新"
+                                        input != null -> input
+                                        conversation.isAwaitingToolApproval -> "等待工具审批"
+                                        messageQueue.paused || queue.paused -> "消息队列已暂停"
+                                        messageQueue.items.isNotEmpty() || queue.items.isNotEmpty() -> "有排队消息"
+                                        messageQueue.guidances.isNotEmpty() || queue.guidances.isNotEmpty() -> "有排队引导"
+                                        liveGuidanceClaims != null || vm.liveGuidanceClaims.value != null || liveGuidanceEntries.isNotEmpty() -> "引导尚未处理完"
+                                        loadingJob != null || vm.conversationJob.value != null -> "正在生成回复"
+                                        processingStatus != null || vm.processingStatus.value != null -> "正在处理消息"
+                                        sessionActivity != null || vm.sessionActivity.value != null -> "会话任务进行中"
+                                        backgroundTasks.any { it.status == BackgroundShellStatus.RUNNING } ||
+                                            vm.backgroundTasks.value.any { it.status == BackgroundShellStatus.RUNNING } -> "后台命令运行中"
+                                        busySendSubmitting -> "正在提交消息"
+                                        voice409.phase != VoicePhase.Off || asr409.isRecording -> "语音输入中"
+                                        showHandover -> "正在预览接力"
+                                        planExpanded || showPlanTransfer -> "清单面板已展开"
+                                        previewMode || selectionState.selecting -> "正在预览或选择消息"
+                                        topBarOverlayOpen -> "请先关闭菜单或面板"
+                                        else -> null
+                                    }
+                                },
                                 prepare = { preparedNote = it; showHandover = true },
-                                edit = { showHandover = true }, create = vm::createRelay,
+                                edit = { preparedCandidate = it; showHandover = true }, create = vm::createRelay,
                                 open = { id -> if (latestConversation.id == conversation.id) navigateToChatPage(navController, chatId = id) })
                         }
                         if (compactAsk) {
@@ -2569,7 +2621,7 @@ private fun ChatPageMenu(
                 )
                 if (onPlanTransfer != null) {
                     MenuItem("清单接力", HugeIcons.Flowchart01, 2, 4, onClick = onPlanTransfer)
-                    MenuItem("会话交接", HugeIcons.Layers01, 3, 4, onClick = onHandover)
+                    MenuItem("会话接力", HugeIcons.Layers01, 3, 4, onClick = onHandover)
                 }
             }
             Spacer(Modifier.height(MenuDefaults.GroupSpacing))

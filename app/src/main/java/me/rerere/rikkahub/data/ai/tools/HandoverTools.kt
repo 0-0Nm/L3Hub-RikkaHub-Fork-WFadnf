@@ -6,6 +6,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.*
 import me.rerere.ai.core.InputSchema
+import me.rerere.ai.core.MessageRole
+import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.ai.core.Tool
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.data.repository.ConversationRepository
@@ -23,15 +25,37 @@ internal fun draftFields(input: JsonObject): List<String> {
     require(fields.any { it.isNotEmpty() } && fields.all { it.length <= 4000 } && fields.sumOf { it.length } + title.length <= 12000)
     return fields
 }
-internal class Candidate(val fields: List<String>, val created: Long = System.nanoTime(), val title: String = "", val requested: Boolean = false, val ticket: String? = null) { @Volatile var appointmentCancelled = false }
+internal fun Conversation.relayUsers(): List<Uuid> = messageNodes.mapNotNull { node ->
+    node.messages.getOrNull(node.selectIndex)?.takeIf { it.role == MessageRole.USER }?.id
+}
+
+internal enum class RelayPhase { Ready, Paused, Stale, Creating, Uncertain }
+
+internal class Candidate(
+    val fields: List<String>, val created: Long = System.nanoTime(), val title: String = "",
+    val requested: Boolean = false, val ticket: String? = null, val users: List<Uuid>? = null,
+) {
+    // Keep the latch with the candidate, not with a transient bottom bar.
+    private val status = MutableStateFlow(RelayPhase.Ready)
+    val phase = status.asStateFlow()
+    fun pause() = status.compareAndSet(RelayPhase.Ready, RelayPhase.Paused)
+    fun resume() = status.compareAndSet(RelayPhase.Paused, RelayPhase.Ready)
+    fun invalidate() {
+        status.compareAndSet(RelayPhase.Ready, RelayPhase.Stale)
+        status.compareAndSet(RelayPhase.Paused, RelayPhase.Stale)
+    }
+    fun claim(auto: Boolean): Boolean = status.compareAndSet(RelayPhase.Ready, RelayPhase.Creating) ||
+        (!auto && status.compareAndSet(RelayPhase.Paused, RelayPhase.Creating))
+    fun uncertain() = status.compareAndSet(RelayPhase.Creating, RelayPhase.Uncertain)
+}
 internal object HandoverCandidates {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val map = MutableStateFlow<Map<Uuid, Candidate>>(emptyMap())
     val state = map.asStateFlow()
-    @Synchronized fun put(id: Uuid, fields: List<String>, title: String = "", requested: Boolean = false, ticket: String? = null) {
+    @Synchronized fun put(id: Uuid, fields: List<String>, title: String = "", requested: Boolean = false, ticket: String? = null, users: List<Uuid>? = null) {
         require(id !in map.value) { "Review or discard the existing candidate first" }
         require(map.value.size < 16)
-        val value = Candidate(fields.toList(), title = title, requested = requested, ticket = ticket)
+        val value = Candidate(fields.toList(), title = title, requested = requested, ticket = ticket, users = users?.toList())
         map.value = map.value + (id to value)
         scope.launch { delay(1800000L); drop(id, value) }
     }
@@ -53,14 +77,16 @@ internal fun handoverDraftTool(id: Uuid, repo: ConversationRepository,
     needsApproval = { true },
     execute = {
         val fields = draftFields(it.jsonObject)
-        require(requireNotNull(repo.getConversationSummary(id)).parentConversationId == null)
+        val source = requireNotNull(if (request != null) repo.getConversationById(id) else repo.getConversationSummary(id))
+        require(source.parentConversationId == null)
         if (request != null) check(relayPrefs(request).getInt("mode", 0) >= 1)
         HandoverCandidates.put(id, fields, title = draftTitle(it.jsonObject), requested = request != null,
+            users = if (request != null) source.relayUsers() else null,
             ticket = request?.let { context ->
                 val prefs = relayPrefs(context)
                 if (prefs.getInt("mode", 0) == 2 && fields.last().isBlank()) prefs.getString("ticket", null) else null
             })
-        listOf(UIMessagePart.Text(if (request != null) "接力申请已登记，等待安全点与本机确认。尚未创建或发送。" else "候选初稿已准备，30 分钟内打开 ⋮ → 会话交接审阅。未发送或覆盖。"))
+        listOf(UIMessagePart.Text(if (request != null) "接力申请已登记，等待安全点与本机确认。尚未创建或发送。" else "候选初稿已准备，30 分钟内打开 ⋮ → 会话接力审阅。未发送或覆盖。"))
     },
 )
 

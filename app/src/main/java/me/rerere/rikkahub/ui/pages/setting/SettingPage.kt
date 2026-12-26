@@ -368,7 +368,7 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
                     item(
                         onClick = { relayOptions = true },
                         leadingContent = { CardGroupIcon(HugeIcons.Settings03, containerColor = containerColor, contentColor = contentColor) },
-                        headlineContent = { Text("智能会话接力") },
+                        headlineContent = { Text("会话接力") },
                         supportingContent = { Text("候选初稿、聊天内确认与接力预约") },
                     )
                     item(

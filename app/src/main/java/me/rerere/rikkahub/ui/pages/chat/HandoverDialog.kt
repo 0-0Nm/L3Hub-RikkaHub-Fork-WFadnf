@@ -23,7 +23,8 @@ internal fun HandoverDialog(conversation: Conversation, assistantName: String, b
     preparedNote: List<String>?,
     verifyPrior: suspend (kotlin.uuid.Uuid, kotlin.uuid.Uuid) -> Boolean,
     findRelay: suspend (kotlin.uuid.Uuid) -> kotlin.uuid.Uuid?,
-    onCreated: (kotlin.uuid.Uuid) -> Unit, onClose: () -> Unit) {
+    onCreated: (kotlin.uuid.Uuid) -> Unit, onClose: () -> Unit,
+    preparedCandidate: me.rerere.rikkahub.data.ai.tools.Candidate? = null) {
     val candidates by HandoverCandidates.state.collectAsState()
     val candidate = candidates[conversation.id]
     var review by remember(candidate) { mutableStateOf(false) }
@@ -99,7 +100,15 @@ internal fun HandoverDialog(conversation: Conversation, assistantName: String, b
     var touched by remember { mutableStateOf(false) }
     var savedTitle by remember { mutableStateOf("") }
     LaunchedEffect(key) {
-        if (preparedNote != null && fields.all { it.isEmpty() }) {
+        val seed = preparedCandidate
+        if (seed != null && seed.fields.size == fields.size && fields.all { it.isEmpty() }) {
+            seed.fields.forEachIndexed { i, value -> fields[i] = value }
+            successor = seed.title
+            touched = true
+            usedAI = true
+            copyPlan = false
+            preview = "含 AI 候选，需独立核对。\n" + handoverText(fields)
+        } else if (preparedNote != null && fields.all { it.isEmpty() }) {
             preparedNote.forEachIndexed { i, value -> fields[i] = value }
             tasksFrom = conversation.todos.toList()
             notice = "本地初稿仅据清单生成，没有读取聊天正文或替换已存草稿。"
@@ -137,7 +146,7 @@ internal fun HandoverDialog(conversation: Conversation, assistantName: String, b
     val body = preview
     AlertDialog(
         onDismissRequest = { if (!busy) { if (discard) discard = false else close() } },
-        title = { Text(if (discard) "有未保存的修改" else if (body == null) "会话交接" else "核对交接内容") },
+        title = { Text(if (discard) "有未保存的修改" else if (body == null) "会话接力" else "接力预览") },
         text = {
             Column(Modifier.heightIn(max = 420.dp).verticalScroll(if (discard) exitScroll else if (body == null) editorScroll else readerScroll),
                 verticalArrangement = Arrangement.spacedBy(8.dp)) {
