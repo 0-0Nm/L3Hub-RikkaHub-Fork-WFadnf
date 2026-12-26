@@ -31,6 +31,9 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.toShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import me.rerere.rikkahub.ui.hooks.STOP_GUARD_KEY
+import me.rerere.rikkahub.ui.hooks.SUGGESTION_GUARD_KEY
+import me.rerere.rikkahub.ui.hooks.rememberSharedPreferenceBoolean
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -270,6 +273,8 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
 
             item(sections[0].key) {
                 var colorMode by rememberColorMode()
+                var guardStop by rememberSharedPreferenceBoolean(STOP_GUARD_KEY, true)
+                var guardSuggestion by rememberSharedPreferenceBoolean(SUGGESTION_GUARD_KEY, true)
                 val containerColor = MaterialTheme.colorScheme.primaryContainer
                 val contentColor = MaterialTheme.colorScheme.onPrimaryContainer
                 CardGroup(
@@ -342,6 +347,18 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
                         leadingContent = { CardGroupIcon(HugeIcons.Settings03, containerColor = containerColor, contentColor = contentColor) },
                         supportingContent = { Text(stringResource(R.string.setting_page_preferences_desc)) },
                         headlineContent = { Text(stringResource(R.string.setting_page_preferences)) },
+                    )
+                    switchItem(
+                        checked = guardStop,
+                        onCheckedChange = { guardStop = it },
+                        headlineContent = { Text("停止生成防误触") },
+                        supportingContent = { Text("聊天页停止本轮生成前先确认") },
+                    )
+                    switchItem(
+                        checked = guardSuggestion,
+                        onCheckedChange = { guardSuggestion = it },
+                        headlineContent = { Text("建议回复防误触") },
+                        supportingContent = { Text("输入区有内容时，先选择追加或替换文字") },
                     )
                     item(
                         onClick = { navController.navigate(Screen.Assistant) },

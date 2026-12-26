@@ -3187,9 +3187,11 @@ class ChatService(
     }
 
     // 停止当前会话生成任务（不清理会话缓存）
-    suspend fun stopGeneration(conversationId: Uuid) {
+    suspend fun stopGeneration(conversationId: Uuid, expectedJob: Job? = null) {
         val session = sessionManager.get(conversationId) ?: return
         val jobs = synchronized(session) {
+            // setJob uses this same monitor. Never pause the next turn for a stale dialog.
+            if (expectedJob != null && !matchesStopTurn(expectedJob, session.getJob())) return
             session.inbox.pause()
             session.cancelJobs(RequestedGenerationStop())
         }
@@ -3321,3 +3323,6 @@ internal class SubAgentWakeLedger {
 
     @Synchronized fun finish(parent: Uuid): Set<Uuid> = bound.remove(parent).orEmpty()
 }
+
+internal fun matchesStopTurn(expected: Job, current: Job?): Boolean =
+    expected === current && expected.isActive

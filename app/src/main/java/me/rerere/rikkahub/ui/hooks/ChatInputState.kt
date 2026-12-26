@@ -3,11 +3,25 @@ package me.rerere.rikkahub.ui.hooks
 import android.net.Uri
 import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
+import androidx.compose.ui.text.TextRange
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import me.rerere.ai.ui.UIMessagePart
 import kotlin.uuid.Uuid
+
+internal const val STOP_GUARD_KEY = "composer.confirm_stop"
+internal const val SUGGESTION_GUARD_KEY = "composer.confirm_suggestion"
+
+internal class SuggestionDraft(
+    val snapshot: ComposerSendSnapshot,
+    val selection: TextRange,
+) {
+    fun needsChoice(enabled: Boolean) = enabled &&
+        (snapshot.text.isNotEmpty() || snapshot.attachments.isNotEmpty() || snapshot.editingMessage != null)
+}
+
+internal class SuggestionUndo(val before: SuggestionDraft, val after: SuggestionDraft)
 
 class ChatInputState(private val beforeEdit: (() -> String?)? = null) {
     val textContent = TextFieldState()
@@ -55,14 +69,48 @@ class ChatInputState(private val beforeEdit: (() -> String?)? = null) {
         accepted: Boolean,
         textOnly: Boolean = false,
     ): Boolean {
-        if (!accepted || snapshot.conversationId != currentConversationId ||
+        if (!accepted || !matchesSnapshot(snapshot, currentConversationId)) return false
+        if (textOnly) clearText() else clearInput()
+        return true
+    }
+
+    private fun matchesSnapshot(snapshot: ComposerSendSnapshot, currentConversationId: Uuid): Boolean {
+        if (snapshot.conversationId != currentConversationId ||
             snapshot.textVersion !== textContent.text || snapshot.text != textContent.text.toString() ||
             snapshot.attachmentVersion !== messageContent ||
             snapshot.parts != getContents() || snapshot.attachments != messageContent ||
             snapshot.editingMessage != editingMessage || snapshot.reasoningVersion !== editingReasoning?.text ||
             snapshot.reasoning != editingReasoning?.text?.toString()
         ) return false
-        if (textOnly) clearText() else clearInput()
+        return true
+    }
+
+    internal fun suggestionDraft(id: Uuid) = SuggestionDraft(captureSendSnapshot(id), textContent.selection)
+
+    internal fun applySuggestion(id: Uuid, before: SuggestionDraft, value: String, append: Boolean): SuggestionUndo? {
+        if (value.isBlank() || !matchesSnapshot(before.snapshot, id) || before.selection != textContent.selection) return null
+        val old = before.snapshot.text
+        val next = when {
+            !append || old.isEmpty() -> value
+            old.endsWith('\n') -> old + value
+            else -> old + "\n" + value
+        }
+        if (old == next) return null
+        val range = before.selection
+        textContent.edit {
+            replace(0, length, next)
+            selection = if (old.isEmpty() || range == TextRange(old.length)) TextRange(next.length)
+                else TextRange(range.start.coerceAtMost(next.length), range.end.coerceAtMost(next.length))
+        }
+        return SuggestionUndo(before, suggestionDraft(id))
+    }
+
+    internal fun undoSuggestion(id: Uuid, undo: SuggestionUndo): Boolean {
+        if (!matchesSnapshot(undo.after.snapshot, id)) return false
+        textContent.edit {
+            replace(0, length, undo.before.snapshot.text)
+            selection = undo.before.selection
+        }
         return true
     }
 

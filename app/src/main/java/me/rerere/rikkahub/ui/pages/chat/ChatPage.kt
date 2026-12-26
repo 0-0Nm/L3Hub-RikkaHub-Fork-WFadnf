@@ -68,6 +68,11 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import me.rerere.rikkahub.ui.hooks.STOP_GUARD_KEY
+import me.rerere.rikkahub.ui.hooks.SUGGESTION_GUARD_KEY
+import me.rerere.rikkahub.ui.hooks.rememberSharedPreferenceBoolean
+import me.rerere.rikkahub.ui.hooks.SuggestionDraft
+import me.rerere.rikkahub.ui.hooks.SuggestionUndo
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -912,6 +917,66 @@ private fun ChatPageContent(
             showComposer = !showComposer
         }
     }
+    val guardStop by rememberSharedPreferenceBoolean(STOP_GUARD_KEY, true)
+    val guardSuggestion by rememberSharedPreferenceBoolean(SUGGESTION_GUARD_KEY, true)
+    var pendingStop by remember(conversation.id, loadingJob, guardStop) { mutableStateOf<Job?>(null) }
+    fun requestStop() {
+        if (!composerOwnerActive.value) return
+        val job = loadingJob ?: return
+        if (job !== vm.conversationJob.value || !job.isActive) return
+        if (guardStop) pendingStop = job else vm.stopGeneration(job)
+    }
+    pendingStop?.let { job ->
+        AnimatedAlertDialog(
+            onDismissRequest = { pendingStop = null },
+            title = { Text("停止本轮生成？") },
+            text = { Text("将中断当前回复并暂停队列。") },
+            confirmButton = {
+                TextButton(onClick = {
+                    if (pendingStop === job && composerOwnerActive.value && job === vm.conversationJob.value) {
+                        pendingStop = null
+                        vm.stopGeneration(job)
+                    }
+                }) { Text("停止生成") }
+            },
+            dismissButton = { TextButton(onClick = { pendingStop = null }) { Text("继续生成") } },
+        )
+    }
+
+    var suggestionChoice by remember(conversation.id, inputState, guardSuggestion, lastAssistantMessage?.id) {
+        mutableStateOf<Pair<SuggestionDraft, String>?>(null)
+    }
+    var suggestionUndo by remember(conversation.id, inputState) { mutableStateOf<SuggestionUndo?>(null) }
+    fun useSuggestion(draft: SuggestionDraft, value: String, append: Boolean) {
+        if (!composerOwnerActive.value) return
+        val undo = inputState.applySuggestion(latestConversation.id, draft, value, append) ?: return
+        suggestionUndo = undo
+        vm.saveComposer()
+    }
+    suggestionChoice?.let { choice ->
+        fun choose(append: Boolean) {
+            if (suggestionChoice !== choice) return
+            suggestionChoice = null
+            useSuggestion(choice.first, choice.second, append)
+        }
+        AnimatedAlertDialog(
+            onDismissRequest = { suggestionChoice = null },
+            title = { Text("如何填入建议回复？") },
+            text = { Text(choice.second, maxLines = 5, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis) },
+            confirmButton = {
+                Row {
+                    TextButton(onClick = { choose(false) }) { Text("替换") }
+                    TextButton(onClick = { choose(true) }) { Text("追加") }
+                }
+            },
+            dismissButton = { TextButton(onClick = { suggestionChoice = null }) { Text("取消") } },
+        )
+    }
+    LaunchedEffect(suggestionUndo) {
+        val ticket = suggestionUndo ?: return@LaunchedEffect
+        delay(8000)
+        if (suggestionUndo === ticket) suggestionUndo = null
+    }
     val askFocusManager = LocalFocusManager.current
     val askKeyboard = LocalSoftwareKeyboardController.current
     LaunchedEffect(compactAsk, previewMode) {
@@ -1123,9 +1188,7 @@ private fun ChatPageContent(
             onShowUsage = { openPane(ChatSidePane.Usage) },
             hazeState = backgroundHazeState,
             completionProviders = completionProviders,
-            onCancelClick = {
-                vm.stopGeneration()
-            },
+            onCancelClick = { requestStop() },
             onSendClick = sendInput,
             onLongSendClick = {
                 if (busyAction(longPress = true) == BusyComposerAction.CHOOSER) {
@@ -1278,10 +1341,22 @@ private fun ChatPageContent(
                         if (compactAsk) {
                             Box(Modifier.fillMaxWidth().navigationBarsPadding().imePadding()) {
                                 if (loadingJob != null) {
-                                    TextButton(onClick = { vm.stopGeneration() }) { Text("停止生成") }
+                                    TextButton(onClick = { requestStop() }) { Text("停止生成") }
                                 }
                             }
                         } else {
+                            suggestionUndo?.let { ticket ->
+                                if (ticket.after.snapshot.textVersion === inputState.textContent.text) {
+                                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                                        TextButton(onClick = {
+                                            if (composerOwnerActive.value && suggestionUndo === ticket) {
+                                                suggestionUndo = null
+                                                if (inputState.undoSuggestion(latestConversation.id, ticket)) vm.saveComposer()
+                                            }
+                                        }) { Text("撤销填入") }
+                                    }
+                                }
+                            }
                             ChatInputContent(todos = emptyList())
                         }
                     }
@@ -1388,8 +1463,12 @@ private fun ChatPageContent(
                             vm.selectMessageNode(newNode.id, newNode.selectIndex)
                         },
                         onClickSuggestion = { suggestion ->
-                            inputState.editingMessage = null
-                            inputState.setMessageText(suggestion)
+                            val draft = inputState.suggestionDraft(conversation.id)
+                            if (draft.needsChoice(guardSuggestion)) {
+                                suggestionChoice = draft to suggestion
+                            } else {
+                                useSuggestion(draft, suggestion, append = false)
+                            }
                         },
                         onTranslate = { message, locale ->
                             vm.translateMessage(message, locale)

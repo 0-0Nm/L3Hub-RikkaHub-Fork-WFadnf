@@ -13,6 +13,57 @@ import org.junit.Test
 import kotlin.uuid.Uuid
 
 class ChatInputStateTest {
+    @Test fun stopRequiresSameLiveTurn() {
+        val first = kotlinx.coroutines.Job()
+        val next = kotlinx.coroutines.Job()
+        assertTrue(me.rerere.rikkahub.service.matchesStopTurn(first, first))
+        assertFalse(me.rerere.rikkahub.service.matchesStopTurn(first, next))
+        assertFalse(me.rerere.rikkahub.service.matchesStopTurn(first, null))
+        first.cancel()
+        assertFalse(me.rerere.rikkahub.service.matchesStopTurn(first, first))
+        next.cancel()
+    }
+
+    @Test fun suggestionPreservesEditAttachmentsAndReversedSelection() {
+        val id = Uuid.random()
+        val state = ChatInputState()
+        assertFalse(state.suggestionDraft(id).needsChoice(true))
+        val image = UIMessagePart.Image("file:///one.png")
+        state.messageContent = listOf(image)
+        assertTrue(state.suggestionDraft(id).needsChoice(true))
+        val message = Uuid.random()
+        state.editingMessage = message
+        state.setContents(listOf(image, UIMessagePart.Text("text")))
+        val range = androidx.compose.ui.text.TextRange(3, 1)
+        state.textContent.edit { selection = range }
+        val draft = state.suggestionDraft(id)
+        assertTrue(draft.needsChoice(true))
+        assertFalse(draft.needsChoice(false))
+        val undo = checkNotNull(state.applySuggestion(id, draft, "more", true))
+        assertEquals("text\nmore", state.textContent.text.toString())
+        assertEquals(range, state.textContent.selection)
+        assertEquals(message, state.editingMessage)
+        assertEquals(listOf(image), state.messageContent)
+        assertFalse(state.undoSuggestion(Uuid.random(), undo))
+        assertTrue(state.undoSuggestion(id, undo))
+        assertEquals("text", state.textContent.text.toString())
+        assertEquals(range, state.textContent.selection)
+    }
+
+    @Test fun staleChoiceAndUndoCannotOverwriteNewWork() {
+        val id = Uuid.random()
+        val state = editing(listOf(UIMessagePart.Reasoning("thought"), UIMessagePart.Text("old")))
+        val draft = state.suggestionDraft(id)
+        assertNull(state.applySuggestion(Uuid.random(), draft, "other", false))
+        val undo = checkNotNull(state.applySuggestion(id, draft, "new", false))
+        assertEquals("new", state.textContent.text.toString())
+        assertEquals("thought", state.editingReasoning?.text.toString())
+        assertNull(state.applySuggestion(id, draft, "stale", true))
+        state.setMessageText("manual")
+        assertFalse(state.undoSuggestion(id, undo))
+        assertEquals("manual", state.textContent.text.toString())
+    }
+
     @Test fun queuedSnapshotRetainsPicturesAndDoesNotClearNewText() {
         val id = Uuid.random()
         val state = ChatInputState()
