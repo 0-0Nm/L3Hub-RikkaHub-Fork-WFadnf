@@ -1,5 +1,6 @@
 package me.rerere.rikkahub.data.repository
 
+import me.rerere.rikkahub.data.chat.QuestionDrafts
 import android.database.sqlite.SQLiteBlobTooBigException
 import androidx.paging.Pager
 import androidx.paging.PagingConfig
@@ -50,19 +51,23 @@ class ConversationRepository(
         private const val INITIAL_LOAD_SIZE = 40
     }
 
-    fun observePendingAnswer(id: Uuid): Flow<Boolean> {
-        val conversationId = id.toString()
-        return messageNodeDAO.observeAnswerCandidates(conversationId, ASK_USER_TOOL_NAME)
-            // 同一节点回答后 id 和 select_index 可能不变，必须在判定后才去重。
+    internal fun observePendingAnswerKeys(id: Uuid): Flow<Set<String>> {
+        val chat = id.toString()
+        return messageNodeDAO.observeAnswerCandidates(chat, ASK_USER_TOOL_NAME)
             .map { candidates ->
-                candidates.any { candidate ->
-                    val raw = readAnswerNode(conversationId, candidate.id, candidate.selectedIndex)
-                    raw != null && hasSelectedPendingAnswer(raw, candidate.selectedIndex)
+                val keys = mutableSetOf<String>()
+                for (node in candidates) {
+                    val raw = readAnswerNode(chat, node.id, node.selectedIndex) ?: continue
+                    keys.addAll(selectedPendingKeys(chat, node.id, raw, node.selectedIndex))
                 }
+                keys.toSet()
             }
             .distinctUntilChanged()
             .flowOn(Dispatchers.IO)
     }
+
+    fun observePendingAnswer(id: Uuid): Flow<Boolean> =
+        observePendingAnswerKeys(id).map { it.isNotEmpty() }.distinctUntilChanged()
 
     private suspend fun readAnswerNode(conversationId: String, nodeId: String, index: Int): String? {
         val size = 128 * 1024
@@ -721,17 +726,17 @@ data class ConversationPageResult(
     val nextOffset: Int?,
 )
 
-internal fun hasSelectedPendingAnswer(raw: String, selectedIndex: Int): Boolean {
-    val messages = try {
-        JsonInstant.decodeFromString<List<UIMessage>>(raw)
+internal fun hasSelectedPendingAnswer(raw: String, selectedIndex: Int): Boolean =
+    selectedPendingKeys("", "", raw, selectedIndex).isNotEmpty()
+
+internal fun selectedPendingKeys(chat: String, node: String, raw: String, index: Int): Set<String> {
+    val message = try {
+        JsonInstant.decodeFromString<List<UIMessage>>(raw).getOrNull(index) ?: return emptySet()
     } catch (e: CancellationException) {
         throw e
-    } catch (_: Exception) {
-        return false
-    }
-    return messages.getOrNull(selectedIndex)?.getTools()?.any {
-        it.toolName == ASK_USER_TOOL_NAME && it.isPending
-    } == true
+    } catch (_: Exception) { return emptySet() }
+    return message.getTools().filter { it.toolName == ASK_USER_TOOL_NAME && it.isPending }
+        .map { QuestionDrafts.key(chat, "$node:${message.id}", it.toolCallId) }.toSet()
 }
 
 // Legacy arrays infer ownership. Explicit owner=null means independent, not unknown.

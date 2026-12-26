@@ -1,5 +1,6 @@
 package me.rerere.rikkahub.service
 
+import me.rerere.rikkahub.data.chat.QuestionDrafts
 import android.app.Application
 import android.util.Log
 import androidx.annotation.StringRes
@@ -1966,6 +1967,7 @@ class ChatService(
                         val updated = session.tryUpdate { it.withToolApproval(toolCallId, newApprovalState) }
                             ?: return@afterPreviousGeneration
                         session.flush()
+                        QuestionDrafts.remove(context, conversationId.toString(), toolCallId)
 
                         // Only continue generation when all pending tools are handled
                         if (!updated.isAwaitingToolApproval) {
@@ -2826,6 +2828,7 @@ class ChatService(
         }
         me.rerere.rikkahub.data.ai.tools.HandoverCandidates.drop(conversationId)
         me.rerere.rikkahub.data.chat.ComposerDrafts.discard(context, conversationId)
+        QuestionDrafts.remove(context, conversationId.toString())
         for (name in listOf("handover-edits-v1", "handover-destination-v1")) {
             context.getSharedPreferences(name, android.content.Context.MODE_PRIVATE).edit().remove(conversationId.toString()).apply()
         }

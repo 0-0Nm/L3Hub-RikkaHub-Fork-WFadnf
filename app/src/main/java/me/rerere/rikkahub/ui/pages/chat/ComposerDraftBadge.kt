@@ -1,5 +1,6 @@
 package me.rerere.rikkahub.ui.pages.chat
 
+import me.rerere.rikkahub.data.chat.QuestionDrafts
 import android.content.SharedPreferences
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -13,17 +14,27 @@ import kotlin.uuid.Uuid
 
 @Composable
 internal fun ConversationTitleBadges(id: Uuid) {
-    ComposerDraftBadge(id)
     val repository = koinInject<ConversationRepository>()
     key(repository, id) {
-        val answers = remember(repository, id) { repository.observePendingAnswer(id) }
-        val pending by answers.collectAsStateWithLifecycle(initialValue = false)
-        if (pending) Text("[待回答] ", color = MaterialTheme.colorScheme.primary, maxLines = 1)
+        val answers = remember(repository, id) { repository.observePendingAnswerKeys(id) }
+        val pending by answers.collectAsStateWithLifecycle(initialValue = emptySet())
+        val prefs = QuestionDrafts.prefs(LocalContext.current)
+        var hasReply by remember(prefs, pending) { mutableStateOf(pending.any { prefs.contains(it) }) }
+        if (pending.isNotEmpty()) DisposableEffect(prefs, pending) {
+            val listener = SharedPreferences.OnSharedPreferenceChangeListener { store, changed ->
+                if (changed == null || changed in pending) hasReply = pending.any { store.contains(it) }
+            }
+            prefs.registerOnSharedPreferenceChangeListener(listener)
+            hasReply = pending.any { prefs.contains(it) }
+            onDispose { prefs.unregisterOnSharedPreferenceChangeListener(listener) }
+        }
+        ComposerDraftBadge(id, hasReply)
+        if (pending.isNotEmpty()) Text("[待回答] ", color = MaterialTheme.colorScheme.primary, maxLines = 1)
     }
 }
 
 @Composable
-private fun ComposerDraftBadge(id: Uuid) {
+private fun ComposerDraftBadge(id: Uuid, hasReply: Boolean) {
     val prefs = ComposerDrafts.prefs(LocalContext.current)
     val key = id.toString()
     var visible by remember(key) { mutableStateOf(prefs.contains(key)) }
@@ -35,5 +46,5 @@ private fun ComposerDraftBadge(id: Uuid) {
         visible = prefs.contains(key)
         onDispose { prefs.unregisterOnSharedPreferenceChangeListener(listener) }
     }
-    if (visible) Text("[草稿] ", color = MaterialTheme.colorScheme.error, maxLines = 1)
+    if (visible || hasReply) Text("[草稿] ", color = MaterialTheme.colorScheme.error, maxLines = 1)
 }

@@ -1,5 +1,6 @@
 package me.rerere.rikkahub.ui.components.message
 
+import me.rerere.rikkahub.data.chat.QuestionDrafts
 import android.content.res.Configuration
 
 import androidx.compose.foundation.layout.Arrangement
@@ -48,6 +49,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
+import me.rerere.rikkahub.data.chat.QuestionDraft
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.TextRange
@@ -466,33 +469,10 @@ internal data class AskFocus409(
 
 internal val LocalAskFocus409 = staticCompositionLocalOf<AskFocus409?> { null }
 
-private data class AskCall409(val conversationId: String, val messageKey: String, val callId: String)
 private data class AskAnswer409(
     val field: TextFieldValue = TextFieldValue(),
     val selected: Set<String> = emptySet(),
 )
-
-// UI thread only. Cache edited calls, never callbacks, windows or saveable state.
-// Eviction and process death discard drafts. Never share a fallback conversation ID.
-private object AskDrafts409 {
-    private val calls = LinkedHashMap<AskCall409, Map<AskUserQuestion, AskAnswer409>>()
-
-    fun restore(id: AskCall409?) = id?.let { calls[it] }.orEmpty()
-
-    fun save(id: AskCall409?, answers: Map<AskUserQuestion, AskAnswer409>) {
-        if (id == null) return
-        calls.remove(id)
-        calls[id] = answers.mapValues { (_, answer) ->
-            // Keep selection, but never resume another IME session's composing range.
-            answer.copy(field = TextFieldValue(answer.field.text, answer.field.selection))
-        }
-        while (calls.size > 24) calls.remove(calls.keys.first())
-    }
-
-    fun forget(id: AskCall409?) {
-        if (id != null) calls.remove(id)
-    }
-}
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -523,20 +503,34 @@ private fun ChainOfThoughtScope.AskUserToolStep(
         }.getOrElse { emptyList() }
     }
 
+    val store = QuestionDrafts.prefs(LocalContext.current)
     val call = focus?.conversationId?.takeIf { it.isNotBlank() && tool.toolCallId.isNotBlank() }
-        ?.let { AskCall409(it, messageKey, tool.toolCallId) }
+        ?.let { QuestionDrafts.key(it, messageKey, tool.toolCallId) }
     val matchingFocus = focus?.takeIf { call != null && it.callId == tool.toolCallId }
     val validIds = questions.isNotEmpty() && questions.all { it.id.isNotBlank() } &&
         questions.distinctBy { it.id }.size == questions.size
     var answers by remember(call, questions, isPending) {
-        mutableStateOf(AskDrafts409.restore(call).filterKeys { isPending && it in questions })
+        val restored = if (isPending && validIds && call != null) {
+            QuestionDrafts.decode(store.getString(call, null)).associateBy { it.id }
+        } else emptyMap()
+        mutableStateOf(questions.mapNotNull { q ->
+            restored[q.id]?.let { row ->
+                q to AskAnswer409(TextFieldValue(row.text, TextRange(row.start, row.end)),
+                    row.selected.filter { it in q.options }.toSet())
+            }
+        }.toMap())
     }
     fun update(q: AskUserQuestion, answer: AskAnswer409) {
+        val old = answers[q]
         answers = answers + (q to answer)
-        AskDrafts409.save(call, answers)
-    }
-    if (isAnswered || tool.isExecuted || tool.approvalState is ToolApprovalState.Denied) {
-        LaunchedEffect(call) { AskDrafts409.forget(call) }
+        if (call == null || !isPending || !validIds) return
+        if (old?.field?.text == answer.field.text && old?.field?.selection == answer.field.selection &&
+            old?.selected == answer.selected) return
+        val raw = QuestionDrafts.encode(answers.map { (question, a) ->
+            QuestionDraft(question.id, a.field.text, a.field.selection.start, a.field.selection.end, a.selected.toList())
+        })
+        // Update the process snapshot immediately; disk writes are asynchronous.
+        store.edit().putString(call, raw).apply()
     }
     var confirmCancel by remember(call) { mutableStateOf(false) }
     if (confirmCancel && isPending && onToolApproval != null) {
