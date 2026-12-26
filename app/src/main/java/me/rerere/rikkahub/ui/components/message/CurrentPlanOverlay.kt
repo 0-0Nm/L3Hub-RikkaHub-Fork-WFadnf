@@ -67,6 +67,7 @@ import me.rerere.rikkahub.data.model.TodoStatus
 import me.rerere.rikkahub.data.model.hasActiveTodo
 import me.rerere.rikkahub.data.model.todoLeaves
 import me.rerere.rikkahub.ui.components.ui.effectSurface
+import me.rerere.rikkahub.ui.components.ui.effectSurfaceAlpha
 import me.rerere.rikkahub.ui.theme.LocalFullWidthComponents
 import me.rerere.rikkahub.ui.theme.appButtonShadow
 
@@ -120,7 +121,10 @@ internal fun CurrentPlanOverlay(
             .background(if (effect == BackgroundEffectType.OFF) containerColor else Color.Transparent)
             .effectSurface(
                 hazeState = hazeState,
-                displaySetting = settings.displaySetting,
+                // GlassStyle can only lens a rounded rectangle, not the union. Keep the
+                // selected tint and haze source without painting a second rectangular rim.
+                tintAlpha = settings.displaySetting.effectSurfaceAlpha,
+                displaySetting = settings.displaySetting.copy(backgroundEffectType = joinedPlanEffect(effect)),
                 baseColor = containerColor,
                 shape = shape,
             )
@@ -234,6 +238,9 @@ internal fun CurrentPlanOverlay(
     }
 }
 
+internal fun joinedPlanEffect(effect: BackgroundEffectType) =
+    if (effect == BackgroundEffectType.GLASS) BackgroundEffectType.BLUR else effect
+
 /** A union outline, not two adjacent surfaces. The bridge fills the pill's lower-right arc. */
 internal data class JoinedPlanShape(
     val pillWidth: Float,
@@ -245,11 +252,19 @@ internal data class JoinedPlanShape(
 ) : Shape {
     override fun createOutline(size: Size, layoutDirection: LayoutDirection, density: Density): Outline {
         // During map exit the overlay may be attached before its first onSizeChanged.
-        val fallback = Outline.Rectangle(Rect(0f, 0f, size.width, size.height))
+        // Never outline the host: it spans other top bar buttons. During IME resize
+        // or reattachment only the measured action pill has trustworthy bounds.
+        fun fallback(): Outline {
+            if (size.isEmpty() || pillWidth <= 0f || pillHeight <= 0f) return Outline.Rectangle(Rect.Zero)
+            val width = minOf(size.width, pillWidth)
+            val height = minOf(size.height, pillHeight)
+            val corner = if (squarePill) 0f else minOf(width, height) / 2f
+            return Outline.Rounded(RoundRect(Rect(size.width - width, 0f, size.width, height), CornerRadius(corner)))
+        }
         if (size.isEmpty() || headerSize.width <= 0 || headerSize.height <= 0 ||
             pillHeight >= size.height || headerSize.width > size.width ||
             (pillHeight > 0f && (pillWidth <= 0f || pillWidth > size.width))
-        ) return fallback
+        ) return fallback()
         val right = size.width
         val pillRadius = if (squarePill) 0f else minOf(pillHeight / 2f, pillWidth / 2f)
         val pill = Path().apply {
@@ -275,7 +290,7 @@ internal data class JoinedPlanShape(
             val panelRadius = minOf(radius, (size.height - headerBottom) / 2f)
             val panel = Path().apply {
                 addRoundRect(RoundRect(
-                    left = right - panelSize.width, top = headerBottom,
+                    left = (right - panelSize.width).coerceAtLeast(0f), top = headerBottom,
                     right = right, bottom = size.height,
                     bottomLeftCornerRadius = CornerRadius(panelRadius, panelRadius),
                     bottomRightCornerRadius = CornerRadius(panelRadius, panelRadius),
@@ -286,7 +301,7 @@ internal data class JoinedPlanShape(
         val bounds = joined.getBounds()
         if (!bounds.width.isFinite() || !bounds.height.isFinite() ||
             bounds.width <= 0f || bounds.height <= 0f
-        ) return fallback
+        ) return fallback()
         return Outline.Generic(joined)
     }
 }
