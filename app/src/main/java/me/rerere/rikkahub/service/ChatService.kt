@@ -121,7 +121,6 @@ import me.rerere.rikkahub.data.model.insertContextCheckpoint
 import me.rerere.rikkahub.data.model.isAwaitingToolApproval
 import me.rerere.rikkahub.data.model.relayModelConfig
 import me.rerere.rikkahub.data.model.relayTarget
-import me.rerere.rikkahub.data.model.relayReady
 import me.rerere.rikkahub.data.model.isContextLimitReached
 import me.rerere.rikkahub.data.model.lastContextTokens
 import me.rerere.rikkahub.data.model.finishLiveGuidance
@@ -3009,26 +3008,17 @@ class ChatService(
             withLoadedSession(source.id, createIfMissing = false) { session ->
                 val incarnation406 = session.incarnation
                 val caller406 = currentCoroutineContext()
-                fun checkSource() {
-                    val inbox = session.inbox.state.value
-                    check(session.existsInDatabase && relayReady(session.state.value, source,
-                        session.hasGenerationWork || session.generationRunId != null || session.activity.value != null || session.submittingMessage != null,
-                        inbox.items.isNotEmpty() || inbox.guidances.isNotEmpty()))
-                }
                 fun safe406() {
-                    check(!me.rerere.rikkahub.data.sync.BackupTasks.relayBlocked() &&
-                        !me.rerere.rikkahub.data.sync.DevelopmentBackup.relayBlocked())
-                    check(backgroundShellManager.tasks.value.values.none {
-                        it.conversationId == source.id && it.status == BackgroundShellStatus.RUNNING
-                    })
-                    check(sessionManager.snapshot().none {
-                        it.state.value.parentConversationId == source.id && it.hasGenerationWork
-                    })
                     if (!caller406.isActive) throw kotlinx.coroutines.CancellationException("接力已取消")
-                    check(session.isInitialized && session.incarnation == incarnation406 &&
-                        session.canStartNextTurn && !session.inbox.state.value.paused &&
-                        session.replyMessageId.value == null && session.processingStatus.value == null) { "会话未就绪，请核对后重试" }
-                    checkSource()
+                    session.relayBlock(source, incarnation406)?.let { throw RelayBlocked(it) }
+                    requireRelay(!me.rerere.rikkahub.data.sync.BackupTasks.relayBlocked() &&
+                        !me.rerere.rikkahub.data.sync.DevelopmentBackup.relayBlocked(), "备份或恢复尚未结束")
+                    requireRelay(backgroundShellManager.tasks.value.values.none {
+                        it.conversationId == source.id && it.status == BackgroundShellStatus.RUNNING
+                    }, "请等待后台命令结束")
+                    requireRelay(sessionManager.snapshot().none {
+                        it.state.value.parentConversationId == source.id && it.hasGenerationWork
+                    }, "子任务仍在运行，请查看任务树")
                 }
                 withContext(Dispatchers.IO) {
                     val (request, id) = relayIdentity406(source, body, copyPlan, title)
@@ -3040,13 +3030,16 @@ class ChatService(
                     val state = ledger.getString(slot, null)
                     val pending = "pending:$key"
                     val done = "done:$key"
-                    check(state == null || state == pending || state == done)
-                    check(ledger.getString("owner:$key", null) == if (state == null) null else owner)
-                    val selection = source.relayModelConfig(settingsStore.awaitLoaded())
+                    if (state != null && state != pending && state != done) throw RelayUnresolved(id)
+                    if (ledger.getString("owner:$key", null) != (if (state == null) null else owner)) throw RelayUnresolved(id)
+                    val selection = try { source.relayModelConfig(settingsStore.awaitLoaded()) }
+                    catch (e: IllegalStateException) {
+                        if (e is CancellationException) throw e
+                        if (state != null) throw RelayUnresolved(id)
+                        throw RelayBlocked("模型已变化、不可用或有提供商覆盖，请核对来源模型并重新选择")
+                    }
                     if (state == pending) {
-                        check(ledger.getString("route:$key", null) == selection.modelRoute) {
-                            "未完成的接力模型或提供商无法核实，请核对后重新发起"
-                        }
+                        if (ledger.getString("route:$key", null) != selection.modelRoute) throw RelayUnresolved(id)
                     }
                     fun record406(phase: String) {
                         val editor = ledger.edit().putString(slot, phase).putString("owner:$key", owner)
@@ -3058,45 +3051,64 @@ class ChatService(
                         check(editor.commit()) { "接力记录写入失败，请按原内容重试" }
                     }
                     // A lookup error is NOT proof of absence. Never touch a published composer.
-                    val existing = conversationRepo.getConversationSummary(id)
+                    val existing = try { conversationRepo.getConversationSummary(id) } catch (e: CancellationException) { throw e } catch (_: Exception) { throw RelayUnresolved(id) }
                     if (existing != null) {
-                        check(state != null && findRelay(source.id, id) == id) { "接力目标不匹配" }
-                        check(existing.config?.chatModelId == selection.chatModelId &&
+                        if (state == null || findRelay(source.id, id) != id) throw RelayUnresolved(id)
+                        if (!(existing.config?.chatModelId == selection.chatModelId &&
                             existing.config?.modelRoute == selection.modelRoute && existing.config?.relayIsolated == true
-                        ) { "已有接力的模型或提供商不同，请手动核对目标会话" }
-                        record406(done)
+                        )) throw RelayUnresolved(id)
+                        try { record406(done) } catch (_: Exception) { throw RelayUnresolved(id) }
                         return@withContext id
                     }
-                    check(state != done) { "接力目标已删除，不重复创建" }
+                    requireRelay(state != done, "目标会话已删除，不能重复创建同一份接力")
                     safe406()
-                    session.flush()
+                    try { session.flush() }
+                    catch (e: CancellationException) { throw e }
+                    catch (_: Exception) { throw RelayBlocked("来源会话保存失败，请检查存储空间") }
                     safe406()
-                    check(conversationRepo.getChildConversationSummaries(source.id).none {
-                        it.subAgentState == SUB_AGENT_STATE_RUNNING || it.subAgentState == SUB_AGENT_STATE_WAITING_APPROVAL
-                    })
-                    val target = source.relayTarget(copyPlan, title).copy(id = id, config = selection)
+                    val children = try { conversationRepo.relayChildStates(source.id) }
+                    catch (e: CancellationException) { throw e }
+                    catch (_: Exception) { throw RelayBlocked("无法读取子任务状态，请稍后重试") }
+                    val waiting = children.count { it == SUB_AGENT_STATE_WAITING_APPROVAL }
+                    val running = children.count { it == SUB_AGENT_STATE_RUNNING }
+                    requireRelay(waiting == 0, "任务树中有 $waiting 个子任务等待审批")
+                    requireRelay(running == 0, "仍有 $running 个子任务标记为运行中，请核对任务树")
+                    val target = try { source.relayTarget(copyPlan, title).copy(id = id, config = selection) }
+                    catch (_: IllegalArgumentException) {
+                        throw RelayBlocked(if (copyPlan) "请检查清单层级、重复 ID、长度或标题" else "请检查新会话标题")
+                    }
                     val drafts = me.rerere.rikkahub.data.chat.ComposerDrafts.prefs(context)
                     val draft = drafts.getString(key, null)
-                    check(draft == null || (state == pending && draft == body)) { "目标草稿冲突" }
-                    check(sessionManager.get(id) == null && !conversationRepo.existsConversationById(id))
+                    requireRelay(draft == null || (state == pending && draft == body), "目标草稿已有不同内容，未覆盖")
+                    if (sessionManager.get(id) != null || conversationRepo.existsConversationById(id)) throw RelayUnresolved(id)
                     safe406()
-                    record406(pending)
+                    try { record406(pending) } catch (e: IllegalStateException) {
+                        if (e is CancellationException) throw e
+                        throw RelayBlocked("写入接力登记失败，请检查存储空间")
+                    }
                     withContext(NonCancellable) {
                         safe406()
-                        check(source.relayModelConfig(settingsStore.settingsFlow.value) == selection) {
-                            "接力模型或提供商已变化，请重新确认"
-                        }
-                        check(drafts.getString(key, null) == draft)
-                        check(drafts.edit().putString(key, body).commit())
+                        requireRelay(runCatching { source.relayModelConfig(settingsStore.settingsFlow.value) }.getOrNull() == selection,
+                            "接力模型或提供商已变化，请重新确认")
+                        requireRelay(drafts.getString(key, null) == draft, "目标草稿已变化，未覆盖")
+                        requireRelay(drafts.edit().putString(key, body).commit(),
+                            "目标草稿写入失败，请检查存储空间")
+                        safe406()
                         try {
-                            safe406()
                             conversationRepo.insertRelay(source, target, title)
                         } catch (failure: Exception) {
-                            // Post-commit errors are possible. Preserve pending + draft on uncertain reads.
-                            if (findRelay(source.id, id) != id) throw failure
+                            // The FTS index can throw after the Room transaction was committed.
+                            val present = try { conversationRepo.existsConversationById(id) }
+                                catch (_: Exception) { throw RelayUnresolved(id) }
+                            if (!present) {
+                                if (failure is RelayBlocked) throw failure
+                                throw RelayBlocked("未创建会话，请检查存储空间、来源配置和清单后重新预览")
+                            }
                         }
-                        check(findRelay(source.id, id) == id) { "接力结果待核实，请按原内容重试" }
-                        record406(done)
+                        try {
+                            if (findRelay(source.id, id) != id) throw RelayUnresolved(id)
+                            record406(done)
+                        } catch (_: Exception) { throw RelayUnresolved(id) }
                         id
                     }
                 }

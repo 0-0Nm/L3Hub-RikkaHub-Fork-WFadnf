@@ -85,9 +85,14 @@ internal fun RelayStrip(source: Conversation, tokens: Int?, capacity: Int?, assi
             try {
                 val id = create(source, "含 AI 候选，需独立核对。\n" + handoverText(proposal.fields), false, proposal.title)
                 val navigate = safe(automatic)
+                if (navigate) {
+                    try { open(id) } catch (e: CancellationException) { throw e }
+                    catch (_: Exception) { proposal.uncertain(id); return@launch }
+                }
                 HandoverCandidates.drop(source.id, proposal)
-                if (navigate) open(id)
             } catch (e: CancellationException) { proposal.uncertain(); throw e }
+            catch (e: me.rerere.rikkahub.service.RelayBlocked) { proposal.blocked(e.reason) }
+            catch (e: me.rerere.rikkahub.service.RelayUnresolved) { proposal.uncertain(e.target) }
             catch (_: Exception) { proposal.uncertain() }
         }
     }
@@ -111,11 +116,12 @@ internal fun RelayStrip(source: Conversation, tokens: Int?, capacity: Int?, assi
                 Text("接力 · " + proposal.title.ifBlank { "原会话标题续号" }, maxLines = 1,
                     overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleSmall)
                 Text(when {
-                    uncertain -> "创建结果待核对，请先检查会话列表"
+                    uncertain -> "结果待核对，请打开预览检查本次目标"
                     busy -> "正在创建未发送草稿…"
                     stale -> "用户消息已变化 · 仅可核对或撤销"
                     blocked != null -> (if (paused) "已暂停 · " else "") + blocked
                     active -> "${seconds} 秒后打开草稿 · 不带清单，不发送"
+                    paused && proposal.problem != null -> proposal.problem.orEmpty()
                     paused && eligible -> "已暂停 · 恢复后重新计时 5 秒"
                     proposal.fields.last().isNotBlank() -> "在途栏有内容 · 请先核对"
                     proposal.requested && mode == 2 -> "无有效预约 · 仅手动确认"

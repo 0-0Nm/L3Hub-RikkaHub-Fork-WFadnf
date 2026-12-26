@@ -14,6 +14,9 @@ import me.rerere.rikkahub.data.repository.LightConversationEntity
 
 @Dao
 interface ConversationDAO {
+    @Query("SELECT sub_agent_state FROM conversationentity WHERE parent_conversation_id = :parentId")
+    suspend fun relayChildStates(parentId: String): List<String>
+
     @Query("SELECT * FROM conversationentity ORDER BY is_pinned DESC, update_at DESC")
     fun getAll(): Flow<List<ConversationEntity>>
 

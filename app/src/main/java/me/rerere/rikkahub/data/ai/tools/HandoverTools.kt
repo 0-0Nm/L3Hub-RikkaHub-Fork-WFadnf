@@ -39,14 +39,23 @@ internal class Candidate(
     private val status = MutableStateFlow(RelayPhase.Ready)
     val phase = status.asStateFlow()
     fun pause() = status.compareAndSet(RelayPhase.Ready, RelayPhase.Paused)
-    fun resume() = status.compareAndSet(RelayPhase.Paused, RelayPhase.Ready)
+    fun resume(): Boolean { problem = null; return status.compareAndSet(RelayPhase.Paused, RelayPhase.Ready) }
     fun invalidate() {
         status.compareAndSet(RelayPhase.Ready, RelayPhase.Stale)
         status.compareAndSet(RelayPhase.Paused, RelayPhase.Stale)
     }
     fun claim(auto: Boolean): Boolean = status.compareAndSet(RelayPhase.Ready, RelayPhase.Creating) ||
         (!auto && status.compareAndSet(RelayPhase.Paused, RelayPhase.Creating))
-    fun uncertain() = status.compareAndSet(RelayPhase.Creating, RelayPhase.Uncertain)
+    @Volatile var problem: String? = null
+    @Volatile var unresolvedTarget: Uuid? = null
+    fun blocked(reason: String) {
+        problem = reason
+        status.compareAndSet(RelayPhase.Creating, RelayPhase.Paused)
+    }
+    fun uncertain(target: Uuid? = null): Boolean {
+        unresolvedTarget = target
+        return status.compareAndSet(RelayPhase.Creating, RelayPhase.Uncertain)
+    }
 }
 internal object HandoverCandidates {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)

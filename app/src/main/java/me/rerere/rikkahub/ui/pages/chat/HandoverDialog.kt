@@ -40,6 +40,14 @@ internal fun HandoverDialog(conversation: Conversation, assistantName: String, b
     val seed = remember { preparedCandidate }
     val candidates by HandoverCandidates.state.collectAsState()
     val candidate = candidates[conversation.id]
+    var sourceLabel by remember { mutableStateOf(when {
+        seed != null -> "AI 候选"
+        preparedNote != null -> "本地清单摘要"
+        else -> "手动编辑"
+    }) }
+    var adopted by remember { mutableStateOf(seed) }
+    var unresolvedTarget by remember { mutableStateOf(seed?.unresolvedTarget) }
+
     var review by remember(candidate) { mutableStateOf(false) }
     var usedAI by remember { mutableStateOf(seed != null) }
     val fields = remember {
@@ -168,7 +176,7 @@ internal fun HandoverDialog(conversation: Conversation, assistantName: String, b
     val oversized = remember(body) { body != null && body.encodeToByteArray().size > 131072 }
     val issue = when {
         body == null -> null
-        uncertain -> "创建结果未确认，请先检查会话列表，不要重复创建。"
+        uncertain -> if (unresolvedTarget != null) "结果待核实，请核对本次目标，勿重复创建" else "暂时无法确认，请先检查会话列表"
         stale -> "清单已变更，请返回编辑，重新填入或手动核对未做栏。"
         oversized -> "正文超过 128 KiB，请缩短后接力。仍可导出。"
         !relayReady(conversation, baseline, blocked, false) -> "会话已变化或有生成、审批、排队或引导。处理后请重新预览。"
@@ -186,11 +194,14 @@ internal fun HandoverDialog(conversation: Conversation, assistantName: String, b
                     TextButton(enabled = !busy, onClick = { close() }) {
                         Text(if (body == null) "关闭" else "返回编辑")
                     }
-                    Text(if (body == null) "会话接力" else "接力预览",
-                        Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+                    Text(if (body == null) "会话接力" else "接力预览", maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
                     if (body == null) Text("$filled / ${fields.size} 栏", Modifier.padding(end = 12.dp),
                         color = colors.primary, style = MaterialTheme.typography.labelLarge)
-                    else HandoverModes(rawView) { rawView = it }
+                }
+                Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text(sourceLabel, Modifier.weight(1f), style = MaterialTheme.typography.labelMedium)
+                    if (body != null) HandoverModes(rawView) { rawView = it }
                 }
                 HorizontalDivider()
                 if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
@@ -222,6 +233,7 @@ internal fun HandoverDialog(conversation: Conversation, assistantName: String, b
                             Text("${conversation.title.ifBlank { "未命名会话" }} · $assistantName", style = MaterialTheme.typography.titleSmall)
                             Text("${me.rerere.rikkahub.BuildConfig.VERSION_NAME} · 清单 ${conversation.todos.size} 项")
                             Button(enabled = !busy, onClick = {
+                                sourceLabel = if (filled == 0) "本地清单摘要" else "混合编辑 · 本地补空"
                                 val draft = localHandover(conversation.title, assistantName, conversation.todos, blocked)
                                 val merged = mergeEmpty(fields, draft)
                                 if (fields[3].isBlank() && draft[3].isNotBlank()) tasksFrom = conversation.todos.toList()
@@ -240,6 +252,7 @@ internal fun HandoverDialog(conversation: Conversation, assistantName: String, b
                                             TextButton(enabled = !busy && fields[i].isBlank(), onClick = {
                                                 if (fields[i].isBlank() && HandoverCandidates.state.value[conversation.id] === candidate) {
                                                     fields[i] = text; usedAI = true; editing = i
+                                                    adopted = candidate; sourceLabel = "混合编辑 · AI 补空"
                                                 }
                                             }) { Text(if (fields[i].isBlank()) "采纳此栏" else "已有内容，保留原文") }
                                         }
@@ -248,7 +261,10 @@ internal fun HandoverDialog(conversation: Conversation, assistantName: String, b
                                         if (HandoverCandidates.state.value[conversation.id] === candidate) {
                                             if (!touched && successor.isBlank()) successor = candidate.title
                                             val merged = mergeEmpty(fields, candidate.fields)
-                                            if (fields.toList() != merged) usedAI = true
+                                            if (fields.toList() != merged) {
+                                                usedAI = true; adopted = candidate
+                                                sourceLabel = if (filled == 0) "AI 候选" else "混合编辑 · AI 补空"
+                                            }
                                             merged.forEachIndexed { i, text -> fields[i] = text }
                                             review = false
                                         }
@@ -310,6 +326,7 @@ internal fun HandoverDialog(conversation: Conversation, assistantName: String, b
                                         record.values.forEachIndexed { i, text -> fields[i] = text }
                                         successor = record.title; savedTitle = record.title; touched = true
                                         savedFields = record.values; usedAI = record.ai; tasksFrom = null
+                                adopted = null; sourceLabel = "已存草稿"
                                         notice = "已载入 ${record.captured} 的七栏快照，请重新核实进度。"
                                     }
                                 }) { Text("载入交接草稿 · 仅限空白表单") }
@@ -373,14 +390,14 @@ internal fun HandoverDialog(conversation: Conversation, assistantName: String, b
                 HorizontalDivider()
                 Column(Modifier.widthIn(max = 760.dp).fillMaxWidth().padding(horizontal = 12.dp)) {
                     if (body != null && created == null) {
-                        if (issue != null) Text(issue, color = colors.error, style = MaterialTheme.typography.bodySmall)
+                        if (issue != null && (!uncertain || notice.isBlank())) Text(issue, color = colors.error, style = MaterialTheme.typography.bodySmall)
                         if (baseline.todos.isNotEmpty()) Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
-                            Checkbox(checked = copyPlan, enabled = !busy && created == null,
+                            Checkbox(checked = copyPlan, enabled = !busy && !uncertain && created == null,
                                 onCheckedChange = { copyPlan = it; armed = false })
                             Column(Modifier.weight(1f)) {
                                 Text("携带独立清单 · ${baseline.todos.size} 项")
                                 Text("可能随请求发给模型", style = MaterialTheme.typography.bodySmall)
-                                if (usedAI) seed?.planAdvice?.let { advice ->
+                                if (usedAI) adopted?.planAdvice?.let { advice ->
                                     Text("AI 建议：$advice", style = MaterialTheme.typography.bodySmall, color = colors.primary)
                                 }
                             }
@@ -408,17 +425,44 @@ internal fun HandoverDialog(conversation: Conversation, assistantName: String, b
                                 } catch (_: Exception) { busy = false; notice = "无法打开文件选择器。" }
                             }) { Text("导出原文") }
                             val target = created
-                            if (target != null) TextButton(enabled = !busy, onClick = { onCreated(target) }) { Text("打开已创建的草稿") }
+                            val pendingId = unresolvedTarget
+                            if (target != null) TextButton(enabled = !busy, onClick = {
+                                try { onCreated(target) } catch (_: Exception) { notice = "已创建，打开失败，请从列表进入" }
+                            }) { Text("打开已创建的草稿") }
+                            else if (uncertain && pendingId != null) TextButton(enabled = !busy, onClick = {
+                                busy = true
+                                scope.launch {
+                                    try {
+                                        if (findRelay(pendingId) == pendingId) {
+                                            created = pendingId
+                                            uncertain = false
+                                            notice = "已找到本次目标，不会重新创建"
+                                        } else notice = "未找到匹配的目标记录，请检查会话列表"
+                                    } catch (e: CancellationException) { throw e }
+                                    catch (_: Exception) { notice = "读取失败，请稍后重新核对" }
+                                    finally { busy = false }
+                                }
+                            }) { Text("核对本次目标") }
                             else Button(modifier = Modifier.weight(1f), enabled = !busy && issue == null, onClick = {
                                 if (!armed) armed = true else if (!busy && created == null) {
                                     busy = true
                                     scope.launch {
                                         try {
+                                            notice = ""
                                             val id = createRelay(baseline, body, copyPlan, successor)
                                             created = id
                                             onCreated(id)
                                         } catch (e: CancellationException) { throw e }
-                                        catch (_: Exception) { uncertain = true; link = receipts.getString(key, null); notice = "未确认接力，请先检查会话列表，不要重复创建。" }
+                                        catch (e: me.rerere.rikkahub.service.RelayBlocked) {
+                                            notice = "${e.reason}（本次未新建）"
+                                        }
+                                        catch (e: me.rerere.rikkahub.service.RelayUnresolved) {
+                                            unresolvedTarget = e.target; uncertain = true
+                                        }
+                                        catch (_: Exception) {
+                                            if (created != null) notice = "已创建，打开失败，请从列表进入"
+                                            else uncertain = true
+                                        }
                                         finally { busy = false; armed = false }
                                     }
                                 }

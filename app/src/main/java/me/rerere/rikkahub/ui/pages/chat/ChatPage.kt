@@ -752,10 +752,10 @@ private fun ChatPageContent(
             findRelay = vm::findRelay,
             onCreated = { id ->
                 if (latestConversation.id == conversation.id) {
+                    navigateToChatPage(navController, chatId = id)
                     preparedNote = null
                     preparedCandidate = null
                     showHandover = false
-                    navigateToChatPage(navController, chatId = id)
                 }
             }, onClose = { preparedNote = null; preparedCandidate = null; showHandover = false })
     }
@@ -1253,7 +1253,7 @@ private fun ChatPageContent(
                                         vm.conversation.value != conversation -> "会话正在更新"
                                         input != null -> input
                                         conversation.isAwaitingToolApproval -> "等待工具审批"
-                                        messageQueue.paused || queue.paused -> "消息队列已暂停"
+                                        (messageQueue.paused || queue.paused) && (messageQueue.items.isNotEmpty() || queue.items.isNotEmpty()) -> "消息队列已暂停"
                                         messageQueue.items.isNotEmpty() || queue.items.isNotEmpty() -> "有排队消息"
                                         messageQueue.guidances.isNotEmpty() || queue.guidances.isNotEmpty() -> "有排队引导"
                                         liveGuidanceClaims != null || vm.liveGuidanceClaims.value != null || liveGuidanceEntries.isNotEmpty() -> "引导尚未处理完"

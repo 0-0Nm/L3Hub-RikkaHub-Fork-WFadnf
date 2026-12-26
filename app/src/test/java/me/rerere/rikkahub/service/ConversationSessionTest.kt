@@ -20,6 +20,7 @@ import me.rerere.ai.core.MessageRole
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.data.model.Conversation
+import me.rerere.rikkahub.data.model.relayTarget
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -30,6 +31,38 @@ import org.junit.Test
 import kotlin.uuid.Uuid
 
 class ConversationSessionTest {
+    @Test fun relayCopies101RowsWithoutDependingOnEarlierTarget() {
+        val rows = List(101) { i -> me.rerere.rikkahub.data.model.TodoItem(
+            content = "任务 $i", id = "t$i", parentId = if (i == 0) null else "t0") }
+        val source = Conversation.ofId(Uuid.random()).copy(todos = rows)
+        val earlier = source.relayTarget(false, "月球咖啡馆")
+        val next = source.relayTarget(true, "工程接续")
+        assertTrue(earlier.todos.isEmpty())
+        assertEquals(rows, next.todos)
+        assertFalse(rows === next.todos)
+        assertTrue(next.todos.zip(rows).all { (copy, original) -> copy !== original })
+    }
+
+    @Test fun completedReplyAndEmptyPausedQueueDoNotBlockRelay() = runBlocking {
+        val id = Uuid.random()
+        val store = FakeConversationStore(Conversation.ofId(id))
+        val session = ConversationSession(id, Conversation.ofId(id), this, store, {})
+        session.initialize(load = { store.persisted })
+        session.replyMessageId.value = Uuid.random()
+        val saved = session.finishGeneration()
+        assertNotNull(session.replyMessageId.value)
+        assertNull(session.relayBlock(saved, session.incarnation))
+        session.inbox.pause()
+        assertNull(session.relayBlock(saved, session.incarnation))
+        assertTrue(session.inbox.state.value.paused)
+        assertNotNull(session.relayBlock(saved.copy(title = "changed"), session.incarnation))
+        session.processingStatus.value = "busy"
+        assertNotNull(session.relayBlock(saved, session.incarnation))
+        session.processingStatus.value = null
+        session.inbox.enqueueFirst(listOf(UIMessagePart.Text("queued")))
+        assertNotNull(session.relayBlock(saved, session.incarnation))
+    }
+
     @Test fun planImportRequiresBothStoresToBeEmpty() = runBlocking {
         val id = Uuid.random()
         val store = FakeConversationStore(Conversation.ofId(id))

@@ -380,12 +380,14 @@ class ConversationRepository(
         }.toMap()
     }
 
+    internal suspend fun relayChildStates(id: Uuid): List<String> = conversationDAO.relayChildStates(id.toString())
+
     internal suspend fun insertRelay(source: Conversation, target: Conversation, title: String) {
         check(source.assistantId == target.assistantId && source.id != target.id)
         insertResolved {
             val stored = checkNotNull(getConversationSummary(source.id))
-            check(stored.config == source.config) { "来源会话配置已改变，请重新确认接力" }
-            check(stored.todos == source.todos && stored.folderId == source.folderId && stored.title == source.title)
+            me.rerere.rikkahub.service.requireRelay(stored.config == source.config, "来源配置已变化，请重新打开会话核对")
+            me.rerere.rikkahub.service.requireRelay(stored.todos == source.todos && stored.folderId == source.folderId && stored.title == source.title, "清单、文件夹或标题已变化，请重新预览")
             val folder = source.folderId?.let { database.folderDao().getFolderById(it.toString()) }
             val titles = if (title.isBlank()) getTitlesOfAssistant(source.assistantId) else emptySet()
             target.copy(
