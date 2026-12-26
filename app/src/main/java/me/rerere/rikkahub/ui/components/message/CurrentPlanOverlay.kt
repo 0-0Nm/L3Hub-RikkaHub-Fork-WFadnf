@@ -63,9 +63,9 @@ import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.effectiveBackgroundEffect
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.TodoItem
+import me.rerere.rikkahub.data.model.executionSummary
 import me.rerere.rikkahub.data.model.TodoStatus
 import me.rerere.rikkahub.data.model.hasActiveTodo
-import me.rerere.rikkahub.data.model.todoLeaves
 import me.rerere.rikkahub.ui.components.ui.effectSurface
 import me.rerere.rikkahub.ui.components.ui.effectSurfaceAlpha
 import me.rerere.rikkahub.ui.theme.LocalFullWidthComponents
@@ -94,9 +94,9 @@ internal fun CurrentPlanOverlay(
     val active = todos.hasActiveTodo()
     var headerSize by remember { mutableStateOf(IntSize.Zero) }
     var panelSize by remember { mutableStateOf(IntSize.Zero) }
-    val leaves = remember(todos) { todos.todoLeaves() }
-    val completed = leaves.count { it.status == TodoStatus.COMPLETED }
-    val countable = leaves.count { it.status != TodoStatus.CANCELLED }
+    val execution = remember(todos) { todos.executionSummary() }
+    val completed = execution.completed
+    val countable = execution.countable
     val density = LocalDensity.current
     val square = LocalFullWidthComponents.current
     val shape = JoinedPlanShape(
@@ -140,7 +140,7 @@ internal fun CurrentPlanOverlay(
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier
                 .onSizeChanged { headerSize = it }
-                .semantics(mergeDescendants = true) { stateDescription = "$progress · 共 ${todos.size} 项" }
+                .semantics(mergeDescendants = true) { stateDescription = execution.explain() }
                 .clickable(role = Role.Button) { onExpandPlan(!expanded) }
                 .padding(horizontal = 12.dp, vertical = 6.dp),
         ) {
@@ -203,6 +203,7 @@ internal fun CurrentPlanOverlay(
                     } else {
                         Column(modifier = Modifier.fillMaxWidth().padding(16.dp)) {
                             Text(emptyTitle, style = MaterialTheme.typography.titleSmall)
+                            if (todos.isNotEmpty()) Text(execution.explain(), style = MaterialTheme.typography.bodySmall)
                             Spacer(Modifier.height(8.dp))
                             Text(
                                 stringResource(R.string.todo_plan_empty_desc),

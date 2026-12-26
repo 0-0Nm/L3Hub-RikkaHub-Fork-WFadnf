@@ -250,3 +250,17 @@ internal class TodoBranchSnapshot private constructor(
         }
     }
 }
+
+internal data class ExecutionSummary(val nodes: Int, val leaves: List<TodoItem>) {
+    val parents = nodes - leaves.size
+    val completed = leaves.count { it.status == TodoStatus.COMPLETED }
+    val cancelled = leaves.count { it.status == TodoStatus.CANCELLED }
+    val countable = leaves.size - cancelled
+    fun explain(): String {
+        val ratio = if (countable == 0) "无可执行项" else "$completed/$countable"
+        return "共 $nodes 个节点：$parents 个父节点、${leaves.size} 个末级任务。" +
+            "执行进度 $ratio，只统计末级任务，已取消 $cancelled 个不计入分母。"
+    }
+}
+
+internal fun List<TodoItem>.executionSummary() = ExecutionSummary(size, todoLeaves())

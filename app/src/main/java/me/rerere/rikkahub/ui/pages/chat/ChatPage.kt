@@ -161,6 +161,8 @@ import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.Folder
 import me.rerere.rikkahub.data.model.GuidanceMode
 import me.rerere.rikkahub.data.model.TodoItem
+import me.rerere.rikkahub.data.model.relayReviewLabel
+import me.rerere.rikkahub.data.model.executionSummary
 import me.rerere.rikkahub.data.model.effectiveContextWindow
 import me.rerere.rikkahub.data.ai.tools.Candidate
 import me.rerere.rikkahub.data.ai.tools.HandoverCandidates
@@ -1345,6 +1347,12 @@ private fun ChatPageContent(
                                 }
                             }
                         } else {
+                            if (previousLink != null && conversation.messageNodes.isEmpty()) {
+                                relayReviewLabel(previousLink, inputState.editingMessage == null, inputState.textContent.text)?.let { label ->
+                                    Text(label, modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+                                }
+                            }
                             suggestionUndo?.let { ticket ->
                                 if (ticket.after.snapshot.textVersion === inputState.textContent.text) {
                                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
@@ -1751,8 +1759,9 @@ private fun ChatPageContent(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             androidx.compose.material3.Checkbox(checked = copyPlan, onCheckedChange = null)
-                            Text("复制当前清单（${conversation.todos.size} 项）", Modifier.padding(start = 8.dp))
+                            Text("复制当前清单（${conversation.todos.size} 个节点）", Modifier.padding(start = 8.dp))
                         }
+                        Text(conversation.todos.executionSummary().explain(), style = MaterialTheme.typography.bodySmall)
                         Text(if (copyPlan) "复制创建时的最新进度，不是这条消息当时的记录。两个清单之后各自修改。"
                             else "新分支的清单为空，原会话不受影响。")
                     }

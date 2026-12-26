@@ -80,6 +80,7 @@ import me.rerere.rikkahub.data.model.GuidanceMode
 import me.rerere.rikkahub.data.model.MAX_TODO_TEXT_CHARS
 import me.rerere.rikkahub.data.model.TodoBranchSnapshot
 import me.rerere.rikkahub.data.model.TodoItem
+import me.rerere.rikkahub.data.model.executionSummary
 import me.rerere.rikkahub.data.model.TodoStatus
 import me.rerere.rikkahub.data.model.addTodo
 import me.rerere.rikkahub.data.model.addTodoChild
@@ -157,7 +158,8 @@ internal fun ConversationTodoCard(
     var request by remember { mutableStateOf<BranchRequest?>(null) }
     val guide = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)
     val groupedIds = remember(todos) { todos.mapNotNull { it.parentId }.toSet() }
-    val leaves = remember(todos, groupedIds) { todos.filterNot { it.id in groupedIds } }
+    val execution = remember(todos) { todos.executionSummary() }
+    val leaves = execution.leaves
     val displayIndices = remember(todos, openFirst) {
         todoDisplayIndices(todos.map { item ->
             val id = item.id
@@ -199,10 +201,9 @@ internal fun ConversationTodoCard(
         }
     }
     LaunchedEffect(editable) { if (!editable) request = null }
-    val completed = leaves.count { it.status == TodoStatus.COMPLETED }
-    val cancelled = leaves.count { it.status == TodoStatus.CANCELLED }
-    // 取消掉的项不进分母：用户取消了不该做的事，进度条不该因此永远差一格
-    val countable = leaves.size - cancelled
+    val completed = execution.completed
+    val cancelled = execution.cancelled
+    val countable = execution.countable
     val current = leaves.firstOrNull { it.status == TodoStatus.IN_PROGRESS }
         ?: leaves.firstOrNull { it.status == TodoStatus.PENDING }
     // 全做完和「剩下的都取消了」是两回事，别都说成「全部完成」
@@ -289,6 +290,8 @@ internal fun ConversationTodoCard(
                     verticalArrangement = Arrangement.spacedBy(1.dp),
                 ) {
                     if (hasTodos) {
+                        Text(execution.explain(), style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant)
                         LazyColumn(
                             state = todoListScrollState,
                             verticalArrangement = Arrangement.spacedBy(1.dp),

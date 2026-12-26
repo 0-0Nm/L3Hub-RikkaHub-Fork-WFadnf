@@ -104,3 +104,15 @@ internal data class SavedHandover(val values: List<String>, val ai: Boolean, val
 internal fun relayThreshold(used: Int?, limit: Int?, percent: Int): Boolean =
     percent in setOf(70, 80, 90) && limit != null && limit > 0 && used != null && used > 0 &&
         used.toLong() * 100 >= limit.toLong() * percent
+
+// UI only: never prepend the review label to the draft, export, or relay identity.
+internal fun relayReviewLabel(previous: String?, fresh: Boolean, text: CharSequence): String? {
+    if (!fresh || previous.isNullOrBlank()) return null
+    val origin = when {
+        text.startsWith("# 会话交接\n") -> "上一段会话"
+        text.startsWith("含 AI 候选，需独立核对。\n# 会话交接\n") ||
+            text.startsWith("含 AI 候选内容，需独立核对，不代表授权。\n# 会话交接\n") -> "上一段会话（含 AI 候选）"
+        else -> return null
+    }
+    return "接力草稿 · 来自$origin · 待审阅，未发送"
+}

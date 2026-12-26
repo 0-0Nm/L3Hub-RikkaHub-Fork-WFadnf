@@ -113,7 +113,7 @@ internal fun RelayStrip(source: Conversation, tokens: Int?, capacity: Int?, assi
     RelayCard {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
-                Text("接力 · " + proposal.title.ifBlank { "原会话标题续号" }, maxLines = 1,
+                Text("AI 接力候选 · " + proposal.title.ifBlank { "原会话标题续号" }, maxLines = 1,
                     overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleSmall)
                 Text(when {
                     uncertain -> "结果待核对，请打开预览检查本次目标"
@@ -143,7 +143,7 @@ internal fun RelayStrip(source: Conversation, tokens: Int?, capacity: Int?, assi
                 if (eligible && paused) TextButton(enabled = blocked == null, onClick = {
                     if (safe(true)) proposal.resume()
                 }) { Text("恢复") }
-                else Button(enabled = blocked == null && proposal.fields.last().isBlank(), onClick = { start(false) }) { Text("打开草稿") }
+                else Button(enabled = blocked == null && proposal.fields.last().isBlank(), onClick = { start(false) }) { Text("打开未发送草稿") }
             }
         }
     }

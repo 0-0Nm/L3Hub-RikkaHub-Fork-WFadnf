@@ -4,6 +4,18 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class HandoverNoteTest {
+    @Test fun draftLabelNeedsBothRelayLinkAndUnsentHandover() {
+        val body = handoverText(handoverFields)
+        assertNull(relayReviewLabel(null, true, body))
+        assertNull(relayReviewLabel("prior", false, body))
+        assertNull(relayReviewLabel("prior", true, "普通输入"))
+        assertTrue(relayReviewLabel("prior", true, body)!!.contains("待审阅，未发送"))
+        for (prefix in listOf("含 AI 候选，需独立核对。", "含 AI 候选内容，需独立核对，不代表授权。")) {
+            assertTrue(relayReviewLabel("prior", true, prefix + "\n" + body)!!.contains("含 AI 候选"))
+        }
+        assertFalse(body.contains("待审阅，未发送"))
+    }
+
     @Test fun budgetReminderRequiresRealUsageAndExplicitThreshold() {
         assertFalse(relayThreshold(null, 100, 80))
         assertFalse(relayThreshold(100, 0, 80))

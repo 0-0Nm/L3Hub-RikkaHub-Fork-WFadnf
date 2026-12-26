@@ -8,6 +8,25 @@ import org.junit.Test
 
 /** 用户手动编辑清单的那几条纯函数。卡片上的按钮全走这里。 */
 class TodoItemTest {
+    @Test fun nestedExecutionCountsLeavesNotParentsOrCancelledRows() {
+        val groups = List(13) { TodoItem("group", TodoStatus.COMPLETED, "g$it", if (it == 0) null else "g0") }
+        val tasks = List(88) { TodoItem("task", if (it < 9) TodoStatus.COMPLETED else TodoStatus.PENDING,
+            "t$it", "g${1 + it % 12}") }
+        val summary = (groups + tasks).executionSummary()
+        assertEquals(101, summary.nodes)
+        assertEquals(13, summary.parents)
+        assertEquals(88, summary.leaves.size)
+        assertTrue(summary.explain().contains("9/88"))
+        val changed = tasks.mapIndexed { i, task -> if (i in 9..11) task.copy(status = TodoStatus.CANCELLED) else task }
+        val reduced = (groups + changed).executionSummary()
+        assertEquals(3, reduced.cancelled)
+        assertEquals(85, reduced.countable)
+        assertEquals(9, reduced.completed)
+        assertTrue(reduced.explain().contains("9/85"))
+        assertTrue(listOf(TodoItem("x", TodoStatus.CANCELLED)).executionSummary().explain().contains("无可执行项"))
+        assertEquals(1, listOf(TodoItem("legacy")).executionSummary().countable)
+    }
+
 
     private fun item(
         content: String,

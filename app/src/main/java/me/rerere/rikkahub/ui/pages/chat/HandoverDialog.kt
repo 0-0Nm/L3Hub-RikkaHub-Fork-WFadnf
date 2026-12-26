@@ -231,7 +231,7 @@ internal fun HandoverDialog(conversation: Conversation, assistantName: String, b
                         }
                         if (advanced) {
                             Text("${conversation.title.ifBlank { "未命名会话" }} · $assistantName", style = MaterialTheme.typography.titleSmall)
-                            Text("${me.rerere.rikkahub.BuildConfig.VERSION_NAME} · 清单 ${conversation.todos.size} 项")
+                            Text("${me.rerere.rikkahub.BuildConfig.VERSION_NAME} · 清单 ${conversation.todos.size} 个节点")
                             Button(enabled = !busy, onClick = {
                                 sourceLabel = if (filled == 0) "本地清单摘要" else "混合编辑 · 本地补空"
                                 val draft = localHandover(conversation.title, assistantName, conversation.todos, blocked)
@@ -367,6 +367,9 @@ internal fun HandoverDialog(conversation: Conversation, assistantName: String, b
                         }
                     } else {
                         Text(successor.ifBlank { "按原会话标题续号" }, style = MaterialTheme.typography.headlineSmall)
+                        Text("接力草稿 · 来源：$sourceLabel · 待审阅，未发送", color = colors.primary)
+                        if (baseline.todos.isNotEmpty()) Text("原会话清单：" + baseline.todos.executionSummary().explain(),
+                            style = MaterialTheme.typography.bodySmall)
                         if (rawView) {
                             Text("以下为导出原文，不含会话标题和独立清单。", style = MaterialTheme.typography.bodySmall)
                             SelectionContainer {
@@ -395,7 +398,7 @@ internal fun HandoverDialog(conversation: Conversation, assistantName: String, b
                             Checkbox(checked = copyPlan, enabled = !busy && !uncertain && created == null,
                                 onCheckedChange = { copyPlan = it; armed = false })
                             Column(Modifier.weight(1f)) {
-                                Text("携带独立清单 · ${baseline.todos.size} 项")
+                                Text("携带独立清单 · ${baseline.todos.size} 个节点")
                                 Text("可能随请求发给模型", style = MaterialTheme.typography.bodySmall)
                                 if (usedAI) adopted?.planAdvice?.let { advice ->
                                     Text("AI 建议：$advice", style = MaterialTheme.typography.bodySmall, color = colors.primary)
