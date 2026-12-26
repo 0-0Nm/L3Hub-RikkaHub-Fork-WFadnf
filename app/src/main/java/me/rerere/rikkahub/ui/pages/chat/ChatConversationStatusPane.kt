@@ -48,6 +48,7 @@ internal fun ConversationStatusPane(
     liveGuidanceSwipeIds: Set<Uuid> = emptySet(),
     liveGuidanceActionIds: Set<Uuid>,
     modifier: Modifier = Modifier,
+    visibleRows: Float = 2f,
 ) {
     // 和输入区那张一样：全部完成且开了开关时收起清单，引导不受影响
     val hideCompleted = hideCompletedTodos &&
@@ -95,6 +96,7 @@ internal fun ConversationStatusPane(
             modifier = Modifier.fillMaxWidth(),
         )
         LiveGuidanceRows(
+            visibleRows = visibleRows,
             entries = liveGuidanceEntries,
             conversationId = conversationId,
             onModeChange = onLiveGuidanceModeChange,

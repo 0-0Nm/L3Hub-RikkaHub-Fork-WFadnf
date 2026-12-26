@@ -1606,6 +1606,7 @@ private fun ChatPageContent(
                     )
 
                     ChatSidePane.Status -> ConversationStatusPane(
+                    visibleRows = me.rerere.rikkahub.ui.components.ai.guidanceRows(inputState.messageContent.any { it is UIMessagePart.Image }, inputState.textContent.text.isNotBlank()),
                         todos = conversation.todos,
                         guidances = messageQueue.guidances,
                         assistant = assistant,

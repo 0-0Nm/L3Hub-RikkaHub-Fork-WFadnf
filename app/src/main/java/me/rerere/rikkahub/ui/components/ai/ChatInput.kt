@@ -372,6 +372,7 @@ fun ChatInput(
             )
             if (!LocalConversationStatusInSidePanel.current) {
                 LiveGuidanceRows(
+                    visibleRows = guidanceRows(state.messageContent.any { it is UIMessagePart.Image }, state.textContent.text.isNotBlank()),
                     entries = liveGuidanceEntries,
                     conversationId = conversationId,
                     onModeChange = onLiveGuidanceModeChange,

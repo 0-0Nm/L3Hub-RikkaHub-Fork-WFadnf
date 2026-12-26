@@ -1,11 +1,26 @@
 package me.rerere.rikkahub.ui.components.ai
 
+import me.rerere.rikkahub.data.model.LiveGuidance
+import me.rerere.rikkahub.data.model.LiveGuidanceDelivery
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Test
 
 class LiveGuidanceSwipeStateTest {
+    @Test fun capAndAnchorDoNotReorderDelivery() {
+        assertEquals(listOf(2f, 2f, 1.5f, 1f), listOf(guidanceRows(false, false),
+            guidanceRows(false, true), guidanceRows(true, false), guidanceRows(true, true)))
+        val first = LiveGuidance(content = "a", delivery = LiveGuidanceDelivery.DELIVERED)
+        val waiting = LiveGuidance(content = "b")
+        val missed = LiveGuidance(content = "c", delivery = LiveGuidanceDelivery.NOT_USED)
+        val entries = mutableListOf(first, waiting, missed)
+        assertEquals(2, guidanceAnchor(entries))
+        assertEquals(listOf(first, waiting, missed), entries)
+        assertEquals(1, guidanceAnchor(entries.take(2)))
+        assertEquals(0, guidanceAnchor(entries.take(1)))
+    }
+
     private val reveal = 100f
     private val threshold = 200f
 

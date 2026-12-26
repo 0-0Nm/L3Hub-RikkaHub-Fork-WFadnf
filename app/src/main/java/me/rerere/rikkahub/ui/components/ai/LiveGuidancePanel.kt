@@ -3,6 +3,8 @@ package me.rerere.rikkahub.ui.components.ai
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.layout.height
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -62,6 +64,16 @@ import kotlin.math.roundToInt
 import kotlin.math.sign
 import kotlin.uuid.Uuid
 
+internal fun guidanceRows(images: Boolean, text: Boolean) = when {
+    !images -> 2f
+    text -> 1f
+    else -> 1.5f
+}
+
+internal fun guidanceAnchor(entries: List<LiveGuidance>) =
+    entries.indexOfFirst { it.delivery == LiveGuidanceDelivery.NOT_USED }.takeIf { it >= 0 }
+        ?: entries.indexOfFirst { it.delivery == LiveGuidanceDelivery.WAITING }.coerceAtLeast(0)
+
 /** The core owns chronology, retention and legacy migration; never sort/filter this list in UI. */
 @Composable
 fun LiveGuidanceRows(
@@ -73,25 +85,47 @@ fun LiveGuidanceRows(
     conversationId: Uuid? = null,
     actionIds: Set<Uuid> = emptySet(),
     swipeIds: Set<Uuid> = emptySet(),
+    visibleRows: Float = 2f,
 ) {
     if (entries.isEmpty()) return
     key(conversationId) {
-        Column(
-            modifier = modifier.fillMaxWidth().heightIn(max = 240.dp)
-                .verticalScroll(rememberScrollState()).testTag("live_guidance_rows"),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
-            entries.forEach { item ->
-                key(item.id) {
-                    Box(Modifier.testTag("live_guidance_row_${item.id}")) {
-                        LiveGuidancePanel(
-                            guidance = item,
-                            onModeChange = onModeChange,
-                            onNextMessage = onNextMessage,
-                            onCancel = onCancel,
-                            actionPending = item.id in actionIds,
-                            pendingSwipeAllowed = item.id in swipeIds,
-                        )
+        val density = LocalDensity.current
+        val row = 54.dp * density.fontScale.coerceAtLeast(1f)
+        val gap = 4.dp
+        val scroll = rememberScrollState()
+        val anchor = guidanceAnchor(entries)
+        val missed = entries.count { it.delivery == LiveGuidanceDelivery.NOT_USED }
+        var folded by remember { mutableStateOf(false) }
+        if (folded) {
+            TextButton(onClick = { folded = false }, modifier = modifier.fillMaxWidth()) {
+                Text("展开引导 ${entries.size} · 未送达 $missed")
+            }
+            return@key
+        }
+        LaunchedEffect(entries[anchor].id, anchor, missed, visibleRows, density) {
+            scroll.scrollTo(with(density) { (row.roundToPx() + gap.roundToPx()) * anchor })
+        }
+        Row(modifier.fillMaxWidth()) {
+            TextButton(onClick = { folded = true }, modifier = Modifier.width(64.dp)) {
+                Text("收起", maxLines = 1)
+            }
+            Column(
+                modifier = Modifier.weight(1f).heightIn(max = row * visibleRows + gap * (visibleRows - 1f))
+                    .verticalScroll(scroll).testTag("live_guidance_rows"),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                entries.forEach { item ->
+                    key(item.id) {
+                        Box(Modifier.height(row).testTag("live_guidance_row_${item.id}")) {
+                            LiveGuidancePanel(
+                                guidance = item,
+                                onModeChange = onModeChange,
+                                onNextMessage = onNextMessage,
+                                onCancel = onCancel,
+                                actionPending = item.id in actionIds,
+                                pendingSwipeAllowed = item.id in swipeIds,
+                            )
+                        }
                     }
                 }
             }
@@ -285,13 +319,7 @@ fun LiveGuidancePanel(
                     )
                     Text(item.content, style = MaterialTheme.typography.bodySmall,
                         maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    if (item.mode == LiveGuidanceMode.TEMPORARY && notUsed && !actionPending) {
-                        Text(
-                            text = stringResource(R.string.chat_page_guidance_next_round_hint, detailsLabel, nextLabel),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
+
                 }
                 TextButton(
                     onClick = { showDetails = true },
@@ -314,6 +342,13 @@ fun LiveGuidancePanel(
                         LiveGuidanceDelivery.DELIVERED -> R.string.chat_page_live_guidance_delivered
                         LiveGuidanceDelivery.NOT_USED -> R.string.chat_page_live_guidance_not_used
                     }))
+                    if (item.mode == LiveGuidanceMode.TEMPORARY && notUsed && !actionPending) {
+                        Text(
+                            text = stringResource(R.string.chat_page_guidance_next_round_hint, detailsLabel, nextLabel),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                     Text(item.content, modifier = Modifier.testTag("live_guidance_full_content"))
                     Text(stringResource(R.string.chat_page_guidance_mode_hint))
                     // Ordinary focusable controls are the keyboard/switch-access alternative to swiping.
