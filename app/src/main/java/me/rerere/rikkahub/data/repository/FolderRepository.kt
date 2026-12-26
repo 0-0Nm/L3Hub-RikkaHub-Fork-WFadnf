@@ -104,7 +104,8 @@ class FolderRepository(
 
     /** 会话实际使用的工作区，口径见下面那个重载 */
     suspend fun workspaceBindingOf(conversation: Conversation): WorkspaceBinding =
-        workspaceBindingOf(conversation.folderId, conversation.parentConversationId)
+        if (conversation.config?.relayIsolated == true) WorkspaceBinding.None
+        else workspaceBindingOf(conversation.folderId, conversation.parentConversationId)
 
     /**
      * 会话实际使用的工作区。

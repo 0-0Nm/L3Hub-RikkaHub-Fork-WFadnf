@@ -367,7 +367,7 @@ internal fun HandoverDialog(conversation: Conversation, assistantName: String, b
                             if (extra.isNotBlank()) Text(extra.lines().joinToString("\n") { it.removePrefix("## ").replaceFirst(Regex("^- "), "• ") })
                         }
                         HorizontalDivider()
-                        Text("同一助手及有效原文件夹的当前工作区绑定。仅创建未发送草稿，不复制历史、附件或审批。")
+                        Text("沿用当前助手、可核实的模型及有效原文件夹。仅保存草稿，不复制历史、附件、工作区或单次审批。")
                     }
                 }
                 HorizontalDivider()

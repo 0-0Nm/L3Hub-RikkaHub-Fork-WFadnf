@@ -170,15 +170,19 @@ fun ChatDrawerContent(
     val activity = context as ComponentActivity
     val drawerVm: ChatDrawerVM = koinViewModel(viewModelStoreOwner = activity)
 
-    val folders by drawerVm.folders.collectAsStateWithLifecycle()
     val bindableWorkspaces by drawerVm.workspaces.collectAsStateWithLifecycle()
-    val memoryDreaming by drawerVm.memoryDreaming.collectAsStateWithLifecycle()
+    val memoryDreaming = key(drawerVm, settings.assistantId) {
+        remember { drawerVm.memoryDreamingFor(settings.assistantId) }.collectAsStateWithLifecycle(false).value
+    }
     val collapsedDates by drawerVm.collapsedDates.collectAsStateWithLifecycle()
     val collapsedFolders by drawerVm.collapsedFolders.collectAsStateWithLifecycle()
     var horizontal by rememberSharedPreferenceBoolean("drawer_history_horizontal", false)
-    val snapshot by drawerVm.history.collectAsStateWithLifecycle()
+    val snapshot = key(drawerVm, settings.assistantId) {
+        remember { drawerVm.historyFor(settings.assistantId) }.collectAsStateWithLifecycle<DrawerHistory?>(null).value
+    }
     val history = snapshot?.takeIf { it.assistantId == settings.assistantId }
     // 偏好钩子的 setter 会记住第一次的键，切助手时必须重建整个钩子。
+    val folders = history?.folders.orEmpty()
     var savedFolder by key(settings.assistantId) {
         rememberSharedPreferenceString(drawerFolderPreference(settings.assistantId.toString()))
     }
@@ -203,7 +207,7 @@ fun ChatDrawerContent(
 
     val drawerSortOrder = settings.displaySetting.conversationSortOrder
     // 换排序方式时重建列表状态，回到顶部，不留在另一种排序下的位置
-    val verticalListState = remember(drawerSortOrder) {
+    val verticalListState = remember(settings.assistantId, drawerSortOrder) {
         LazyListState(
             firstVisibleItemIndex = drawerVm.verticalScrollIndex.toListItemIndex(listHeaderCount),
             firstVisibleItemScrollOffset = drawerVm.verticalScrollOffset,

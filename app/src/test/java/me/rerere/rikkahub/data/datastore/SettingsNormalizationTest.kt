@@ -7,7 +7,7 @@ import kotlin.uuid.Uuid
 
 class SettingsNormalizationTest {
     @Test
-    fun `allowed sub-agents drop missing, unmarked and self ids`() {
+    fun `normalization preserves restrictions even for missing, unmarked and self ids`() {
         val dispatcherId = Uuid.random()
         val target = Assistant(id = Uuid.random(), name = "target", isSubAgent = true)
         val unmarked = Assistant(id = Uuid.random(), name = "unmarked")
@@ -23,7 +23,7 @@ class SettingsNormalizationTest {
             .assistants
             .first { it.id == dispatcherId }
 
-        assertEquals(setOf(target.id), normalized.allowedSubAgentIds)
+        assertEquals(dispatcher.allowedSubAgentIds, normalized.allowedSubAgentIds)
     }
 
     @Test

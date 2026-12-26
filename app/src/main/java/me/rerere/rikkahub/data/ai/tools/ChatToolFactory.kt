@@ -10,7 +10,6 @@ import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.data.ai.mcp.McpManager
 import me.rerere.rikkahub.data.ai.tools.local.ASK_USER_TOOL_NAME
 import me.rerere.rikkahub.data.ai.tools.local.LocalTools
-import me.rerere.rikkahub.data.ai.tools.local.LocalToolOption
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.files.FileFolders
 import me.rerere.rikkahub.data.model.Assistant
@@ -112,14 +111,8 @@ class ChatToolFactory(
             }
             addAll(
                 localTools.getTools(
-                    // 派发能力只由两个独立的东西决定：助手本地工具里勾了「派发子代理」，或者这个会话自己就是子代理会话
-                    // （子代理可以继续派发下一层，不用它自己再开一次）。助手上的 isSubAgent 只表示「能被别人派发」，
-                    // 这种助手也常被直接当主助手聊天，不能因此白送 dispatch_sub_agent
-                    options = if (isSubAgentConversation) {
-                        (assistant.localTools + LocalToolOption.SubAgent).distinct()
-                    } else {
-                        assistant.localTools
-                    },
+                    // 被派发只决定会话关系，不授予向下派发权限。
+                    options = assistant.localTools,
                     conversationId = conversationId,
                     assistants = settings.assistants,
                     dispatcher = assistant,

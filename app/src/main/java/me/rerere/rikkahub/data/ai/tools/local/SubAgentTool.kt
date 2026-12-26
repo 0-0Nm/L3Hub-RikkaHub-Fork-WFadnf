@@ -39,7 +39,7 @@ internal fun buildSubAgentTool(
             Set wait=true only when you cannot continue without the result: the call then blocks until the sub-agent finishes its first round and returns that result directly, instead of delivering it later as a notice.
             Tool calls in one step run one after another, so use wait=true for at most one sub-agent per turn; dispatch the rest in background or their waits add up.
             Never sleep, poll, or loop to wait for a sub-agent: either wait in this call, or end your turn and let the result arrive.
-            Sub-agents can dispatch further sub-agents. Nesting is limited to three generations (main -> child -> grandchild); a dispatch from the third generation is rejected, so finish that work in the current conversation.
+            Sub-agents may dispatch further tasks only when their own dispatch tool is explicitly enabled. Nesting is limited to three generations (main -> child -> grandchild); a dispatch from the third generation is rejected, so finish that work in the current conversation.
             Do not repeat a task after dispatching it, and do not run the same task yourself while a sub-agent is working on it. If you dispatched in background and now need that exact result, call await_sub_agent with its conversation id instead of dispatching again.
             The task description must be self-contained: background, goal, constraints, and the expected output format. The sub-agent cannot see this conversation.
             Available sub-agents:

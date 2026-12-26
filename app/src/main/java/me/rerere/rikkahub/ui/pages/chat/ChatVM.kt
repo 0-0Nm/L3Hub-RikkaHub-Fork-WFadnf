@@ -92,6 +92,10 @@ class ChatVM(
         externalHandled = true
         return true
     }
+    internal suspend fun prepareNewChat(owner: Uuid) {
+        if (conversation.value.assistantId == owner) settingsStore.selectAssistant(owner)
+    }
+
     internal fun saveComposer() {
         if (inputState.isEditing()) return
         val value = inputState.textContent.text.toString()
@@ -155,9 +159,13 @@ class ChatVM(
         chatService.removeConversationReference(_conversationId)
     }
 
-    // 用户设置
-    val settings: StateFlow<Settings> =
-        settingsStore.settingsFlow.stateIn(viewModelScope, SharingStarted.Eagerly, Settings.dummy())
+    // Read-only page projection: wallpaper and drawer follow the same owner as the body.
+    // updateSettings still operates on the real store, never on this copy.
+    val settings: StateFlow<Settings> = combine(
+        settingsStore.settingsFlow,
+        conversation.map { it.assistantId }.distinctUntilChanged(),
+    ) { stored, owner -> stored.forChatOwner(owner) }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, settingsStore.settingsFlow.value.forChatOwner(conversation.value.assistantId))
 
     // 流式输出时会话每个 chunk 都在变，助手和模型只取决于下面这几个字段
     private val configuredConversation = conversation.distinctUntilChanged { old, new ->
@@ -168,7 +176,7 @@ class ChatVM(
     // 会话所在文件夹绑定的工作区。文件夹是分组的单位：换绑、移进移出都要立刻反映到界面上。
     // 子代理会话自己没有分组，跟父会话走，父链要现查一次（这里不像普通会话那样有现成的 Flow 可跟）
     val folderWorkspaceBinding: StateFlow<WorkspaceBinding> = conversation
-        .map { it.folderId to it.parentConversationId }
+        .map { if (it.config?.relayIsolated == true) null to null else it.folderId to it.parentConversationId }
         .distinctUntilChanged()
         .flatMapLatest { (folderId, parentId) ->
             if (parentId == null) {
@@ -331,7 +339,7 @@ class ChatVM(
     // 设置聊天模型
     fun setChatModel(model: Model) {
         viewModelScope.launch {
-            chatService.updateChatAssistant(_conversationId) { it.copy(chatModelId = model.id) }
+            chatService.selectChatModel(_conversationId, model.id)
         }
     }
 
@@ -585,9 +593,6 @@ class ChatVM(
     fun moveConversationToAssistant(conversation: Conversation, targetAssistantId: Uuid) {
         viewModelScope.launch {
             chatService.moveConversationToAssistant(conversation.id, targetAssistantId)
-            if (conversation.id == _conversationId) {
-                settingsStore.selectAssistant(targetAssistantId)
-            }
         }
     }
 
@@ -655,3 +660,6 @@ class ChatVM(
     }
 
 }
+
+internal fun Settings.forChatOwner(owner: Uuid): Settings =
+    if (assistantId == owner || assistants.none { it.id == owner }) this else copy(assistantId = owner)

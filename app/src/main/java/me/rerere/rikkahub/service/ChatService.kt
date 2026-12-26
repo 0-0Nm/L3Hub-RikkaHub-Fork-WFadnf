@@ -119,6 +119,7 @@ import me.rerere.rikkahub.data.model.getChatModelOf
 import me.rerere.rikkahub.data.model.getStoredAssistantOf
 import me.rerere.rikkahub.data.model.insertContextCheckpoint
 import me.rerere.rikkahub.data.model.isAwaitingToolApproval
+import me.rerere.rikkahub.data.model.relayModelConfig
 import me.rerere.rikkahub.data.model.relayTarget
 import me.rerere.rikkahub.data.model.relayReady
 import me.rerere.rikkahub.data.model.isContextLimitReached
@@ -565,8 +566,7 @@ class ChatService(
 
     suspend fun initializeConversation(conversationId: Uuid) {
         withLoadedSession(conversationId) { session ->
-            // 子代理会话按普通会话列在历史里，打开时侧边栏跟着切到它自己的助手
-            settingsStore.selectAssistant(session.state.value.assistantId)
+            // Opening a conversation is not a global assistant selection (multiple pages can coexist).
             // 上一轮被进程杀掉时留下的草稿，进页面时补一次
             restoreDraft(session)
         }
@@ -804,6 +804,10 @@ class ChatService(
             liveGuidanceTransfer = liveGuidanceTransfer,
         )
     }
+
+    // Read the live owner without suspending between the final permission check and send.
+    internal fun activeDispatchOwner(id: Uuid): Uuid? = sessionManager.get(id)
+        ?.takeIf { it.isInitialized && it.existsInDatabase }?.state?.value?.assistantId
 
     internal suspend fun sendSubAgentContinuationIfIdle(
         parentId: Uuid,
@@ -2568,7 +2572,17 @@ class ChatService(
      *
      * @param update 接收会话视角下的助手，返回修改后的助手
      */
-    suspend fun updateChatAssistant(conversationId: Uuid, update: (Assistant) -> Assistant) {
+    suspend fun updateChatAssistant(conversationId: Uuid, update: (Assistant) -> Assistant) =
+        updateChatAssistant(conversationId, false, update)
+
+    internal suspend fun selectChatModel(conversationId: Uuid, modelId: Uuid) =
+        updateChatAssistant(conversationId, true) { it.copy(chatModelId = modelId) }
+
+    private suspend fun updateChatAssistant(
+        conversationId: Uuid,
+        explicitModelSelection: Boolean,
+        update: (Assistant) -> Assistant,
+    ) {
         withLoadedSession(conversationId) { session ->
             val settings = settingsStore.awaitLoaded()
             val conversation = session.state.value
@@ -2586,7 +2600,7 @@ class ChatService(
             }
             val assistant = updated.withoutConversationFields(conversation, stored)
             session.updateMetadata(
-                transform = { it.withAssistantUpdate(updated, settings) },
+                transform = { it.withAssistantUpdate(updated, settings, explicitModelSelection) },
                 persist = conversationRepo::updateConversationConfig,
             )
             if (assistant != stored) {
@@ -3028,10 +3042,18 @@ class ChatService(
                     val done = "done:$key"
                     check(state == null || state == pending || state == done)
                     check(ledger.getString("owner:$key", null) == if (state == null) null else owner)
+                    val selection = source.relayModelConfig(settingsStore.awaitLoaded())
+                    if (state == pending) {
+                        check(ledger.getString("route:$key", null) == selection.modelRoute) {
+                            "未完成的接力模型或提供商无法核实，请核对后重新发起"
+                        }
+                    }
                     fun record406(phase: String) {
                         val editor = ledger.edit().putString(slot, phase).putString("owner:$key", owner)
                         // Force a real prefs write even after commit(false) changed the memory cache.
                         editor.putString("write:$key", Uuid.random().toString())
+                        if (phase == pending) editor.putString("route:$key", selection.modelRoute)
+                        else editor.remove("route:$key")
                         if (phase == done) editor.putString(owner, key)
                         check(editor.commit()) { "接力记录写入失败，请按原内容重试" }
                     }
@@ -3039,6 +3061,9 @@ class ChatService(
                     val existing = conversationRepo.getConversationSummary(id)
                     if (existing != null) {
                         check(state != null && findRelay(source.id, id) == id) { "接力目标不匹配" }
+                        check(existing.config?.chatModelId == selection.chatModelId &&
+                            existing.config?.modelRoute == selection.modelRoute && existing.config?.relayIsolated == true
+                        ) { "已有接力的模型或提供商不同，请手动核对目标会话" }
                         record406(done)
                         return@withContext id
                     }
@@ -3049,7 +3074,7 @@ class ChatService(
                     check(conversationRepo.getChildConversationSummaries(source.id).none {
                         it.subAgentState == SUB_AGENT_STATE_RUNNING || it.subAgentState == SUB_AGENT_STATE_WAITING_APPROVAL
                     })
-                    val target = source.relayTarget(copyPlan, title).copy(id = id)
+                    val target = source.relayTarget(copyPlan, title).copy(id = id, config = selection)
                     val drafts = me.rerere.rikkahub.data.chat.ComposerDrafts.prefs(context)
                     val draft = drafts.getString(key, null)
                     check(draft == null || (state == pending && draft == body)) { "目标草稿冲突" }
@@ -3058,6 +3083,9 @@ class ChatService(
                     record406(pending)
                     withContext(NonCancellable) {
                         safe406()
+                        check(source.relayModelConfig(settingsStore.settingsFlow.value) == selection) {
+                            "接力模型或提供商已变化，请重新确认"
+                        }
                         check(drafts.getString(key, null) == draft)
                         check(drafts.edit().putString(key, body).commit())
                         try {

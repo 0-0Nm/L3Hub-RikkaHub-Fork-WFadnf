@@ -250,8 +250,8 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null) {
     // 文件夹绑了工作区时，工作区入口只展示这份绑定，改要去抽屉的文件夹菜单里改。
     // 子代理会话自己没有分组，工作区来自父会话的文件夹，那个文件夹可能属于别的助手、这里查不到名字，
     // 所以空串表示「被文件夹接管，但名字未知」
-    val folderWorkspaceName = remember(conversation.folderId, folders, folderBinding) {
-        val ownFolder = folders.firstOrNull { it.id == conversation.folderId }
+    val folderWorkspaceName = remember(conversation.folderId, folders, folderBinding, conversation.config?.relayIsolated) {
+        val ownFolder = folders.firstOrNull { it.id == conversation.folderId && conversation.config?.relayIsolated != true }
         when {
             ownFolder != null && ownFolder.allWorkspaceIds.isNotEmpty() -> ownFolder.name
             folderBinding.isNotEmpty -> ""
@@ -311,7 +311,11 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null) {
     val startNewChat: () -> Unit = {
         // 横屏三栏没有模态抽屉可收；竖屏收一下，免得新会话页还被挡着
         if (!threePaneLayout) drawerOpen = false
-        navigateToChatPage(navController, Uuid.random())
+        val owner = conversation.assistantId
+        scope.launch {
+            vm.prepareNewChat(owner)
+            if (vm.conversation.value.assistantId == owner) navigateToChatPage(navController, Uuid.random())
+        }
     }
 
     val startVoiceMode = rememberVoiceModeStarter(vm, setting)
@@ -1167,6 +1171,7 @@ private fun ChatPageContent(
     ) {
         AssistantBackground(
             setting = setting,
+            assistant = assistant,
             modifier = Modifier
                 .hazeSource(backgroundHazeState),
             // 横屏三栏不再盖渐变遮罩，背景图原样透出来
@@ -1207,9 +1212,7 @@ private fun ChatPageContent(
                         onInteraction = { chatTopBarInteraction++ },
                         onFolderMenuVisibilityChanged = { chatModelFolderMenuOpen = it },
                         onPageMenuVisibilityChanged = { chatPageMenuOpen = it },
-                        onNewChat = {
-                            navigateToChatPage(navController)
-                        },
+                        onNewChat = onCreateNewChat,
                         onHandover = { relayCandidate?.pause(); showHandover = true },
                         onPreviousRelay = if (previousLink == null) null else ({ openLinked(previousLink, true) }),
                         onNextRelay = if (nextLink == null) null else ({ openLinked(nextLink, false) }),

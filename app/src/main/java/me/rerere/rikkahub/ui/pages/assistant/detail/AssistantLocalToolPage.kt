@@ -326,10 +326,8 @@ private fun AssistantLocalToolContent(
                 },
                 headlineContent = { Text(stringResource(R.string.assistant_page_sub_agent_continuation)) },
             )
-            // 开了派发工具，或者它自己是子代理（子代理会话会自动拿到派发工具）时，
-            // 这个范围都可能生效
             item(
-                visible = assistant.localTools.contains(LocalToolOption.SubAgent) || assistant.isSubAgent,
+                visible = assistant.localTools.contains(LocalToolOption.SubAgent),
                 onClick = if (subAgentCandidates.isNotEmpty() || assistant.allowedSubAgentIds.isNotEmpty()) {
                     { showSubAgentPicker = true }
                 } else {
@@ -381,9 +379,8 @@ private fun AssistantLocalToolContent(
         candidates = subAgentCandidates,
         onDismiss = { showSubAgentPicker = false },
         onConfirm = { ids ->
-            // 只写回仍然可用的目标：设置被并发改过时也不会留下看不见的失效项
-            val validIds = subAgentCandidates.mapTo(mutableSetOf()) { it.id }
-            onUpdate(assistant.copy(allowedSubAgentIds = ids.intersect(validIds)))
+            // 目标失效不能等价于用户主动清空限制。
+            onUpdate(assistant.copy(allowedSubAgentIds = ids))
             showSubAgentPicker = false
         },
     )
@@ -424,6 +421,12 @@ private fun SubAgentAllowlistDialog(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(bottom = 8.dp),
             )
+            if (selected.any { id -> candidates.none { it.id == id } }) {
+                Text(stringResource(R.string.assistant_page_allowed_sub_agents_missing))
+                androidx.compose.material3.TextButton(onClick = { selected = emptySet() }) {
+                    Text(stringResource(R.string.assistant_page_allowed_sub_agents_summary_all))
+                }
+            }
             candidates.forEach { candidate ->
                 val checked = candidate.id in selected
                 Row(

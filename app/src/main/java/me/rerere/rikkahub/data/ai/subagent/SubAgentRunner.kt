@@ -10,7 +10,6 @@ import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.Conversation
-import me.rerere.rikkahub.data.model.getAssistantOf
 import me.rerere.rikkahub.data.repository.ConversationRepository
 import me.rerere.rikkahub.service.ChatService
 import kotlin.time.Duration
@@ -88,10 +87,11 @@ class SubAgentRunner(
         timeoutSeconds: Int,
         resumeConversationId: Uuid?,
     ): String {
-        val settings = settingsStore.awaitLoaded()
         val parent = conversationRepository.getConversationById(parentConversationId)
             ?: return "The parent conversation no longer exists, so the task cannot be dispatched."
-        val dispatcher = settings.getAssistantOf(parent)
+        val settings = settingsStore.awaitLoaded()
+        val dispatcher = settings.enabledDispatcher(parent.assistantId)
+            ?: return "Sub-agent dispatch is not enabled for this conversation's assistant."
         val named = settings.assistants.firstOrNull { assistant ->
             assistant.isSubAgent && assistant.matchesSubAgentName(target)
         } ?: return "No sub-agent named \"$target\". Use one of the names in the available sub-agent list."
@@ -114,7 +114,6 @@ class SubAgentRunner(
 
         if (resumeConversationId != null) {
             return resumeExistingChild(
-                settings = settings,
                 parent = parent,
                 dispatcher = dispatcher,
                 candidate = candidate,
@@ -134,9 +133,25 @@ class SubAgentRunner(
             subAgentTask = task,
             subAgentState = SUB_AGENT_STATE_RUNNING,
         )
+        // Depth lookup suspends. Recheck both the owner and the live grant before insertion.
+        val owner = chatServiceProvider().activeDispatchOwner(parent.id)
+        val latest = settingsStore.settingsFlow.value
+        val current = latest.enabledDispatcher(dispatcher.id)
+        if (owner != dispatcher.id || current == null ||
+            dispatchableSubAgents(current, latest.assistants).none { it.id == candidate.id && it.matchesSubAgentName(target) }
+        ) return "Sub-agent dispatch permission or target changed; no task was created."
         conversationRepository.insertConversation(child)
 
         val chatService = chatServiceProvider()
+        val sendingOwner = chatService.activeDispatchOwner(parent.id)
+        val sendingSettings = settingsStore.settingsFlow.value
+        val sender = sendingSettings.enabledDispatcher(dispatcher.id)
+        if (sendingOwner != dispatcher.id || sender == null ||
+            dispatchableSubAgents(sender, sendingSettings.assistants).none { it.id == candidate.id }
+        ) {
+            markFailed(chatService, child.id)
+            return "Sub-agent permission changed before launch; the task was not sent."
+        }
         // 等待者要在启动子会话之前登记：子代理可能很快就跑完，先发后登记会错过这一轮
         // register 在已经有人等同一条子会话时返回 null；新会话 id 不会撞上，真撞上就按后台模式返回
         val waiter = if (wait) subAgentWaits.register(child.id) else null
@@ -188,7 +203,6 @@ class SubAgentRunner(
     }
 
     private suspend fun resumeExistingChild(
-        settings: me.rerere.rikkahub.data.datastore.Settings,
         parent: Conversation,
         dispatcher: Assistant,
         candidate: Assistant,
@@ -219,6 +233,9 @@ class SubAgentRunner(
         }
 
         val chatService = chatServiceProvider()
+        if (chatService.activeDispatchOwner(parent.id) != dispatcher.id) {
+            return "The parent assistant changed; continuation denied."
+        }
         var registeredWaiter: kotlinx.coroutines.CompletableDeferred<String>? = null
         try {
             val accepted = chatService.sendSubAgentContinuationIfIdle(
@@ -228,8 +245,9 @@ class SubAgentRunner(
                 content = listOf(UIMessagePart.Text(task)),
                 isStillAllowed = {
                     val latest = settingsStore.settingsFlow.value
-                    val currentDispatcher = latest.getAssistantOf(parent)
-                    currentDispatcher.id == dispatcher.id && continuationGate.allows(parent.id, currentDispatcher) &&
+                    val currentDispatcher = latest.enabledDispatcher(parent.assistantId)
+                    currentDispatcher != null && chatService.activeDispatchOwner(parent.id) == dispatcher.id &&
+                        continuationGate.allows(parent.id, currentDispatcher) &&
                         dispatchableSubAgents(currentDispatcher, latest.assistants).any { it.id == child.assistantId }
                 },
                 prepareWaiter = {
@@ -294,7 +312,13 @@ class SubAgentRunner(
         if (child.parentConversationId != parentConversationId) {
             return "Conversation $childConversationId is not a sub-agent of this conversation, so it cannot be awaited here."
         }
-        val name = subAgentLabel(settingsStore.awaitLoaded().getAssistantOf(child))
+        val parent = chatService.getConversation(parentConversationId)
+            ?: return "The parent conversation no longer exists."
+        val settings = settingsStore.awaitLoaded()
+        val dispatcher = settings.enabledDispatcher(parent.assistantId)
+            ?: return "Sub-agent dispatch is not enabled for this conversation's assistant."
+        val name = subAgentLabel(dispatchableSubAgents(dispatcher, settings.assistants)
+            .firstOrNull { it.id == child.assistantId } ?: return "The sub-agent is no longer allowed.")
         val waiter = subAgentWaits.register(childConversationId)
             ?: return "Sub-agent \"$name\" is already being awaited by another call; that call will receive the next result."
         try {

@@ -58,11 +58,13 @@ class ConversationConfigTest {
 
     @Test
     fun `binding snapshots the assistant configuration`() {
-        val bound = conversation().bindConfig(settings())
+        val initial = settings()
+        val bound = conversation().bindConfig(initial)
 
         assertEquals(
             ConversationConfig(
                 chatModelId = modelA.id,
+                modelRoute = initial.modelRouteFor(modelA.id),
                 reasoningLevel = ReasoningLevel.HIGH,
                 enableWebSearch = true,
                 builtInSearch = true,
@@ -141,7 +143,7 @@ class ConversationConfigTest {
 
         val rebound = bound.bindConfig(withoutModelA)
 
-        assertEquals(bound.config?.copy(chatModelId = modelB.id, builtInSearch = false), rebound.config)
+        assertEquals(bound.config?.copy(chatModelId = modelB.id, builtInSearch = false, modelRoute = UNVERIFIED_ROUTE), rebound.config)
         assertEquals(bound.modeInjectionIds, rebound.modeInjectionIds)
         assertSame(rebound, rebound.bindConfig(withoutModelA))
     }

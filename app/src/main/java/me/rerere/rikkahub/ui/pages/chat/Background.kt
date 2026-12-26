@@ -23,8 +23,8 @@ fun AssistantBackground(
     modifier: Modifier,
     // 背景图上的全屏渐变遮罩：竖屏留着压住亮部、保证正文可读；横屏三栏里去掉
     scrim: Boolean = true,
+    assistant: me.rerere.rikkahub.data.model.Assistant = setting.getCurrentAssistant(),
 ) {
-    val assistant = setting.getCurrentAssistant()
     if (assistant.useGradientBackground) {
         MeshGradientBackground(modifier = modifier)
         return

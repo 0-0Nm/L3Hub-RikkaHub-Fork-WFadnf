@@ -33,6 +33,9 @@ data class ConversationConfig(
     val liveGuidances: List<LiveGuidance> = emptyList(),
     // Run-finished steering history: metadata only, never a message node or a user turn.
     val liveGuidanceArchive: List<ArchivedLiveGuidance> = emptyList(),
+    // Route identity only, never credentials. Null denotes a legacy snapshot.
+    val modelRoute: String? = null,
+    val relayIsolated: Boolean = false,
 )
 
 /** Ordered active entries, including a legacy singleton that predates the multi-card field. */
@@ -71,7 +74,7 @@ private fun Assistant.withConversationConfig(config: ConversationConfig) = copy(
     mcpServers = config.mcpServers,
     workspaceId = config.workspaceId,
     // 旧会话没有保存多工作区集合，沿用助手当前的绑定，升级后无需重新开会话
-    workspaceIds = config.workspaceIds.ifEmpty { this.workspaceIds },
+    workspaceIds = if (config.relayIsolated) config.workspaceIds else config.workspaceIds.ifEmpty { this.workspaceIds },
     enabledSkills = config.enabledSkills,
 )
 
@@ -85,7 +88,11 @@ fun Assistant.withConversation(conversation: Conversation): Assistant {
 }
 
 /** 聊天页改动助手后留在会话上的部分，[updated] 是会话视角下改动后的助手。 */
-fun Conversation.withAssistantUpdate(updated: Assistant, settings: Settings): Conversation {
+fun Conversation.withAssistantUpdate(
+    updated: Assistant,
+    settings: Settings,
+    explicitModelSelection: Boolean = false,
+): Conversation {
     val previous = settings.getAssistantOf(this)
     val config = config
     val conversation = if (config == null) {
@@ -93,6 +100,12 @@ fun Conversation.withAssistantUpdate(updated: Assistant, settings: Settings): Co
     } else {
         copy(
             config = updated.toConversationConfig().copy(
+                relayIsolated = config.relayIsolated,
+                modelRoute = if (!explicitModelSelection && updated.chatModelId == config.chatModelId) {
+                    config.modelRoute
+                } else {
+                    settings.modelRouteFor(updated.chatModelId) ?: UNVERIFIED_ROUTE
+                },
                 liveGuidance = config.liveGuidance,
                 liveGuidances = config.liveGuidances,
                 liveGuidanceArchive = config.liveGuidanceArchive,
@@ -122,7 +135,7 @@ fun Assistant.withoutConversationFields(conversation: Conversation, stored: Assi
     if (conversation.config == null) {
         this
     } else {
-        withConversationConfig(stored.toConversationConfig()).copy(
+        withConversationConfig(stored.toConversationConfig().copy(relayIsolated = conversation.config.relayIsolated)).copy(
             modeInjectionIds = stored.modeInjectionIds,
             lorebookIds = stored.lorebookIds,
         )
@@ -149,6 +162,9 @@ fun Settings.getAssistantOf(conversation: Conversation): Assistant {
 fun Settings.getChatModelOf(conversation: Conversation): Model? {
     val assistantModel = findModelById(getStoredAssistantOf(conversation).chatModelId ?: chatModelId)
     val config = conversation.config ?: return assistantModel
+    if (config.relayIsolated && (getAssistantById(conversation.assistantId) == null ||
+            config.modelRoute == null || config.modelRoute != modelRouteFor(config.chatModelId))
+    ) return null
     // 固定的模型被删除后退回助手当前的模型，内置搜索也跟随该模型自身的开关
     val model = findModelById(config.chatModelId) ?: return assistantModel
     return model.copy(
@@ -166,11 +182,20 @@ fun Conversation.bindConfig(settings: Settings): Conversation {
     val config = config
     if (config != null) {
         if (model == null || model.id == config.chatModelId) return this
-        return copy(config = config.copy(chatModelId = model.id, builtInSearch = builtInSearch))
+        // Ordinary chats retain their legacy fallback, but it is not an explicit relay selection.
+        return copy(config = config.copy(
+            chatModelId = model.id,
+            builtInSearch = builtInSearch,
+            modelRoute = UNVERIFIED_ROUTE,
+        ))
     }
     val assistant = settings.getAssistantOf(this)
     return copy(
-        config = assistant.toConversationConfig().copy(chatModelId = model?.id, builtInSearch = builtInSearch),
+        config = assistant.toConversationConfig().copy(
+            chatModelId = model?.id,
+            builtInSearch = builtInSearch,
+            modelRoute = settings.modelRouteFor(model?.id) ?: UNVERIFIED_ROUTE,
+        ),
         // 旧版本允许会话单独绑定注入，这类会话保留自己的绑定
         modeInjectionIds = modeInjectionIds.ifEmpty { assistant.modeInjectionIds },
         lorebookIds = lorebookIds.ifEmpty { assistant.lorebookIds },

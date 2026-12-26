@@ -12,7 +12,6 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
-import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
@@ -23,7 +22,7 @@ import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.ai.MemoryConsolidationScheduler
 import me.rerere.rikkahub.data.datastore.ConversationSortOrder
 import me.rerere.rikkahub.data.datastore.SettingsStore
-import me.rerere.rikkahub.data.datastore.getCurrentAssistant
+import me.rerere.rikkahub.data.datastore.getAssistantById
 import me.rerere.rikkahub.data.db.entity.WorkspaceEntity
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.Folder
@@ -63,10 +62,6 @@ class ChatDrawerVM(
     private val savedStateHandle: SavedStateHandle,
 ) : ViewModel() {
 
-    private val assistantIdFlow = settingsStore.settingsFlow
-        .map { it.assistantId }
-        .distinctUntilChanged()
-
     private val sortOrderFlow = settingsStore.settingsFlow
         .map { it.displaySetting.conversationSortOrder }
         .distinctUntilChanged()
@@ -92,47 +87,29 @@ class ChatDrawerVM(
     )
     val collapsedFolders: StateFlow<Set<String>> = _collapsedFolders.asStateFlow()
 
-    // 当前助手的文件夹列表（Room Flow，增删改自动刷新）。
-    // 顺序由内容决定，不看手工排列：按分组里最新一条会话的时间倒序，
-    // 没有会话的分组沉到最后，彼此之间保持建立顺序（sortedWith 是稳定排序）
-    private val folderSnapshot = assistantIdFlow
-        .flatMapLatest { assistantId ->
-            combine(
-                folderRepo.getFoldersOfAssistant(assistantId),
-                folderRepo.getFolderLatestActivity(assistantId),
-            ) { list, latestAt ->
-                assistantId to list.sortedWith(
-                    compareByDescending<Folder> { latestAt[it.id] ?: Instant.MIN },
-                )
-            }
-        }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
-
-    val folders: StateFlow<List<Folder>> = folderSnapshot.map { it?.second.orEmpty() }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
-
     // 文件夹能绑定的工作区
     val workspaces: StateFlow<List<WorkspaceEntity>> = workspaceRepository.listFlow()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     // 当前助手的记忆库是否正在后台整理；没开记忆的助手即使共用的全局记忆库在整理也不显示
-    val memoryDreaming: StateFlow<Boolean> = settingsStore.settingsFlow
-        .map { settings -> settings.getCurrentAssistant().takeIf { it.enableMemory }?.memoryId }
+    internal fun memoryDreamingFor(id: Uuid) = settingsStore.settingsFlow
+        .map { settings -> settings.getAssistantById(id)?.takeIf { it.enableMemory }?.memoryId }
         .distinctUntilChanged()
         .flatMapLatest { memoryId ->
             if (memoryId == null) flowOf(false) else memoryConsolidationScheduler.statusOf(memoryId).map { it.running }
         }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
 
-    // 不把初始空值或上一个助手的文件夹当成已加载的数据。
-    internal val history: StateFlow<DrawerHistory?> =
-        combine(assistantIdFlow, sortOrderFlow) { id, order -> id to order }
-            .flatMapLatest { (id, order) ->
-                combine(folderSnapshot.filterNotNull(), conversationRepo.getLightConversationsOfAssistant(id, order)) { snapshot, rows ->
-                    if (snapshot.first != id) null
-                    else DrawerHistory(id, snapshot.second, rows.filter { it.assistantId == id }, order)
-                }
-            }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
+    // Activity-scoped VM: each collector owns its query, not a shared mutable selection.
+    internal fun historyFor(id: Uuid) = sortOrderFlow.flatMapLatest { order ->
+        combine(
+            folderRepo.getFoldersOfAssistant(id),
+            folderRepo.getFolderLatestActivity(id),
+            conversationRepo.getLightConversationsOfAssistant(id, order),
+        ) { list, latestAt, rows ->
+            val sorted = list.sortedWith(compareByDescending<Folder> { latestAt[it.id] ?: Instant.MIN })
+            DrawerHistory(id, sorted, rows.filter { it.assistantId == id }, order)
+        }
+    }
 
     internal fun buildVerticalItems(history: DrawerHistory, filter: String?): List<ConversationListItem> {
         val sortOrder = history.sort
@@ -225,10 +202,10 @@ class ChatDrawerVM(
         viewModelScope.launch {
             // 连点几下会起好几个协程，整组覆盖的 UPDATE 之间没有顺序保证，串起来才不会丢一次勾选
             folderWriteMutex.withLock {
-                val current = folders.value.firstOrNull { it.id == folderId }
+                val current = folderRepo.getFolderById(folderId) ?: return@withLock
                 folderRepo.updateFolderWorkspaces(
                     id = folderId,
-                    primary = current?.primaryWorkspaceId ?: workspaceIds.firstOrNull(),
+                    primary = current.primaryWorkspaceId ?: workspaceIds.firstOrNull(),
                     workspaceIds = workspaceIds,
                 )
             }

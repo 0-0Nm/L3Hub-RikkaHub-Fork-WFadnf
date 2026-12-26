@@ -1,6 +1,14 @@
 package me.rerere.rikkahub.data.ai.subagent
 
+import me.rerere.rikkahub.data.ai.tools.local.LocalToolOption
+import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.model.Assistant
+import kotlin.uuid.Uuid
+
+/** Runtime authorization never falls back to the globally selected assistant. */
+internal fun Settings.enabledDispatcher(id: Uuid): Assistant? =
+    assistants.singleOrNull { it.id == id }?.takeIf { LocalToolOption.SubAgent in it.localTools }
+
 
 /**
  * 一个助手可以派发的子代理。
