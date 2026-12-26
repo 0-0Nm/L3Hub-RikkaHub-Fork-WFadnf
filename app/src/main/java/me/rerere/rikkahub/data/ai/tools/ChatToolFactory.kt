@@ -3,6 +3,10 @@ package me.rerere.rikkahub.data.ai.tools
 import android.content.Context
 import android.util.Log
 import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.jsonPrimitive
+import me.rerere.rikkahub.service.NativeApprovals
 import me.rerere.ai.core.Tool
 import me.rerere.ai.provider.BuiltInTools
 import me.rerere.ai.provider.Model
@@ -26,10 +30,10 @@ import kotlin.uuid.Uuid
 private const val TAG = "ChatToolFactory"
 
 /**
- * 子代理会话没有人在旁边确认，工具调用一律按完全权限直接执行。
+ * 子任务保留原工具逐次审批策略。
  * `ask_user` 需要真人回答，子代理只能自己决定，这里直接给模型回一条提示。
  */
-internal fun Tool.withAutoApproval(): Tool {
+internal fun Tool.forSubAgent(): Tool {
     if (name == ASK_USER_TOOL_NAME) {
         return copy(
             needsApproval = { false },
@@ -42,7 +46,7 @@ internal fun Tool.withAutoApproval(): Tool {
             },
         )
     }
-    return copy(needsApproval = { false })
+    return this
 }
 
 private const val MAX_TOOL_OUTPUT_CHARS = 32 * 1024
@@ -84,7 +88,6 @@ class ChatToolFactory(
         workspaceCwds: Map<String, String> = emptyMap(),
         conversationId: Uuid? = null,
         isSubAgentConversation: Boolean = false,
-        autoApproveTools: Boolean = false,
         backupRun: Uuid? = null,
     ): List<Tool> {
         val workspaceTools = createWorkspaceTools(
@@ -96,7 +99,7 @@ class ChatToolFactory(
             executionPermission = assistant.executionPermission,
             backgroundShellManager = backgroundShellManager,
         )
-        val tools = buildList {
+        val tools = buildList<Tool> {
             if (assistant.enableMemory) {
                 addAll(
                     buildMemoryTools(
@@ -118,18 +121,33 @@ class ChatToolFactory(
                     dispatcher = assistant,
                 )
             )
+            if (conversationId != null && any { it.name == me.rerere.rikkahub.data.ai.tools.local.SUB_AGENT_TOOL_NAME }) {
+                add(Tool(
+                    name = "request_child_review",
+                    description = "List pending Studio requests for one direct child. Supply request_id and exact tool to ask the user to review that existing single operation. Never grants permission or proves execution.",
+                    parameters = { me.rerere.ai.core.InputSchema.Obj(buildJsonObject {
+                        for (key in listOf("child", "request_id", "tool")) put(key, buildJsonObject { put("type", "string") })
+                    }, listOf("child")) },
+                    execute = { args ->
+                        val obj = args.jsonObject
+                        val summary = NativeApprovals.review(conversationId, obj["child"]?.jsonPrimitive?.content,
+                            obj["request_id"]?.jsonPrimitive?.content, obj["tool"]?.jsonPrimitive?.content)
+                        listOf(UIMessagePart.Text(summary))
+                    },
+                ))
+            }
             if (assistant.enableRecentChatsReference) {
                 addAll(createConversationTools(conversationRepository, assistant.id))
             }
             addAll(workspaceTools)
-            if (conversationId != null && !isSubAgentConversation && !autoApproveTools &&
+            if (conversationId != null && !isSubAgentConversation &&
                 !assistant.planMode && ModelAbility.TOOL in model.abilities) {
                 add(handoverDraftTool(conversationId, conversationRepository))
                 if (relayPrefs(context).getInt("mode", 0) >= 1) {
                     add(handoverDraftTool(conversationId, conversationRepository, context.applicationContext))
                 }
             }
-            if (conversationId != null && backupRun != null && !isSubAgentConversation && !autoApproveTools &&
+            if (conversationId != null && backupRun != null && !isSubAgentConversation &&
                 !assistant.planMode && ModelAbility.TOOL in model.abilities &&
                 me.rerere.rikkahub.data.sync.DevelopmentBackup.enabled(context)
             ) {
@@ -175,7 +193,7 @@ class ChatToolFactory(
             workspaceRepository.getById(workspaceId.toString())?.capabilities()?.rootfs == true
         }
         val truncated = if (canReadToolOutputs) tools.map(::withOutputTruncation) else tools
-        return if (autoApproveTools) truncated.map { it.withAutoApproval() } else truncated
+        return if (isSubAgentConversation) truncated.map { it.forSubAgent() } else truncated
     }
 
     private fun withOutputTruncation(tool: Tool): Tool {

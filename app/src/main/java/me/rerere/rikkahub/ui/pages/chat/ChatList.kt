@@ -15,7 +15,9 @@ import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -27,7 +29,6 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -140,7 +141,6 @@ import me.rerere.rikkahub.ui.theme.adaptiveHorizontalPadding
 import me.rerere.rikkahub.ui.theme.adaptiveHorizontalPaddingValue
 import me.rerere.rikkahub.ui.theme.fullWidthHorizontalInset
 import me.rerere.rikkahub.utils.plus
-import me.rerere.ui.components.ListSelectableItem
 import me.rerere.ui.components.Tooltip
 import kotlin.math.sqrt
 import kotlin.math.roundToInt
@@ -235,7 +235,7 @@ fun ChatList(
                 progress = previewProgress,
                 scope = scope,
                 layoutDirection = layoutDirection,
-                canEnterPreview = { currentConversation.messageNodes.isNotEmpty() },
+                canEnterPreview = { !selectionState.selecting && currentConversation.messageNodes.isNotEmpty() },
                 isPreviewMode = { currentPreviewMode },
                 onPreviewModeChange = { currentOnPreviewModeChange(it) },
             ),
@@ -277,7 +277,7 @@ fun ChatList(
                 onToggleFavorite = onToggleFavorite,
                 onConversationSystemPromptChange = onConversationSystemPromptChange,
                 emptyHero = emptyHero,
-                onCreateNewChat = onCreateNewChat,
+                onCreateNewChat = if (selectionState.selecting) null else onCreateNewChat,
                 onTodosChange = onTodosChange,
                 onUpdateAssistant = onUpdateAssistant,
                 selectionState = selectionState,
@@ -400,10 +400,9 @@ private fun ChatListNormal(
 
     // 聊天选择（状态放在外层，顶栏菜单也能直接进入多选）
     val selectedItems = selectionState.selectedItems
-    var showExportSheet by remember { mutableStateOf(false) }
 
     // 自动跟随键盘滚动
-    ImeLazyListAutoScroller(lazyListState = state)
+    if (!selectionState.selecting) ImeLazyListAutoScroller(lazyListState = state)
 
     val assistant = remember(
         settings.assistants,
@@ -579,10 +578,10 @@ private fun ChatListNormal(
         var lastNodeCount by remember(conversation.id) {
             mutableIntStateOf(conversation.messageNodes.size)
         }
-        LaunchedEffect(conversation.messageNodes.size) {
+        LaunchedEffect(conversation.messageNodes.size, selectionState.selecting) {
             val grew = conversation.messageNodes.size > lastNodeCount
             lastNodeCount = conversation.messageNodes.size
-            if (!grew || !loadingState || state.isScrollInProgress) return@LaunchedEffect
+            if (selectionState.selecting || !grew || !loadingState || state.isScrollInProgress) return@LaunchedEffect
             if (!settings.displaySetting.enableAutoScroll) return@LaunchedEffect
             if (conversation.messageNodes.lastOrNull()?.role != MessageRole.ASSISTANT) return@LaunchedEffect
             if (!state.layoutInfo.visibleItemsInfo.isAtBottom()) return@LaunchedEffect
@@ -598,7 +597,7 @@ private fun ChatListNormal(
         }
 
         // 自动滚动到底部
-        if (settings.displaySetting.enableAutoScroll) {
+        if (!selectionState.selecting && settings.displaySetting.enableAutoScroll) {
             LaunchedEffect(state) {
                 snapshotFlow { state.layoutInfo.visibleItemsInfo }.collect { visibleItemsInfo ->
                     // println("is bottom = ${visibleItemsInfo.isAtBottom()}, scroll = ${state.isScrollInProgress}, can_scroll = ${state.canScrollForward}, loading = $loading")
@@ -675,69 +674,76 @@ private fun ChatListNormal(
                         if (itemGap > 0.dp) {
                             Spacer(Modifier.height(itemGap))
                         }
-                        ListSelectableItem(
-                            key = node.id,
-                            onSelectChange = {
-                                if (!selectedItems.contains(node.id)) {
-                                    selectedItems.add(node.id)
-                                } else {
-                                    selectedItems.remove(node.id)
+                        // One hit target above the body. Keep the width stable even halfway through a long reply.
+                        Box(Modifier.fillMaxWidth()) {
+                            Box(if (selectionState.selecting) Modifier.clearAndSetSemantics {} else Modifier) {
+                                ChatMessage(
+                                    node = node,
+                                    // 每帧重新 snapshotModel 会造出一个新对象，ChatMessage 就没法跳过
+                                    model = remember(node) {
+                                        node.currentMessage.modelId?.let(modelById::get)
+                                            ?: node.currentMessage.snapshotModel()
+                                    },
+                                    assistant = assistant,
+                                    loading = loading && !compressing && index == lastMessageIndex,
+                                    onRegenerate = {
+                                        onRegenerate(node.currentMessage)
+                                    },
+                                    onEdit = {
+                                        onEdit(node.currentMessage)
+                                    },
+                                    onEditSubAgentNotice = onEditSubAgentNotice,
+                                    onDeleteSubAgentNotice = onDeleteSubAgentNotice?.let { delete ->
+                                        { delete(node.currentMessage) }
+                                    },
+                                    onFork = {
+                                        onForkMessage(node.currentMessage)
+                                    },
+                                    onDelete = {
+                                        onDelete(node.currentMessage)
+                                    },
+                                    // 读 conversationUpdated 而不是捕获当前的会话对象：
+                                    // 否则每来一个 token 这里都会换一个新 lambda，旧消息也跟着整条重组
+                                    onShare = {
+                                        val nodes = conversationUpdated.messageNodes
+                                        val index = nodes.indexOfFirst { it.id == node.id }
+                                        if (index >= 0) {
+                                            selectionState.start(nodes.take(index + 1).map { it.id })
+                                        }
+                                    },
+                                    onUpdate = {
+                                        onUpdateMessage(it)
+                                    },
+                                    isFavorite = node.isFavorite,
+                                    onToggleFavorite = {
+                                        onToggleFavorite?.invoke(node)
+                                    },
+                                    onTranslate = onTranslate,
+                                    onClearTranslation = onClearTranslation,
+                                    onToolApproval = onToolApproval,
+                                    onToolAnswer = onToolAnswer,
+                                    hazeState = bubbleHazeState,
+                                    conversationId = conversationId,
+                                    lastMessage = index == lastMessageIndex,
+                                    joinedToPrevious = joinedToPrevious,
+                                    joinedToNext = joinedToNext,
+                                )
+                            }
+                            if (selectionState.selecting) {
+                                val checked = node.id in selectedItems
+                                Box(
+                                    Modifier.matchParentSize()
+                                        .background(if (checked) MaterialTheme.colorScheme.primary.copy(alpha = 0.13f) else Color.Transparent)
+                                        .toggleable(value = checked, role = Role.Checkbox) {
+                                            selectionState.toggle(node.id)
+                                        },
+                                ) {
+                                    androidx.compose.material3.Checkbox(
+                                        checked = checked, onCheckedChange = null,
+                                        modifier = Modifier.align(Alignment.TopEnd).padding(4.dp),
+                                    )
                                 }
-                            },
-                            selectedKeys = selectedItems,
-                            enabled = selectionState.selecting,
-                        ) {
-                            ChatMessage(
-                                node = node,
-                                // 每帧重新 snapshotModel 会造出一个新对象，ChatMessage 就没法跳过
-                                model = remember(node) {
-                                    node.currentMessage.modelId?.let(modelById::get)
-                                        ?: node.currentMessage.snapshotModel()
-                                },
-                                assistant = assistant,
-                                loading = loading && !compressing && index == lastMessageIndex,
-                                onRegenerate = {
-                                    onRegenerate(node.currentMessage)
-                                },
-                                onEdit = {
-                                    onEdit(node.currentMessage)
-                                },
-                                onEditSubAgentNotice = onEditSubAgentNotice,
-                                onDeleteSubAgentNotice = onDeleteSubAgentNotice?.let { delete ->
-                                    { delete(node.currentMessage) }
-                                },
-                                onFork = {
-                                    onForkMessage(node.currentMessage)
-                                },
-                                onDelete = {
-                                    onDelete(node.currentMessage)
-                                },
-                                // 读 conversationUpdated 而不是捕获当前的会话对象：
-                                // 否则每来一个 token 这里都会换一个新 lambda，旧消息也跟着整条重组
-                                onShare = {
-                                    val nodes = conversationUpdated.messageNodes
-                                    val index = nodes.indexOfFirst { it.id == node.id }
-                                    if (index >= 0) {
-                                        selectionState.start(nodes.take(index + 1).map { it.id })
-                                    }
-                                },
-                                onUpdate = {
-                                    onUpdateMessage(it)
-                                },
-                                isFavorite = node.isFavorite,
-                                onToggleFavorite = {
-                                    onToggleFavorite?.invoke(node)
-                                },
-                                onTranslate = onTranslate,
-                                onClearTranslation = onClearTranslation,
-                                onToolApproval = onToolApproval,
-                                onToolAnswer = onToolAnswer,
-                                hazeState = bubbleHazeState,
-                                conversationId = conversationId,
-                                lastMessage = index == lastMessageIndex,
-                                joinedToPrevious = joinedToPrevious,
-                                joinedToNext = joinedToNext,
-                            )
+                            }
                         }
                         if (todoAnchorNodeId == node.id && !LocalConversationStatusInSidePanel.current) {
                             // 进行中计划归右上角当前计划下拉；结束后只在原回复下保留历史清单。
@@ -837,7 +843,7 @@ private fun ChatListNormal(
                 .padding(innerPadding),
         ) {
             // 错误消息卡片
-            ErrorCardsDisplay(
+            if (!selectionState.selecting) ErrorCardsDisplay(
                 errors = errors,
                 onDismissError = onDismissError,
                 onClearAllErrors = onClearAllErrors,
@@ -846,27 +852,11 @@ private fun ChatListNormal(
                     .zIndex(5f)
             )
 
-            // 完成选择
-            ChatSelectionToolbar(
-                state = selectionState,
-                allIds = conversation.messageNodes.map { it.id },
-                onConfirm = {
-                    selectionState.selecting = false
-                    if (conversation.messageNodes.any { it.id in selectedItems }) {
-                        showExportSheet = true
-                    }
-                },
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .offset(y = -(48).dp),
-            )
-
             // 导出对话框
             ChatExportSheet(
-                visible = showExportSheet,
+                visible = selectionState.exporting,
                 onDismissRequest = {
-                    showExportSheet = false
-                    selectedItems.clear()
+                    selectionState.cancel()
                 },
                 conversation = conversation,
                 selectedMessages = conversation.messageNodes.filter { it.id in selectedItems }
@@ -875,7 +865,7 @@ private fun ChatListNormal(
 
             val captureProgress = LocalScrollCaptureInProgress.current
 
-            MessageNavBars(
+            if (!selectionState.selecting) MessageNavBars(
                 messageCount = conversation.messageNodes.size,
                 firstMessageItemIndex = 0,
                 state = state,
@@ -886,7 +876,7 @@ private fun ChatListNormal(
             )
 
             // 消息快速跳转
-            MessageJumper(
+            if (!selectionState.selecting) MessageJumper(
                 show = isRecentScroll && !state.isScrollInProgress && settings.displaySetting.showMessageJumper && !captureProgress,
                 onLeft = settings.displaySetting.messageJumperOnLeft,
                 scope = scope,
@@ -904,7 +894,7 @@ private fun ChatListNormal(
             }
 
             // Suggestion
-            if (conversation.chatSuggestions.isNotEmpty() && !captureProgress) {
+            if (!selectionState.selecting && conversation.chatSuggestions.isNotEmpty() && !captureProgress) {
                 ChatSuggestionsRow(
                     conversation = conversation,
                     onClickSuggestion = onClickSuggestion,

@@ -2,6 +2,7 @@ package me.rerere.rikkahub.ui.pages.chat
 
 import android.net.Uri
 import androidx.activity.compose.BackHandler
+import androidx.compose.ui.layout.layout
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.snap
@@ -669,7 +670,58 @@ private fun ChatPageContent(
 
     var previewMode by rememberSaveable { mutableStateOf(false) }
     val previewListState = rememberLazyListState()
-    val selectionState = rememberChatSelectionState()
+    val selectionState = androidx.compose.runtime.key(conversation.id) { rememberChatSelectionState() }
+    BackHandler(enabled = selectionState.selecting) { selectionState.cancel() }
+    LaunchedEffect(conversation.id, currentMessages.isEmpty()) {
+        if (currentMessages.isEmpty()) selectionState.cancel()
+    }
+    val nativeRequests by me.rerere.rikkahub.service.NativeApprovals.requests.collectAsStateWithLifecycle()
+    val reviews = nativeRequests.filter { (t, _) ->
+        if (t.chat == conversation.id) t.matches(conversation) else t.parent == conversation.id
+    }
+    // A persisted Pending message is not an in-process ticket (e.g. after restart).
+    val missingReview = conversation.messageNodes.lastOrNull()?.currentMessage?.getTools().orEmpty().any { call ->
+        call.isPending && call.toolName != "ask_user" && reviews.none { (ticket, _) ->
+            ticket.chat == conversation.id && ticket.sameCall(call)
+        }
+    }
+    var reviewId by remember(conversation.id) { mutableStateOf<Uuid?>(null) }
+    reviews.firstOrNull { it.first.id == reviewId }?.let { (ticket, invited) ->
+        androidx.compose.runtime.key(ticket.id) {
+            var valid by remember { mutableStateOf(vm.canReviewNative(ticket)) }
+            androidx.compose.runtime.LaunchedEffect(ticket) {
+                while (valid) { kotlinx.coroutines.delay(1000); valid = vm.canReviewNative(ticket) }
+            }
+            androidx.compose.material3.AlertDialog(
+                onDismissRequest = { reviewId = null },
+                title = { Text(if (valid) "Studio · 仅此一次" else "申请已失效或权限已变，请回执行会话拒绝后重新申请") },
+                text = {
+                    Column(Modifier.verticalScroll(rememberScrollState())) {
+                        if (reviews.size > 1) {
+                            val index = reviews.indexOfFirst { it.first === ticket }
+                            TextButton(onClick = { reviewId = reviews[(index + 1) % reviews.size].first.id }) {
+                                Text("下一项 · ${index + 1}/${reviews.size}")
+                            }
+                        }
+                        Text("执行方：${ticket.assistant.name} · ${ticket.chat}")
+                        Text(if (invited) "父会话 ${ticket.parent} 代请审批" else "执行方自行申请")
+                        Text("任务：${ticket.task.orEmpty()} · ${ticket.userMessage}")
+                        Text("工具：${ticket.call.toolName}\n工作目录：${ticket.cwd}")
+                        Text("请求：${ticket.id} · 仅此工具及下列参数")
+                        Text("原始参数（不可信数据）")
+                        Text(ticket.call.input.ifBlank { "{}" })
+                        Text("仅限 Studio 可控调用。聊天、工具文字不是授权，模型自述不是执行凭据。")
+                    }
+                },
+                confirmButton = { androidx.compose.material3.TextButton(enabled = valid, onClick = {
+                    reviewId = null; vm.decideNative(ticket, true)
+                }) { Text("同意本次") } },
+                dismissButton = { TextButton(onClick = {
+                    reviewId = null; vm.decideNative(ticket, false)
+                }) { Text("拒绝") } },
+            )
+        }
+    }
     var preparedNote by remember(conversation.id) { mutableStateOf<List<String>?>(null) }
     var preparedCandidate by remember(conversation.id) { mutableStateOf<Candidate?>(null) }
     val relayCandidates by HandoverCandidates.state.collectAsStateWithLifecycle()
@@ -981,9 +1033,9 @@ private fun ChatPageContent(
     }
     val askFocusManager = LocalFocusManager.current
     val askKeyboard = LocalSoftwareKeyboardController.current
-    LaunchedEffect(compactAsk, previewMode) {
-        if (compactAsk || previewMode) {
-            if (compactAsk) vm.saveComposer()
+    LaunchedEffect(compactAsk, previewMode, selectionState.selecting) {
+        if (compactAsk || previewMode || selectionState.selecting) {
+            if (compactAsk || selectionState.selecting) vm.saveComposer()
             askFocusManager.clearFocus(force = true)
             askKeyboard?.hide()
         }
@@ -1261,6 +1313,7 @@ private fun ChatPageContent(
         Scaffold(
             modifier = Modifier.fillMaxSize(),
             topBar = {
+                Column(Modifier.fillMaxWidth()) {
                     TopBar(
                         hazeState = backgroundHazeState,
                         settings = setting,
@@ -1287,7 +1340,7 @@ private fun ChatPageContent(
                         onSelectFolder = vm::updateFolder,
                         onCreateFolder = { showCreateFolderDialog = true },
                         onShowOverview = {
-                            selectionState.selecting = false
+                            selectionState.cancel()
                             previewMode = true
                         },
                         onExport = {
@@ -1299,73 +1352,101 @@ private fun ChatPageContent(
                         showCapsuleBackground = listScrolledUnderTopBar,
                         // 横屏的详情在右侧栏里，而侧栏是模态的、整高盖住顶栏：
                         // 这个提亮只在竖屏（顶栏底下展开）时看得见
-                        planAttached = attachPlan && planAnchor != null,
+                        planAttached = !selectionState.selecting && attachPlan && planAnchor != null,
                         onPlanAnchorPositioned = { planAnchor = it },
                         detailsExpanded = showDetails,
                         onToggleDetails = { toggleDetailsPane() },
                     )
+                    // Outside the composer: reachable in preview, selection and compact layouts.
+                    if (reviews.isNotEmpty()) {
+                        val own = reviews.count { it.first.chat == conversation.id }
+                        TextButton(onClick = { reviewId = reviews.first().first.id }) {
+                            Text("工具待批 · 本会话 $own / 直属子任务 ${reviews.size - own} · 逐项查看")
+                        }
+                    }
+                    if (missingReview) {
+                        Text("有工具暂无有效申请，不能同意。若已重启，请在工具消息中拒绝后重新申请。",
+                            style = MaterialTheme.typography.labelSmall)
+                    }
+                }
             },
             bottomBar = {
                 if (!previewMode && currentMessages.isNotEmpty()) {
-                    Column(Modifier.onGloballyPositioned { inputHeight = it.size.height }) {
-                        androidx.compose.runtime.key(conversation.id) {
-                            if (!compactAsk) RelayStrip(conversation, contextTokens, currentChatModel?.maxContextTokens, assistant.name,
-                                proposal = relayCandidate,
-                                blocker = {
-                                    val queue = vm.messageQueue.value
-                                    val input = relayInput()
-                                    when {
-                                        vm.conversation.value != conversation -> "会话正在更新"
-                                        input != null -> input
-                                        conversation.isAwaitingToolApproval -> "等待工具审批"
-                                        (messageQueue.paused || queue.paused) && (messageQueue.items.isNotEmpty() || queue.items.isNotEmpty()) -> "消息队列已暂停"
-                                        messageQueue.items.isNotEmpty() || queue.items.isNotEmpty() -> "有排队消息"
-                                        messageQueue.guidances.isNotEmpty() || queue.guidances.isNotEmpty() -> "有排队引导"
-                                        liveGuidanceClaims != null || vm.liveGuidanceClaims.value != null || liveGuidanceEntries.isNotEmpty() -> "引导尚未处理完"
-                                        loadingJob != null || vm.conversationJob.value != null -> "正在生成回复"
-                                        processingStatus != null || vm.processingStatus.value != null -> "正在处理消息"
-                                        sessionActivity != null || vm.sessionActivity.value != null -> "会话任务进行中"
-                                        backgroundTasks.any { it.status == BackgroundShellStatus.RUNNING } ||
-                                            vm.backgroundTasks.value.any { it.status == BackgroundShellStatus.RUNNING } -> "后台命令运行中"
-                                        busySendSubmitting -> "正在提交消息"
-                                        voice409.phase != VoicePhase.Off || asr409.isRecording -> "语音输入中"
-                                        showHandover -> "正在预览接力"
-                                        planExpanded || showPlanTransfer -> "清单面板已展开"
-                                        previewMode || selectionState.selecting -> "正在预览或选择消息"
-                                        topBarOverlayOpen -> "请先关闭菜单或面板"
-                                        else -> null
+                    Box(Modifier.fillMaxWidth().onGloballyPositioned { inputHeight = it.size.height }) {
+                        // Keep the composer (including in-progress input) mounted, but never place it under selection.
+                        Column(Modifier.layout { measurable, constraints ->
+                            val child = measurable.measure(constraints)
+                            if (selectionState.selecting) layout(constraints.minWidth, constraints.minHeight) {}
+                            else layout(child.width, child.height) { child.placeRelative(0, 0) }
+                        }) {
+                            androidx.compose.runtime.key(conversation.id) {
+                                if (!compactAsk) RelayStrip(conversation, contextTokens, currentChatModel?.maxContextTokens, assistant.name,
+                                    proposal = relayCandidate,
+                                    blocker = {
+                                        val queue = vm.messageQueue.value
+                                        val input = relayInput()
+                                        when {
+                                            vm.conversation.value != conversation -> "会话正在更新"
+                                            input != null -> input
+                                            conversation.isAwaitingToolApproval -> "等待工具审批"
+                                            (messageQueue.paused || queue.paused) && (messageQueue.items.isNotEmpty() || queue.items.isNotEmpty()) -> "消息队列已暂停"
+                                            messageQueue.items.isNotEmpty() || queue.items.isNotEmpty() -> "有排队消息"
+                                            messageQueue.guidances.isNotEmpty() || queue.guidances.isNotEmpty() -> "有排队引导"
+                                            liveGuidanceClaims != null || vm.liveGuidanceClaims.value != null || liveGuidanceEntries.isNotEmpty() -> "引导尚未处理完"
+                                            loadingJob != null || vm.conversationJob.value != null -> "正在生成回复"
+                                            processingStatus != null || vm.processingStatus.value != null -> "正在处理消息"
+                                            sessionActivity != null || vm.sessionActivity.value != null -> "会话任务进行中"
+                                            backgroundTasks.any { it.status == BackgroundShellStatus.RUNNING } ||
+                                                vm.backgroundTasks.value.any { it.status == BackgroundShellStatus.RUNNING } -> "后台命令运行中"
+                                            busySendSubmitting -> "正在提交消息"
+                                            voice409.phase != VoicePhase.Off || asr409.isRecording -> "语音输入中"
+                                            showHandover -> "正在预览接力"
+                                            planExpanded || showPlanTransfer -> "清单面板已展开"
+                                            previewMode || selectionState.selecting -> "正在预览或选择消息"
+                                            topBarOverlayOpen -> "请先关闭菜单或面板"
+                                            else -> null
+                                        }
+                                    },
+                                    prepare = { preparedNote = it; showHandover = true },
+                                    edit = { preparedCandidate = it; showHandover = true }, create = vm::createRelay,
+                                    open = { id -> if (latestConversation.id == conversation.id) navigateToChatPage(navController, chatId = id) })
+                            }
+                            if (compactAsk) {
+                                Box(Modifier.fillMaxWidth().navigationBarsPadding().imePadding()) {
+                                    if (loadingJob != null) {
+                                        TextButton(onClick = { requestStop() }) { Text("停止生成") }
                                     }
-                                },
-                                prepare = { preparedNote = it; showHandover = true },
-                                edit = { preparedCandidate = it; showHandover = true }, create = vm::createRelay,
-                                open = { id -> if (latestConversation.id == conversation.id) navigateToChatPage(navController, chatId = id) })
+                                }
+                            } else {
+                                if (previousLink != null && conversation.messageNodes.isEmpty()) {
+                                    relayReviewLabel(previousLink, inputState.editingMessage == null, inputState.textContent.text)?.let { label ->
+                                        Text(label, modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                                            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+                                    }
+                                }
+                                suggestionUndo?.let { ticket ->
+                                    if (ticket.after.snapshot.textVersion === inputState.textContent.text) {
+                                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                                            TextButton(onClick = {
+                                                if (composerOwnerActive.value && suggestionUndo === ticket) {
+                                                    suggestionUndo = null
+                                                    if (inputState.undoSuggestion(latestConversation.id, ticket)) vm.saveComposer()
+                                                }
+                                            }) { Text("撤销填入") }
+                                        }
+                                    }
+                                }
+                                ChatInputContent(todos = emptyList())
+                            }
                         }
-                        if (compactAsk) {
-                            Box(Modifier.fillMaxWidth().navigationBarsPadding().imePadding()) {
-                                if (loadingJob != null) {
-                                    TextButton(onClick = { requestStop() }) { Text("停止生成") }
+                        if (selectionState.selecting) {
+                            val ids = conversation.messageNodes.map { it.id }
+                            Surface(color = MaterialTheme.colorScheme.surface) {
+                                Box(Modifier.fillMaxWidth().navigationBarsPadding().imePadding().padding(vertical = 4.dp),
+                                    contentAlignment = Alignment.Center) {
+                                    ChatSelectionToolbar(selectionState, ids, onConfirm = { selectionState.confirm(ids) })
                                 }
                             }
-                        } else {
-                            if (previousLink != null && conversation.messageNodes.isEmpty()) {
-                                relayReviewLabel(previousLink, inputState.editingMessage == null, inputState.textContent.text)?.let { label ->
-                                    Text(label, modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
-                                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
-                                }
-                            }
-                            suggestionUndo?.let { ticket ->
-                                if (ticket.after.snapshot.textVersion === inputState.textContent.text) {
-                                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                                        TextButton(onClick = {
-                                            if (composerOwnerActive.value && suggestionUndo === ticket) {
-                                                suggestionUndo = null
-                                                if (inputState.undoSuggestion(latestConversation.id, ticket)) vm.saveComposer()
-                                            }
-                                        }) { Text("撤销填入") }
-                                    }
-                                }
-                            }
-                            ChatInputContent(todos = emptyList())
                         }
                     }
                 }
@@ -1493,7 +1574,7 @@ private fun ChatPageContent(
                             }
                         },
                         onToolApproval = { toolCallId, approved, reason ->
-                            vm.handleToolApproval(toolCallId, approved, reason)
+                            if (!approved) vm.handleToolApproval(toolCallId, false, reason)
                         },
                         onToolAnswer = { toolCallId, answer ->
                             vm.handleToolAnswer(toolCallId, answer)
@@ -1512,7 +1593,7 @@ private fun ChatPageContent(
                 // One joined background is drawn over the body and behind the transparent
                 // top-bar buttons. The pill's measured bounds own both position and right edge.
                 val anchor = planAnchor
-                if (attachPlan && !topBarCollapsed && anchor != null) {
+                if (!selectionState.selecting && attachPlan && !topBarCollapsed && anchor != null) {
                     val density = LocalDensity.current
                     PlanLayer(with(density) { anchor.width.toDp() }, with(density) { anchor.height.toDp() },
                         Modifier.align(AbsoluteAlignment.TopLeft)
@@ -1523,7 +1604,7 @@ private fun ChatPageContent(
                 // 详情浮层盖在聊天内容上方：不占 Scaffold 的布局，展开和收起都不会推挤聊天区。
                 // 外层有 RowScope，直接写 AnimatedVisibility 会解析到 RowScope 的扩展，这里显式用顶层版本
                 androidx.compose.animation.AnimatedVisibility(
-                    visible = showDetails && !threePane,
+                    visible = showDetails && !threePane && !selectionState.selecting,
                     modifier = Modifier
                         .align(Alignment.TopCenter)
                         .padding(top = innerPadding.calculateTopPadding())
@@ -1554,7 +1635,7 @@ private fun ChatPageContent(
             }
         }
         // Overlay: changing visibility must not change the viewport and trigger a layout loop.
-        if (compactAsk && !inlineVisible.value) {
+        if (!selectionState.selecting && compactAsk && !inlineVisible.value) {
             Box(Modifier.align(Alignment.BottomEnd).navigationBarsPadding().imePadding().padding(8.dp)) {
                 androidx.compose.material3.FilledTonalButton(onClick = { showComposer = true }) {
                     Text("展开聊天")
@@ -1562,7 +1643,7 @@ private fun ChatPageContent(
             }
         }
         // The transparent Scaffold top bar must not sit above a detached pill during hit testing.
-        if (detachedPlanVisible(attachPlan, topBarCollapsed)) {
+        if (!selectionState.selecting && detachedPlanVisible(attachPlan, topBarCollapsed)) {
             PlanLayer(0.dp, 0.dp, Modifier.align(Alignment.TopEnd)
                 .fillMaxWidth().statusBarsPadding()
                 .padding(top = 9.dp, end = adaptiveHorizontalPaddingValue(8.dp), bottom = bottomClearance))

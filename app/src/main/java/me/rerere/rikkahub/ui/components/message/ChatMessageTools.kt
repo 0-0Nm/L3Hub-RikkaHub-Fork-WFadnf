@@ -335,16 +335,8 @@ fun ChainOfThoughtScope.ChatMessageToolStep(
                             modifier = Modifier.size(14.dp)
                         )
                     }
-                    FilledTonalIconButton(
-                        onClick = { onToolApproval(tool.toolCallId, true, "") },
-                        modifier = Modifier.size(28.dp),
-                    ) {
-                        Icon(
-                            imageVector = HugeIcons.Tick01,
-                            contentDescription = stringResource(R.string.chat_message_tool_approve),
-                            modifier = Modifier.size(14.dp)
-                        )
-                    }
+                    Text("会话页顶部查看待批", style = MaterialTheme.typography.labelSmall,
+                        maxLines = 1, color = MaterialTheme.colorScheme.primary)
                 }
             }
         } else if (duration != null && duration >= 100.milliseconds) {

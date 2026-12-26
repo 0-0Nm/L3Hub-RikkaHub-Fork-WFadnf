@@ -546,6 +546,12 @@ class ChatVM(
         chatService.regenerateAtMessage(_conversationId, message.id)
     }
 
+    internal fun canReviewNative(ticket: me.rerere.rikkahub.service.NativeTicket) =
+        chatService.canReviewNative(_conversationId, ticket)
+
+    internal fun decideNative(ticket: me.rerere.rikkahub.service.NativeTicket, allow: Boolean) =
+        chatService.decideNative(_conversationId, ticket, allow)
+
     fun handleToolApproval(
         toolCallId: String,
         approved: Boolean,

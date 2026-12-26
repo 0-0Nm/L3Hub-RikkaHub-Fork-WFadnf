@@ -1939,12 +1939,34 @@ class ChatService(
 
     // ---- 处理工具调用审批 ----
 
+    internal fun canReviewNative(owner: Uuid, ticket: NativeTicket): Boolean =
+        (owner == ticket.chat || owner == ticket.parent) && ticket.live() &&
+            ticket.settings == settingsStore.settingsFlow.value &&
+            sessionManager.get(ticket.chat)?.state?.value?.let { ticket.matches(it) } == true
+
+    internal fun decideNative(owner: Uuid, ticket: NativeTicket, allow: Boolean) {
+        if (owner != ticket.parent && owner != ticket.chat) return
+        if (sessionManager.get(ticket.chat)?.state?.value?.let { ticket.matches(it) } != true) return
+        if (allow && !canReviewNative(owner, ticket)) return
+        if (!NativeApprovals.take(ticket)) return
+        resolveApproval(ticket.chat, ticket.call.toolCallId, allow, "", null, ticket)
+    }
+
     fun handleToolApproval(
         conversationId: Uuid,
         toolCallId: String,
         approved: Boolean,
         reason: String = "",
         answer: String? = null,
+    ) {
+        // ID-only routes may decline or answer questions, never authorize execution.
+        if (approved && answer == null) return
+        resolveApproval(conversationId, toolCallId, approved, reason, answer, null)
+    }
+
+    private fun resolveApproval(
+        conversationId: Uuid, toolCallId: String, approved: Boolean, reason: String,
+        answer: String?, ticket: NativeTicket?,
     ) {
         val session = sessionManager.getOrCreate(conversationId)
         synchronized(session) {
@@ -1967,8 +1989,18 @@ class ChatService(
                             else -> ToolApprovalState.Denied(reason)
                         }
 
-                        val updated = session.tryUpdate { it.withToolApproval(toolCallId, newApprovalState) }
+                        val updated = session.tryUpdate { chat ->
+                            if (ticket != null && !ticket.matches(chat)) return@tryUpdate null
+                            val pending = chat.messageNodes.lastOrNull()?.currentMessage?.getTools()
+                                ?.singleOrNull { it.toolCallId == toolCallId && it.isPending } ?: return@tryUpdate null
+                            if (answer != null && pending.toolName != "ask_user") return@tryUpdate null
+                            if (newApprovalState == ToolApprovalState.Approved &&
+                                (ticket == null || !ticket.live() || ticket.settings != settingsStore.settingsFlow.value)
+                            ) return@tryUpdate null
+                            chat.withToolApproval(toolCallId, newApprovalState)
+                        }
                             ?: return@afterPreviousGeneration
+                        NativeApprovals.record(updated, toolCallId, ticket?.takeIf { approved })
                         session.flush()
                         QuestionDrafts.remove(context, conversationId.toString(), toolCallId)
 
@@ -2010,6 +2042,7 @@ class ChatService(
         // 生成开始前失败时通知只用来取消 Live Update，用不到发送者名称
         var senderName = ""
         try {
+            val permits = NativeApprovals.begin(conversationId, origin == GenerationRunOrigin.TOOL_APPROVAL)
             session.startGenerationRun(runId, origin, conversationRepo::updateConversationConfig)
             val settings = settingsStore.awaitLoaded()
             // 清掉上一轮的建议；没法继续执行的工具调用发给模型会被拒绝，先去掉。
@@ -2113,7 +2146,30 @@ class ChatService(
                         },
                     )
                     finishReason = null
-                    runAgent(request, hooks).flowOn(Dispatchers.IO).collect { event ->
+                    val guarded = request.copy(admitCall = { message, call ->
+                        val live = session.state.value
+                        val unique = turn.tools.count { it.name == call.toolName } == 1 ||
+                            (turn.tools.none { it.name == call.toolName } && request.executorOnlyTools.any { it.name == call.toolName })
+                        val withinLimit = live.config?.dispatchToolLimit == conversation.config?.dispatchToolLimit &&
+                            live.config?.dispatchToolLimit?.contains(call.toolName) != false
+                        val sameOwner = live.id == conversationId && live.parentConversationId == conversation.parentConversationId &&
+                            live.assistantId == conversation.assistantId && live.subAgentTask == conversation.subAgentTask
+                        unique && withinLimit && sameOwner && when (call.approvalState) {
+                            // Auto still uses the definition's policy in AgentLoop. Do not execute
+                            // a stale definition after assistant or MCP permissions changed mid-turn.
+                            ToolApprovalState.Auto -> settingsStore.settingsFlow.value.let { latest ->
+                                latest.assistants == settings.assistants && latest.mcpServers == settings.mcpServers
+                            }
+                            ToolApprovalState.Approved -> permits.remove(call.toolCallId)?.let { permit ->
+                                permit.live() && permit.node == replyNodeId && permit.reply == message.id &&
+                                    permit.matches(live, ToolApprovalState.Approved) && permit.sameCall(call) &&
+                                    permit.assistant == turn.assistant && permit.cwd == turn.workspaceCwds &&
+                                    settingsStore.settingsFlow.value == settings && permit.settings == settings
+                            } == true
+                            else -> false
+                        }
+                    })
+                    runAgent(guarded, hooks).flowOn(Dispatchers.IO).collect { event ->
                         when (event) {
                             is AgentEvent.MessageUpdated -> {
                                 // 生成过程中只有网络重试的提示会留着，收到新内容说明重试已经成功
@@ -2168,6 +2224,9 @@ class ChatService(
             }
 
             val reason = checkNotNull(finishReason)
+            if (reason is AgentFinishReason.AwaitingApproval && savedTurn.messageNodes.lastOrNull()?.id == target.nodeId) {
+                NativeApprovals.publish(savedTurn, turn, reason.toolCallIds.toSet())
+            }
             if (DevelopmentBackup.waiting(runId)) {
                 val node = savedTurn.messageNodes.lastOrNull()
                 val reply = node?.currentMessage
@@ -3326,3 +3385,79 @@ internal class SubAgentWakeLedger {
 
 internal fun matchesStopTurn(expected: Job, current: Job?): Boolean =
     expected === current && expected.isActive
+
+// In-memory only. The model can nominate a pending ticket, never mint or consume a permit.
+internal fun nativeApprovalLive(start: Long, now: Long) = start >= 0 && now >= start && now - start < 600_000L
+
+internal fun UIMessagePart.Tool.sameOperation(other: UIMessagePart.Tool) = toolCallId == other.toolCallId &&
+    toolName == other.toolName && input == other.input && !other.isExecuted
+
+internal class NativeTicket(
+    val chat: Uuid, val parent: Uuid?, val node: Uuid, val reply: Uuid,
+    val task: String?, val userMessage: Uuid?, val assistant: Assistant, val limit: Set<String>?,
+    val cwd: Map<String, String>, val settings: me.rerere.rikkahub.data.datastore.Settings,
+    val call: UIMessagePart.Tool,
+) {
+    val id = Uuid.random()
+    private val created = android.os.SystemClock.elapsedRealtime()
+    fun live() = nativeApprovalLive(created, android.os.SystemClock.elapsedRealtime())
+    fun sameCall(other: UIMessagePart.Tool) = call.sameOperation(other)
+    fun matches(c: Conversation, state: ToolApprovalState = ToolApprovalState.Pending): Boolean {
+        val last = c.messageNodes.lastOrNull() ?: return false
+        val current = last.currentMessage.getTools().singleOrNull { it.toolCallId == call.toolCallId } ?: return false
+        return c.id == chat && c.parentConversationId == parent && c.subAgentTask == task &&
+            c.config?.dispatchToolLimit == limit && c.assistantId == assistant.id && last.id == node && last.currentMessage.id == reply &&
+            c.currentMessages.lastOrNull { it.role == MessageRole.USER }?.id == userMessage &&
+            current.approvalState == state && sameCall(current)
+    }
+}
+
+internal object NativeApprovals {
+    private val waiting = MutableStateFlow<List<Pair<NativeTicket, Boolean>>>(emptyList())
+    val requests = waiting.asStateFlow()
+    private val granted = mutableMapOf<Uuid, MutableMap<String, NativeTicket>>()
+
+    @Synchronized fun begin(chat: Uuid, resume: Boolean): java.util.concurrent.ConcurrentHashMap<String, NativeTicket> {
+        waiting.value = waiting.value.filterNot { it.first.chat == chat || !it.first.live() }
+        granted.values.forEach { it.entries.removeAll { entry -> !entry.value.live() } }
+        val permits = granted.remove(chat)
+        return java.util.concurrent.ConcurrentHashMap<String, NativeTicket>().apply {
+            if (resume && permits != null) putAll(permits)
+        }
+    }
+
+    @Synchronized fun publish(c: Conversation, turn: ChatTurnContext, ids: Set<String>) {
+        val last = c.messageNodes.lastOrNull() ?: return
+        val calls = last.currentMessage.getTools()
+        val fresh = calls.filter { t -> t.isPending && t.toolName != "ask_user" && t.toolCallId in ids &&
+            t.toolCallId.isNotBlank() && calls.count { it.toolCallId == t.toolCallId } == 1 &&
+            turn.tools.count { it.name == t.toolName } == 1 }.map {
+            NativeTicket(c.id, c.parentConversationId, last.id, last.currentMessage.id, c.subAgentTask,
+                c.currentMessages.lastOrNull { m -> m.role == MessageRole.USER }?.id,
+                turn.assistant, c.config?.dispatchToolLimit, turn.workspaceCwds.toMap(), turn.settings, it) to false
+        }
+        waiting.value = waiting.value.filterNot { it.first.chat == c.id } + fresh
+    }
+
+    @Synchronized fun review(parent: Uuid, child: String?, request: String?, tool: String?): String {
+        val rows = waiting.value.filter { (t, _) -> t.parent == parent && t.chat.toString() == child && t.live() }
+        if (request == null && tool == null) return rows.joinToString("\n") { (t, asked) ->
+            "pending request_id=${t.id} tool=${t.call.toolName} requested=$asked"
+        }.ifEmpty { "No live pending request" }
+        val row = rows.singleOrNull { it.first.id.toString() == request && it.first.call.toolName == tool }
+            ?: return "No matching live request"
+        waiting.value = waiting.value.map { if (it == row) row.first to true else it }
+        return "Pending user review only; no permission granted"
+    }
+
+    @Synchronized fun take(t: NativeTicket): Boolean {
+        if (waiting.value.none { it.first === t }) return false
+        waiting.value = waiting.value.filterNot { it.first === t }
+        return true
+    }
+
+    @Synchronized fun record(c: Conversation, id: String, ticket: NativeTicket?) {
+        waiting.value = waiting.value.filterNot { it.first.chat == c.id && it.first.call.toolCallId == id }
+        if (ticket != null) granted.getOrPut(c.id) { mutableMapOf() }[id] = ticket
+    }
+}

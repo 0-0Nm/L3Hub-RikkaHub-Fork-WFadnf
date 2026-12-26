@@ -36,6 +36,8 @@ data class ConversationConfig(
     // Route identity only, never credentials. Null denotes a legacy snapshot.
     val modelRoute: String? = null,
     val relayIsolated: Boolean = false,
+    // Null means no extra restriction. Empty means no Studio tools, including nested dispatch.
+    val dispatchToolLimit: Set<String>? = null,
 )
 
 /** Ordered active entries, including a legacy singleton that predates the multi-card field. */
@@ -101,6 +103,7 @@ fun Conversation.withAssistantUpdate(
         copy(
             config = updated.toConversationConfig().copy(
                 relayIsolated = config.relayIsolated,
+                dispatchToolLimit = config.dispatchToolLimit,
                 modelRoute = if (!explicitModelSelection && updated.chatModelId == config.chatModelId) {
                     config.modelRoute
                 } else {
@@ -200,4 +203,10 @@ fun Conversation.bindConfig(settings: Settings): Conversation {
         modeInjectionIds = modeInjectionIds.ifEmpty { assistant.modeInjectionIds },
         lorebookIds = lorebookIds.ifEmpty { assistant.lorebookIds },
     )
+}
+
+internal fun narrowDispatchTools(inherited: Set<String>?, requested: Set<String>?): Set<String>? = when {
+    inherited == null -> requested?.toSet()
+    requested == null -> inherited.toSet()
+    else -> inherited.intersect(requested)
 }

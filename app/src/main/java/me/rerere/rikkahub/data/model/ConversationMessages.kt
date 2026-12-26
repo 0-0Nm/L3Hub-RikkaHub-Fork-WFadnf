@@ -70,24 +70,16 @@ internal fun Conversation.withNodeFavorite(nodeId: Uuid, favorite: Boolean): Con
  * 当前分支里没有这个还在等待审批的工具调用时返回 null，用来忽略重复点击和对已完成或非当前分支工具的过期审批。
  */
 internal fun Conversation.withToolApproval(toolCallId: String, approvalState: ToolApprovalState): Conversation? {
-    if (currentMessages.none { message ->
-            message.getTools().any { it.toolCallId == toolCallId && it.isPending }
-        }) {
-        return null
-    }
-    return copy(
-        messageNodes = messageNodes.map { node ->
-            node.copy(messages = node.messages.map { message ->
-                message.copy(parts = message.parts.map { part ->
-                    if (part is UIMessagePart.Tool && part.toolCallId == toolCallId) {
-                        part.copy(approvalState = approvalState)
-                    } else {
-                        part
-                    }
-                })
-            })
-        }
-    )
+    if (toolCallId.isBlank()) return null
+    val node = messageNodes.lastOrNull() ?: return null
+    val msg = node.currentMessage
+    if (msg.role != me.rerere.ai.core.MessageRole.ASSISTANT) return null
+    val call = msg.getTools().singleOrNull { it.toolCallId == toolCallId } ?: return null
+    if (!call.isPending) return null
+    val updated = msg.copy(parts = msg.parts.map { if (it === call) call.copy(approvalState = approvalState) else it })
+    return copy(messageNodes = messageNodes.dropLast(1) + node.copy(messages = node.messages.mapIndexed { i, old ->
+        if (i == node.selectIndex) updated else old
+    }))
 }
 
 /**

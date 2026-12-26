@@ -10,6 +10,8 @@ import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.Conversation
+import me.rerere.rikkahub.data.model.bindConfig
+import me.rerere.rikkahub.data.model.narrowDispatchTools
 import me.rerere.rikkahub.data.repository.ConversationRepository
 import me.rerere.rikkahub.service.ChatService
 import kotlin.time.Duration
@@ -75,8 +77,9 @@ class SubAgentRunner(
         wait: Boolean = false,
         timeoutSeconds: Int = DEFAULT_SUB_AGENT_WAIT_SECONDS,
         resumeConversationId: Uuid? = null,
+        allowedTools: Set<String>? = null,
     ): String = lockFor(parentConversationId).withLock {
-        dispatchLocked(parentConversationId, target, task, wait, timeoutSeconds, resumeConversationId)
+        dispatchLocked(parentConversationId, target, task, wait, timeoutSeconds, resumeConversationId, allowedTools)
     }
 
     private suspend fun dispatchLocked(
@@ -86,6 +89,7 @@ class SubAgentRunner(
         wait: Boolean,
         timeoutSeconds: Int,
         resumeConversationId: Uuid?,
+        allowedTools: Set<String>?,
     ): String {
         val parent = conversationRepository.getConversationById(parentConversationId)
             ?: return "The parent conversation no longer exists, so the task cannot be dispatched."
@@ -112,7 +116,10 @@ class SubAgentRunner(
             return "Sub-agent nesting is limited to three generations (main -> child -> grandchild), and this conversation is already the deepest one. Finish the task here instead of dispatching it again."
         }
 
+        val inherited = parent.config?.dispatchToolLimit
+        if (inherited != null && "dispatch_sub_agent" !in inherited) return "Dispatch outside task scope."
         if (resumeConversationId != null) {
+            if (allowedTools != null) return "Cannot change a continued task's scope; start a new task."
             return resumeExistingChild(
                 parent = parent,
                 dispatcher = dispatcher,
@@ -124,7 +131,8 @@ class SubAgentRunner(
             )
         }
 
-        val child = Conversation(
+        val limit = narrowDispatchTools(inherited, allowedTools)
+        val initial = Conversation(
             assistantId = candidate.id,
             title = task.trim().lineSequence().firstOrNull()?.take(40)?.ifBlank { "Sub-agent task" }
                 ?: "Sub-agent task",
@@ -133,6 +141,9 @@ class SubAgentRunner(
             subAgentTask = task,
             subAgentState = SUB_AGENT_STATE_RUNNING,
         )
+        val child = if (limit == null) initial else initial.bindConfig(settings).let { bound ->
+            bound.copy(config = checkNotNull(bound.config).copy(dispatchToolLimit = limit))
+        }
         // Depth lookup suspends. Recheck both the owner and the live grant before insertion.
         val owner = chatServiceProvider().activeDispatchOwner(parent.id)
         val latest = settingsStore.settingsFlow.value
@@ -221,6 +232,10 @@ class SubAgentRunner(
             ?: return "Sub-agent conversation $childConversationId no longer exists, so it cannot be continued."
         if (child.parentConversationId != parent.id) {
             return "Conversation $childConversationId does not belong to this parent conversation, so it cannot be continued."
+        }
+        parent.config?.dispatchToolLimit?.let { inherited ->
+            val existing = child.config?.dispatchToolLimit
+            if (existing == null || !inherited.containsAll(existing)) return "Continuation exceeds parent task scope."
         }
         if (child.assistantId != candidate.id) {
             return "Conversation $childConversationId belongs to a different sub-agent than the selected target."

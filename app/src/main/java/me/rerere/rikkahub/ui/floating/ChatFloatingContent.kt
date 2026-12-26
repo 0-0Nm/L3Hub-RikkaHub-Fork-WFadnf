@@ -1000,7 +1000,7 @@ private fun PendingToolCard(
                     Button(onClick = onOpenConversation) { Text(stringResource(R.string.floating_chat_answer)) }
                 } else {
                     OutlinedButton(onClick = { onApproval(false) }) { Text(stringResource(R.string.chat_message_tool_deny)) }
-                    Button(onClick = { onApproval(true) }) { Text(stringResource(R.string.chat_message_tool_approve)) }
+                    Button(onClick = onOpenConversation) { Text("在会话中审批") }
                 }
             }
         }

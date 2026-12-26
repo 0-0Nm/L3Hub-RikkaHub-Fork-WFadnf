@@ -33,13 +33,29 @@ class ChatSelectionState {
     var selecting by mutableStateOf(false)
     val selectedItems = mutableStateListOf<Uuid>()
 
+    var exporting by mutableStateOf(false)
+
+    fun toggle(id: Uuid) {
+        if (!selecting) return
+        if (!selectedItems.remove(id)) selectedItems.add(id)
+    }
+
+    fun confirm(ids: List<Uuid>) {
+        if (!selecting) return
+        exporting = ids.any { it in selectedItems }
+        selecting = false
+        if (!exporting) selectedItems.clear()
+    }
+
     fun start(ids: List<Uuid>) {
+        exporting = false
         selectedItems.clear()
-        selectedItems.addAll(ids)
+        selectedItems.addAll(ids.distinct())
         selecting = true
     }
 
     fun cancel() {
+        exporting = false
         selecting = false
         selectedItems.clear()
     }
@@ -52,7 +68,7 @@ class ChatSelectionState {
         val allSelected = isAllSelected(ids)
         selectedItems.clear()
         if (!allSelected) {
-            selectedItems.addAll(ids)
+            selectedItems.addAll(ids.distinct())
         }
     }
 }

@@ -55,6 +55,10 @@ internal class AgentLoop(
             val current = message
             var toolsExecuted = false
             if (current != null && current.getTools().any { !it.isExecuted }) {
+                if (request.admitCall != null) {
+                    val ids = current.getTools().map { it.toolCallId }
+                    check(ids.none { it.isBlank() } && ids.distinct().size == ids.size) { "Ambiguous Studio tool call" }
+                }
                 val pending = requestApprovals(current)
                 if (pending.isNotEmpty()) return finish(AgentFinishReason.AwaitingApproval(pending))
                 executeTools()
@@ -268,6 +272,12 @@ internal class AgentLoop(
         val definition = findTool(tool.toolName) ?: error("Tool ${tool.toolName} not found")
         val args = runCatching { json.parseToJsonElement(tool.input.ifBlank { "{}" }) }
             .getOrElse { error("Invalid tool arguments JSON for ${tool.toolName}: ${it.message}") }
+        request.admitCall?.let { admit ->
+            val current = checkNotNull(message)
+            check(current.getTools().count { it.toolCallId == tool.toolCallId } == 1 &&
+                tool.toolCallId.isNotBlank() && admit(current, tool)) { "Invalid or expired Studio call" }
+            if (tool.approvalState == ToolApprovalState.Auto) check(!definition.needsApproval(args))
+        }
         definition.execute(args).ifEmpty { listOf(UIMessagePart.Text(EMPTY_TOOL_OUTPUT)) }
     } catch (e: CancellationException) {
         // 取消必须向上传播，否则停止生成会被误报为工具执行错误

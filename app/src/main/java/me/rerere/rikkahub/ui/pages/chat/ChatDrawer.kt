@@ -439,6 +439,7 @@ fun ChatDrawerContent(
                 collapsedFolders = if (horizontal) emptySet() else collapsedFolders,
                 onToggleFolder = drawerVm::toggleFolderCollapsed,
                 scopeKey = settings.assistantId to filter,
+                historyOwner = settings.assistantId,
                 scopeReady = ready,
                 horizontalHistory = horizontal,
                 pinnedFolders = if (pinStrip && ready) folderStrip else null,

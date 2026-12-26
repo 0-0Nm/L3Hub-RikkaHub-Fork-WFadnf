@@ -4,6 +4,8 @@ import me.rerere.ai.core.MessageRole
 import me.rerere.ai.ui.ToolApprovalState
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkahub.service.nativeApprovalLive
+import me.rerere.rikkahub.service.sameOperation
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
@@ -143,6 +145,31 @@ class ConversationMessagesTest {
 
         assertNull(conversation.cancelInterruptedTools())
         assertNull(Conversation.ofId(Uuid.random()).cancelInterruptedTools())
+    }
+
+    @Test fun duplicateOrStaleCallsCannotFanOut() {
+        val msg = toolReply(ToolApprovalState.Pending)
+        val id = msg.getTools().single().toolCallId
+        val duplicate = msg.copy(parts = msg.parts + msg.parts)
+        assertNull(conversationOf(duplicate.toMessageNode()).withToolApproval(id, ToolApprovalState.Approved))
+        assertNull(conversationOf(msg.toMessageNode(), UIMessage.user("later").toMessageNode())
+            .withToolApproval(id, ToolApprovalState.Approved))
+        val branches = conversationOf(MessageNode(messages = listOf(msg, msg.copy(id = Uuid.random())), selectIndex = 1))
+        val next = branches.withToolApproval(id, ToolApprovalState.Approved)!!
+        assertTrue(next.messageNodes.single().messages.first().getTools().single().isPending)
+        assertNull(next.withToolApproval(id, ToolApprovalState.Approved))
+    }
+
+    @Test fun exactOperationAndMonotonicExpiry() {
+        val t = toolReply(ToolApprovalState.Pending).getTools().single()
+        assertTrue(t.sameOperation(t.copy(approvalState = ToolApprovalState.Approved)))
+        assertTrue(!t.sameOperation(t.copy(input = "{ }")))
+        assertTrue(!t.sameOperation(t.copy(toolName = "other")))
+        assertTrue(!t.sameOperation(t.copy(toolCallId = "other")))
+        assertTrue(!t.sameOperation(t.copy(output = listOf(UIMessagePart.Text("done")))))
+        assertTrue(nativeApprovalLive(10, 600009))
+        assertTrue(!nativeApprovalLive(10, 600010))
+        assertTrue(!nativeApprovalLive(10, 9))
     }
 
     private fun conversationOf(vararg nodes: MessageNode) =

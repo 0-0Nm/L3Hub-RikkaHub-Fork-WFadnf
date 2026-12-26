@@ -2,6 +2,10 @@ package me.rerere.rikkahub.ui.pages.chat
 
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.foundation.layout.widthIn
@@ -74,6 +78,7 @@ fun ColumnScope.ConversationSectionList(
     collapsedFolders: Set<String> = emptySet(),
     onToggleFolder: (Uuid?) -> Unit = {},
     scopeKey: Any? = null,
+    historyOwner: Any? = null,
     modifier: Modifier = Modifier,
     header: (@Composable () -> Unit)? = null,
     onClick: (Conversation) -> Unit = {},
@@ -105,6 +110,19 @@ fun ColumnScope.ConversationSectionList(
     var hasReadyScope by remember { mutableStateOf(false) }
     var lastReadyScope by remember { mutableStateOf<Any?>(null) }
     var lastHorizontal by remember { mutableStateOf(false) }
+    var lastOwner by remember { mutableStateOf<Any?>(null) }
+    // Sample before LazyColumn can follow a shared conversation key into the new bucket.
+    val switchAnchor = remember(scopeReady, scopeKey, horizontalHistory, listState) {
+        if (scopeReady && hasReadyScope && horizontalHistory && lastHorizontal &&
+            lastOwner == historyOwner && lastReadyScope != scopeKey
+        ) {
+            drawerSwitchAnchor(header != null, pinnedFolders != null,
+                listState.firstVisibleItemIndex, listState.firstVisibleItemScrollOffset)
+        } else null
+    }
+    val heights = remember(scopeKey, listState) { mutableStateMapOf<String, Int>() }
+    fun Modifier.trackHeight(key: String): Modifier = if (!horizontalHistory || header == null) this
+        else onSizeChanged { heights[key] = it.height }
 
     // 每个下标属于哪个文件夹、哪一周：文件夹头重置分段，日期头开新段，会话沿用当前段
     val metas = remember(items) {
@@ -197,12 +215,14 @@ fun ColumnScope.ConversationSectionList(
         if (!scopeReady) return@LaunchedEffect
         val reset = hasReadyScope && (lastHorizontal != horizontalHistory ||
             (horizontalHistory && lastReadyScope != scopeKey))
+        lastOwner = historyOwner
         lastReadyScope = scopeKey
         lastHorizontal = horizontalHistory
         hasReadyScope = true
         if (reset) {
             hasScrolledToCurrent = true
-            listState.scrollToItem(0)
+            val (index, offset) = switchAnchor ?: (0 to 0)
+            listState.requestScrollToItem(index, offset)
             return@LaunchedEffect
         }
         if (hasScrolledToCurrent) return@LaunchedEffect
@@ -270,7 +290,7 @@ fun ColumnScope.ConversationSectionList(
 
             if (pinnedFolders != null) {
                 stickyHeader(key = "folder-strip") {
-                    Box(Modifier.fillMaxWidth().padding(vertical = 4.dp)) { pinnedFolders() }
+                    Box(Modifier.fillMaxWidth().trackHeight("folder-strip")) { pinnedFolders() }
                 }
             }
 
@@ -278,6 +298,7 @@ fun ColumnScope.ConversationSectionList(
                 item(key = "empty") {
                     Surface(
                         modifier = Modifier
+                            .trackHeight("empty")
                             .fillMaxWidth()
                             .padding(16.dp),
                         shape = RoundedCornerShape(8.dp),
@@ -308,7 +329,7 @@ fun ColumnScope.ConversationSectionList(
                     else -> true
                 }
 
-                CollapsibleSectionItem(visible = visible) {
+                CollapsibleSectionItem(visible = visible, modifier = Modifier.trackHeight(metas[index].key)) {
                     // Clip the scrolling row, not the translucent folder strip or its menus.
                     val row = if (pinnedFolders == null) Modifier else Modifier.drawWithContent {
                         val layout = listState.layoutInfo.visibleItemsInfo
@@ -395,8 +416,34 @@ fun ColumnScope.ConversationSectionList(
                     }
                 }
             }
+            // Only fill the missing body height. A full extra viewport would let long
+            // lists scroll into blank space. Keep the shortcuts reachable by dragging back.
+            if (horizontalHistory && header != null) {
+                item(key = "folder-tail") {
+                    Spacer(Modifier.layout { measurable, constraints ->
+                        val viewport = measurable.measure(constraints)
+                        var used = heights["folder-strip"] ?: 0
+                        if (items.isEmpty()) used += heights["empty"] ?: 0
+                        for ((i, meta) in metas.withIndex()) {
+                            if (used >= viewport.height) break
+                            if (items[i] is ConversationListItem.Item && meta.date?.let { it in collapsedDates } == true) continue
+                            used += heights[meta.key] ?: 0
+                        }
+                        layout(viewport.width, drawerTailHeight(viewport.height, used)) {}
+                    }.fillParentMaxHeight())
+                }
+            }
         }
     }
+}
+
+internal fun drawerTailHeight(viewport: Int, used: Int) = (viewport - used).coerceAtLeast(0)
+
+internal fun drawerSwitchAnchor(header: Boolean, sticky: Boolean, first: Int, offset: Int): Pair<Int, Int> = when {
+    !header -> 0 to 0 // fixed strip outside the list
+    first == 0 -> 0 to offset // shortcuts still partly visible (also inline strip on tiny screens)
+    sticky -> 1 to 0 // strip at top, discard the old body offset
+    else -> 0 to 0
 }
 
 private data class SectionMeta(
@@ -510,6 +557,10 @@ private fun DrawerFolderMenu(
     }
 }
 
+internal const val DRAWER_TAB_TOUCH_DP = 48
+internal fun drawerTabIndex(keys: List<String>, selectedKey: String): Int =
+    keys.indexOf(selectedKey).coerceAtLeast(0)
+
 private data class DrawerTab(val key: String, val name: String, val count: Int, val id: Uuid? = null)
 
 @Composable
@@ -534,35 +585,39 @@ internal fun DrawerFolderStrip(
         }
     }
     val state = rememberLazyListState()
-    val index = tabs.indexOfFirst { it.key == selection }.coerceAtLeast(0)
+    val index = drawerTabIndex(tabs.map { it.key }, selection)
     LaunchedEffect(history.assistantId, selection, index) {
         val layout = state.layoutInfo
         val visible = layout.visibleItemsInfo.any {
-            it.key == selection && it.offset >= layout.viewportStartOffset &&
-                it.offset + it.size <= layout.viewportEndOffset
+            // A partly visible tab can be tapped without moving the row horizontally.
+            it.key == tabs[index].key && it.offset < layout.viewportEndOffset &&
+                it.offset + it.size > layout.viewportStartOffset
         }
         if (!visible) state.scrollToItem(index)
     }
-    LazyRow(Modifier.fillMaxWidth(), state = state, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        itemsIndexed(tabs, key = { _, tab -> tab.key }) { _, tab ->
-            val active = selection == tab.key
+    LazyRow(Modifier.fillMaxWidth(), state = state, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+        itemsIndexed(tabs, key = { _, tab -> tab.key }) { position, tab ->
+            val active = position == index
             var menu by remember { mutableStateOf(false) }
             val colors = MaterialTheme.colorScheme
-            Box {
+            Box(
+                modifier = Modifier
+                    .semantics { selected = active }
+                    .combinedClickable(
+                        onClick = { onSelect(tab.key) },
+                        onLongClick = if (tab.id == null) null else ({ menu = true }),
+                    )
+                    .heightIn(min = DRAWER_TAB_TOUCH_DP.dp)
+                    .widthIn(min = DRAWER_TAB_TOUCH_DP.dp),
+                contentAlignment = Alignment.Center,
+            ) {
                 Row(
                     modifier = Modifier
-                        .clip(MaterialTheme.shapes.large)
-                        .background(if (active) colors.secondaryContainer else colors.surfaceContainerHigh)
-                        .semantics { selected = active }
-                        .combinedClickable(
-                            onClick = { onSelect(tab.key) },
-                            onLongClick = if (tab.id == null) null else ({ menu = true }),
-                        )
-                        .heightIn(min = 48.dp)
-                        .widthIn(min = 48.dp)
-                        .padding(horizontal = 12.dp, vertical = 9.dp),
+                        .background(if (active) colors.secondaryContainer else androidx.compose.ui.graphics.Color.Transparent,
+                            androidx.compose.foundation.shape.CircleShape)
+                        .padding(horizontal = 8.dp, vertical = 5.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     val tint = if (active) colors.onSecondaryContainer else colors.onSurfaceVariant
                     Text(tab.name, Modifier.widthIn(max = 152.dp), color = tint,

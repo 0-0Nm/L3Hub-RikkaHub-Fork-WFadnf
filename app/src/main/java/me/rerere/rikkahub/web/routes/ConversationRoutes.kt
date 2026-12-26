@@ -381,6 +381,10 @@ fun Route.conversationRoutes(
         post("/{id}/tool-approval") {
             val uuid = call.parameters["id"].toUuid("conversation id")
             val request = call.receive<ToolApprovalRequest>()
+            if (request.approved && request.answer == null) {
+                call.respond(HttpStatusCode.Forbidden, mapOf("status" to "native_review_required"))
+                return@post
+            }
             chatService.handleToolApproval(uuid, request.toolCallId, request.approved, request.reason, request.answer)
             call.respond(HttpStatusCode.Accepted, mapOf("status" to "accepted"))
         }

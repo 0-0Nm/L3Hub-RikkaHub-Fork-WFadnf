@@ -64,6 +64,11 @@ internal fun buildSubAgentTool(
                         put("type", "string")
                         put("description", "Sub-agent name. Must be one of the names in the available sub-agent list.")
                     })
+                    put("allowed_tools", buildJsonObject {
+                        put("type", "array")
+                        put("items", buildJsonObject { put("type", "string") })
+                        put("description", "New tasks only. Exact Studio tool names to restrict the child; [] disables all. Never grants access or replaces user approval. Omit on continuation.")
+                    })
                     put("task", buildJsonObject {
                         put("type", "string")
                         put("description", "The task for the sub-agent. Must be self-contained and independently executable.")
@@ -90,6 +95,14 @@ internal fun buildSubAgentTool(
             val task = obj["task"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
             val wait = obj["wait"]?.jsonPrimitive?.booleanOrNull ?: false
             val timeoutSeconds = obj["timeout_seconds"]?.jsonPrimitive?.intOrNull
+            val limit = obj["allowed_tools"]?.let { field ->
+                require(field is kotlinx.serialization.json.JsonArray && field.size <= 256) { "Invalid allowed_tools" }
+                field.map { item ->
+                    require(item is kotlinx.serialization.json.JsonPrimitive && item.isString &&
+                        item.content.isNotBlank() && item.content.length <= 512) { "Expected exact tool names" }
+                    item.content
+                }.toSet()
+            }
             val resumeField = obj["resume_conversation_id"]
             val resumeId = (resumeField as? kotlinx.serialization.json.JsonPrimitive)
                 ?.takeIf { it.isString }?.contentOrNull?.trim()
@@ -109,6 +122,7 @@ internal fun buildSubAgentTool(
                     wait = wait,
                     timeoutSeconds = timeoutSeconds ?: DEFAULT_SUB_AGENT_WAIT_SECONDS,
                     resumeConversationId = resumeId,
+                    allowedTools = limit,
                 )
             }
             listOf(UIMessagePart.Text(result))
