@@ -100,31 +100,31 @@ fun LiveGuidanceRows(
             TextButton(onClick = { folded = false }, modifier = modifier.fillMaxWidth()) {
                 Text("展开引导 ${entries.size} · 未送达 $missed")
             }
-            return@key
-        }
-        LaunchedEffect(entries[anchor].id, anchor, missed, visibleRows, density) {
-            scroll.scrollTo(with(density) { (row.roundToPx() + gap.roundToPx()) * anchor })
-        }
-        Row(modifier.fillMaxWidth()) {
-            TextButton(onClick = { folded = true }, modifier = Modifier.width(64.dp)) {
-                Text("收起", maxLines = 1)
+        } else {
+            LaunchedEffect(entries[anchor].id, anchor, missed, visibleRows, density) {
+                scroll.scrollTo(with(density) { (row.roundToPx() + gap.roundToPx()) * anchor })
             }
-            Column(
-                modifier = Modifier.weight(1f).heightIn(max = row * visibleRows + gap * (visibleRows - 1f))
-                    .verticalScroll(scroll).testTag("live_guidance_rows"),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                entries.forEach { item ->
-                    key(item.id) {
-                        Box(Modifier.height(row).testTag("live_guidance_row_${item.id}")) {
-                            LiveGuidancePanel(
-                                guidance = item,
-                                onModeChange = onModeChange,
-                                onNextMessage = onNextMessage,
-                                onCancel = onCancel,
-                                actionPending = item.id in actionIds,
-                                pendingSwipeAllowed = item.id in swipeIds,
-                            )
+            Row(modifier.fillMaxWidth()) {
+                TextButton(onClick = { folded = true }, modifier = Modifier.width(64.dp)) {
+                    Text("收起", maxLines = 1)
+                }
+                Column(
+                    modifier = Modifier.weight(1f).heightIn(max = row * visibleRows + gap * (visibleRows - 1f))
+                        .verticalScroll(scroll).testTag("live_guidance_rows"),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    entries.forEach { item ->
+                        key(item.id) {
+                            Box(Modifier.height(row).testTag("live_guidance_row_${item.id}")) {
+                                LiveGuidancePanel(
+                                    guidance = item,
+                                    onModeChange = onModeChange,
+                                    onNextMessage = onNextMessage,
+                                    onCancel = onCancel,
+                                    actionPending = item.id in actionIds,
+                                    pendingSwipeAllowed = item.id in swipeIds,
+                                )
+                            }
                         }
                     }
                 }
