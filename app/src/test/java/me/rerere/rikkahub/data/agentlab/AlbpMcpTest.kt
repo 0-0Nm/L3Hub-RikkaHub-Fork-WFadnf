@@ -22,7 +22,17 @@ class AlbpMcpTest {
         override val lab = "lab"
         override val pairing = "pair"
         override val generation = 1L
+        var local = AlbpMcp.Local(1, UUID.randomUUID(), AlbpMcp.Target("p", "g", 2),
+            setOf("source.read", "source.edit", "source.create"), false, null)
+        var own: String? = "a"
+        var state = "ACTIVE"
+        var gen = 2L
+        var allowed = "[\"lab_list\",\"lab_edit\",\"lab_read\",\"lab_write\"]"
+        var tools = listOf("lab_list", "lab_edit", "workspace_request", "workspace_request_status", "lab_read", "lab_write")
+        var advertised = tools
         var online = true
+        override fun local(run: StudioRun, ctx: JsonObject) = local.takeIf { allow }
+        override fun request(run: StudioRun, ref: UUID) = own.takeIf { ref == local.requestRef }
         var allow = true
         var path = "/albp/v1/mcp"
         var clock = 0L
@@ -44,9 +54,9 @@ class AlbpMcpTest {
             val q = AlbpWire.request(request)
             assertFalse("operation_id" in q)
             val value = when (q.text("method")) {
-                "bridge.capabilities" -> """{"methods":["call.issue","context.status","grant.status"],"tools":["lab_list","lab_edit","workspace_request"],"capabilities":["source.read","source.edit"],"event_types":[],"mcp_port":51823,"mcp_path":"$path"}"""
-                "context.status" -> """{"ctx":$ctx,"identity":{"assistant_id":"${owner.agent}","conversation_id":"${owner.conversation}","task_id":"t","run_id":"r","principal_type":"CONTROLLER","task_generation":1,"policy_generation":1},"state":"BOUND","grant_ids":["g"],"request_ids":[]}"""
-                "grant.status" -> """{"grant_id":"g","grant_generation":2,"request_id":"a","decision_id":"b","resource_type":"PROJECT","resource_id":"p","allowed_operations":["lab_list","lab_edit"],"state":"ACTIVE","valid_until":9007199254740991,"allow_rebind":false,"binding":$ctx}"""
+                "bridge.capabilities" -> """{"methods":["call.issue","context.status","grant.status"],"tools":${JsonArray(advertised.map { JsonPrimitive(it) })},"capabilities":["source.read","source.edit","source.create"],"event_types":[],"mcp_port":51823,"mcp_path":"$path"}"""
+                "context.status" -> """{"ctx":$ctx,"identity":{"assistant_id":"${owner.agent}","conversation_id":"${owner.conversation}","task_id":"t","run_id":"r","principal_type":"CONTROLLER","task_generation":1,"policy_generation":1},"state":"BOUND","grant_ids":["g"],"request_ids":["a"]}"""
+                "grant.status" -> """{"grant_id":"g","grant_generation":$gen,"request_id":"a","decision_id":"b","resource_type":"PROJECT","resource_id":"p","allowed_operations":$allowed,"state":"$state","valid_until":9007199254740991,"allow_rebind":false,"binding":$ctx}"""
                 "call.issue" -> {
                     bindings.add(q.obj("params"))
                     if (fault == "expired") clock += 30000000000L
@@ -88,12 +98,20 @@ class AlbpMcpTest {
                 else -> {
                     val result = when (method) {
                         "initialize" -> """{"protocolVersion":"2025-03-26","capabilities":{"tools":{}},"serverInfo":{"name":"lab","version":"1"}}"""
-                        "tools/list" -> """{"tools":[{"name":"lab_list","inputSchema":{"type":"object"}},{"name":"lab_edit","inputSchema":{"type":"object"}},{"name":"workspace_request","inputSchema":{"type":"object"}}]}"""
+                        "tools/list" -> buildJsonObject {
+                            putJsonArray("tools") {
+                                for (name in tools) addJsonObject {
+                                    put("name", name); putJsonObject("inputSchema") { put("type", "object") }
+                                }
+                            }
+                        }.toString().also { if (fault == "revoke") state = "REVOKED" }
                         else -> {
                             if (fault == "lost") error("lost")
                             val args = msg.obj("params").obj("arguments")
                             val data = when (binding.text("tool")) {
-                                "lab_edit" -> """{"operation_id":"op","receipt_id":"rc","committed_at":1}"""
+                                "lab_read" -> """{"version":1,"text":"🌱甲","nextOffset":${args.number("offset") + 2}}"""
+                                "workspace_request_status" -> """{"request_id":"a","request_version":1,"intent":{"workspace_type":"TEXT","reason":"x","duration_ms":1,"allow_rebind":false,"requested_operations":["lab_read"],"requested_capabilities":["source.read"]},"requester":$ctx,"beneficiary":$ctx,"expires_at":1,"state":"PENDING"}"""
+                                "lab_write", "lab_edit" -> """{"operation_id":"op","receipt_id":"rc","committed_at":1}"""
                                 "workspace_request" -> """{"request_id":"req","request_version":1,"intent":${args["intent"]},"requester":$ctx,"beneficiary":$ctx,"expires_at":1,"state":"PENDING"}"""
                                 else -> """{"version":1,"files":[]}"""
                             }
@@ -121,12 +139,12 @@ class AlbpMcpTest {
         assertEquals(AlbpMcp.Status.ACCEPTED, f.client.execute(ctx, files).status)
         assertFalse("business_operation_id" in f.bindings.last())
         assertEquals(AlbpMcp.Status.ACCEPTED, f.client.execute(ctx, edit).status)
-        assertEquals(listOf("initialize", "notifications/initialized", "tools/list", "lab_list", "lab_edit"), f.bindings.map { it.text("tool") })
+        assertEquals(listOf("initialize", "notifications/initialized", "tools/list", "lab_list", "tools/list", "lab_edit"), f.bindings.map { it.text("tool") })
         assertEquals("op", f.bindings.last().text("business_operation_id"))
         assertEquals(2L, f.bindings.last().number("grant_generation"))
         assertEquals(AlbpInbox.Phase.UNKNOWN, f.taken?.phase)
         assertTrue(AlbpClient.exchange(f, "call.issue", f.bindings.last()) is AlbpClient.Outcome.Rejected)
-        assertEquals(5, f.bindings.size)
+        assertEquals(6, f.bindings.size)
         val own = Fake()
         assertEquals(AlbpMcp.Status.ACCEPTED, own.client.execute(ctx, AlbpMcp.Action.Request(UUID.randomUUID(), "申请", 1000)).status)
         assertFalse("grant_id" in own.bindings.last())
@@ -136,7 +154,7 @@ class AlbpMcpTest {
 
     @Test fun noReplay() {
         for ((fault, count) in mapOf("reuse" to 1, "redirect" to 1, "id" to 1, "401" to 1, "notice" to 2,
-            "expired" to 0, "offline" to 0, "lost" to 4, "journal" to 3)) {
+            "expired" to 0, "offline" to 0, "lost" to 4, "journal" to 4)) {
             val f = Fake().apply { this.fault = fault }
             val status = f.client.execute(ctx, edit).status
             assertEquals(fault, when (fault) {
@@ -167,5 +185,89 @@ class AlbpMcpTest {
             assertTrue(f.bindings.isEmpty())
         }
         assertEquals(AlbpMcp.Status.DENIED, Fake().client.execute(ctx, AlbpMcp.Action.Files("other", "g", 2)).status)
+    }
+
+    @Test fun nativeSelectionAndPrivatePages() {
+        val f = Fake()
+        val status = AlbpMcp.Action.RequestStatus()
+        assertEquals(AlbpMcp.Status.ACCEPTED, f.client.execute(ctx, status).status)
+        assertEquals(json("""{"request_id":"a"}"""), f.messages.last().obj("params").obj("arguments"))
+        assertEquals(setOf("ctx", "tool", "body_sha256"), f.bindings.last().keys)
+        var source = ""
+        val page = f.client.read(ctx, AlbpMcp.Action.Read("p", "g", 2, "a", 4, 2, 1)) { source = it }
+        assertEquals("🌱甲", source)
+        assertEquals(json("""{"version":1,"nextOffset":6}"""), page.result)
+        assertFalse("business_operation_id" in f.bindings.last())
+        assertEquals("g", f.bindings.last().text("grant_id"))
+        for (bad in listOf(AlbpMcp.Action.Read("p", "g", 2, "a", 1), AlbpMcp.Action.Read("p", "g", 2, "../a"),
+            AlbpMcp.Action.Read("p", "g", 2, "a", limit = 1), AlbpMcp.Action.Read("p", "g", 2, "a", version = 2))) {
+            assertNotEquals(AlbpMcp.Status.ACCEPTED, Fake().client.read(ctx, bad) { fail() }.status)
+        }
+        f.own = "foreign"
+        assertEquals(setOf("workspace_request"), f.client.directory(ctx))
+        assertEquals(AlbpMcp.Status.DENIED, f.client.execute(ctx, status).status)
+    }
+
+    @Test fun directoryIntersectsEveryTime() {
+        val f = Fake()
+        val before = f.client.directory(ctx)
+        assertEquals(f.tools.toSet(), before)
+        assertThrows(UnsupportedOperationException::class.java) { (before as MutableSet<String>).clear() }
+        f.allowed = "[\"lab_read\",\"lab_edit\",\"lab_write\"]"
+        f.tools = f.tools - "lab_edit"
+        f.advertised = f.advertised - "lab_write"
+        assertEquals(setOf("workspace_request", "workspace_request_status", "lab_read"), f.client.directory(ctx))
+        f.local = f.local.copy(readOnly = true, limit = setOf("lab_read", "lab_write"))
+        assertEquals(setOf("lab_read"), f.client.directory(ctx))
+        f.local = f.local.copy(capabilities = emptySet())
+        assertTrue(f.client.directory(ctx).isEmpty())
+        assertEquals(6, before.size)
+        val base = setOf("workspace_request", "workspace_request_status")
+        for (other in listOf(Fake().apply { state = "REVOKED" }, Fake().apply { gen++ },
+            Fake().apply { local = local.copy(target = null) })) {
+            assertEquals(base, other.client.directory(ctx))
+            assertEquals(AlbpMcp.Status.DENIED, other.client.execute(ctx, edit).status)
+        }
+        val live = Fake()
+        assertEquals(6, live.client.directory(ctx).size)
+        live.online = false
+        assertTrue(live.client.directory(ctx).isEmpty())
+        live.online = true; live.local = live.local.copy(epoch = 2)
+        assertTrue(live.client.directory(ctx).isEmpty())
+        assertTrue(Fake().apply { fault = "revoke" }.client.directory(ctx).isEmpty())
+    }
+
+    @Test fun explicitIntentCannotOutrunNegotiation() {
+        val ops = mutableSetOf("lab_read", "lab_write")
+        val request = AlbpMcp.Action.Request(UUID.randomUUID(), "申请", 1000, ops)
+        ops.clear()
+        val f = Fake().apply { own = null; local = local.copy(target = null) }
+        assertEquals(setOf("workspace_request"), f.client.directory(ctx))
+        assertEquals(AlbpMcp.Status.ACCEPTED, f.client.execute(ctx, request).status)
+        val intent = f.messages.last().obj("params").obj("arguments").obj("intent")
+        assertEquals(buildJsonArray { add("source.create"); add("source.read") }, intent["requested_capabilities"])
+        for (limited in listOf(Fake().apply { tools = tools - "lab_write" },
+            Fake().apply { local = local.copy(limit = setOf("workspace_request", "lab_read")) })) {
+            assertEquals(AlbpMcp.Status.DENIED, limited.client.execute(ctx, request).status)
+            assertNull(limited.taken)
+        }
+    }
+
+    @Test fun writeConsumesOneClaim() {
+        val write = AlbpMcp.Action.Write(UUID.randomUUID(), "p", "g", 2, "a", 1, "正文")
+        for (lost in listOf(false, true)) {
+            val f = Fake().apply { if (lost) fault = "lost" }
+            assertEquals(if (lost) AlbpMcp.Status.UNKNOWN else AlbpMcp.Status.ACCEPTED, f.client.execute(ctx, write).status)
+            assertEquals(AlbpInbox.Change.WRITE, f.taken?.revision?.change)
+            assertEquals(AlbpInbox.Phase.UNKNOWN, f.taken?.phase)
+            assertEquals("op", f.bindings.last().text("business_operation_id"))
+            assertEquals(json("""{"filename":"a","version":1,"text":"正文"}"""), f.messages.last().obj("params").obj("arguments"))
+            f.client.execute(ctx, write)
+            assertEquals(4, f.messages.size)
+        }
+        val f = Fake().apply { local = local.copy(readOnly = true) }
+        assertEquals(setOf("workspace_request_status", "lab_list", "lab_read"), f.client.directory(ctx))
+        assertEquals(AlbpMcp.Status.DENIED, f.client.execute(ctx, write).status)
+        assertNull(f.taken)
     }
 }

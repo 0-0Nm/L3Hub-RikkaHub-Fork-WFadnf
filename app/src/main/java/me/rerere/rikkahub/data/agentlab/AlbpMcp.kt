@@ -1,6 +1,9 @@
 package me.rerere.rikkahub.data.agentlab
 
 import kotlinx.serialization.json.*
+import me.rerere.rikkahub.data.model.Assistant
+import me.rerere.rikkahub.data.model.Conversation
+import me.rerere.rikkahub.data.model.ExecutionPermission
 import okhttp3.*
 import okhttp3.MediaType.Companion.toMediaType
 import okio.BufferedSink
@@ -17,18 +20,50 @@ internal class AlbpMcp private constructor(
 ) {
     // The owner MUST recheck live pairing, policy, immutable local revision and
     // effective resource rights, including the complete requested intent.
+    // Native selection only. Epoch changes on disconnect/revocation, even across reconnects.
+    data class Target(val project: String, val grant: String, val generation: Long)
+    data class Local(val epoch: Long, val requestRef: UUID?, val target: Target?,
+                     val capabilities: Set<String>, val readOnly: Boolean, val limit: Set<String>?) {
+        fun snapshot() = copy(capabilities = capabilities.toSet(), limit = limit?.toSet())
+        fun allows(name: String) = (limit == null || name in limit) &&
+            (!readOnly || name !in setOf("workspace_request", "lab_write", "lab_edit"))
+
+        companion object {
+            // Caller supplies the same persisted chain used to verify StudioScope.
+            fun from(chain: List<Pair<Conversation, Assistant>>, epoch: Long, requestRef: UUID?,
+                     target: Target?, capabilities: Set<String>): Local {
+                require(chain.isNotEmpty())
+                val limits = chain.mapNotNull { it.first.config?.dispatchToolLimit }
+                return Local(epoch, requestRef, target, capabilities.toSet(), chain.any { (_, agent) ->
+                    agent.planMode || agent.executionPermission == ExecutionPermission.READ_ONLY
+                }, limits.reduceOrNull { a, b -> a.intersect(b) }?.toSet())
+            }
+        }
+    }
+
     interface Lease : AlbpClient.VerifiedLease {
+        fun local(run: StudioRun, ctx: JsonObject): Local?
         fun online(run: StudioRun, route: PairRoute, ctx: JsonObject): Boolean
         fun permits(run: StudioRun, ctx: JsonObject, action: Action, grant: JsonObject?): Boolean
     }
 
     interface Journal {
+        fun request(run: StudioRun, ref: UUID): String?
         fun current(run: StudioRun, claim: AlbpInbox.Operation?): Boolean
         fun take(run: StudioRun, revision: AlbpInbox.Revision): AlbpInbox.Operation?
     }
 
     sealed class Action(val name: String, val ref: UUID?, val project: String?, val grant: String?, val generation: Long?) {
-        class Request(ref: UUID, val reason: String, val duration: Long) : Action("workspace_request", ref, null, null, null)
+        class Request(ref: UUID, val reason: String, val duration: Long, operations: Set<String> = setOf("lab_list")) :
+            Action("workspace_request", ref, null, null, null) {
+            val requested = java.util.Collections.unmodifiableList(operations.sorted())
+        }
+        class RequestStatus : Action("workspace_request_status", null, null, null, null)
+        class Read(project: String, grant: String, generation: Long, val filename: String,
+                   val offset: Long = 0, val limit: Int = 4096, val version: Long? = null) :
+            Action("lab_read", null, project, grant, generation)
+        class Write(ref: UUID, project: String, grant: String, generation: Long, val filename: String,
+                    val version: Long, val text: String) : Action("lab_write", ref, project, grant, generation)
         class Files(project: String, grant: String, generation: Long) : Action("lab_list", null, project, grant, generation)
         class Edit(ref: UUID, project: String, grant: String, generation: Long, val filename: String,
                    val version: Long, val anchor: String, val replacement: String) :
@@ -65,12 +100,18 @@ internal class AlbpMcp private constructor(
         private const val NOTICE = "notifications/initialized"
         private const val LIST = "tools/list"
         private const val CALL = "tools/call"
+        private val resources = mapOf("lab_list" to "source.read", "lab_read" to "source.read",
+            "lab_write" to "source.create", "lab_edit" to "source.edit")
         private const val MAX = 512 * 1024
 
         // An advertised method alone cannot enable the native adapter.
         private const val E2_AVAILABLE = false
         fun native(run: StudioRun, route: PairRoute, lease: Lease, db: AlbpInbox): AlbpMcp? =
             if (!E2_AVAILABLE) null else AlbpMcp(run, route, lease, object : Journal {
+                override fun request(run: StudioRun, ref: UUID) = db.operations(run).singleOrNull {
+                    it.revision.ref == ref && it.revision.change == AlbpInbox.Change.REQUEST &&
+                        it.phase == AlbpInbox.Phase.COMMITTED && it.receipt != null
+                }?.request
                 override fun current(run: StudioRun, claim: AlbpInbox.Operation?) = db.mcpCurrent(run, claim)
                 override fun take(run: StudioRun, revision: AlbpInbox.Revision): AlbpInbox.Operation? {
                     val op = db.prepareOperation(run, revision)
@@ -111,7 +152,8 @@ internal class AlbpMcp private constructor(
 
     private val empty = buildJsonObject {}
     private val used = mutableSetOf<String>()
-    private var directory: Set<String>? = null
+    private var initialized = false
+    private var epoch: Long? = null
     private var endpoint: Long? = null
     private var bound: JsonObject? = null
     private var stopped = false
@@ -124,24 +166,43 @@ internal class AlbpMcp private constructor(
         put("task_generation", run.taskGeneration); put("policy_generation", run.policyGeneration)
     }
 
+    private fun filename(name: String) = valid(name.matches(Regex("[A-Za-z0-9_-][A-Za-z0-9_.-]{0,254}")))
+    private fun source(s: String) = valid(s.length <= 65536 && Charsets.UTF_8.newEncoder().canEncode(s) &&
+        s.toByteArray().size <= 65536)
+
     private fun typed(action: Action): JsonObject = buildJsonObject {
         when (action) {
-            is Action.Files -> Unit
+            is Action.Files, is Action.RequestStatus -> Unit
+            is Action.Read -> {
+                filename(action.filename)
+                valid(action.offset in 0L..9007199254740991L && action.limit in 1..4096)
+                valid(action.offset == 0L || action.version != null)
+                put("filename", action.filename); put("offset", action.offset); put("limit", action.limit)
+                action.version?.let { valid(it in 1L..9007199254740991L); put("version", it) }
+            }
+            is Action.Write -> {
+                filename(action.filename); source(action.text)
+                valid(action.version in 1L..9007199254740991L)
+                put("filename", action.filename); put("version", action.version); put("text", action.text)
+            }
             is Action.Request -> {
                 valid(action.reason.isNotBlank() && action.duration in 1L..9007199254740991L)
                 AlbpSchema.string(JsonPrimitive(action.reason))
                 putJsonObject("intent") {
                     put("workspace_type", "TEXT"); put("reason", action.reason); put("duration_ms", action.duration)
                     put("allow_rebind", false)
-                    putJsonArray("requested_operations") { add("lab_list") }
-                    putJsonArray("requested_capabilities") { add("source.read") }
+                    valid(action.requested.isNotEmpty() && action.requested.all { it in resources })
+                    putJsonArray("requested_operations") { action.requested.forEach { add(it) } }
+                    putJsonArray("requested_capabilities") {
+                        action.requested.map { resources.getValue(it) }.distinct().sorted().forEach { add(it) }
+                    }
                 }
             }
             is Action.Edit -> {
-                valid(action.filename.matches(Regex("[A-Za-z0-9_-][A-Za-z0-9_.-]{0,254}")))
+                filename(action.filename)
                 valid(action.version in 1L..9007199254740991L && action.anchor.isNotEmpty())
                 for (s in listOf(action.anchor, action.replacement)) {
-                    valid(s.length <= 65536 && Charsets.UTF_8.newEncoder().canEncode(s) && s.toByteArray().size <= 65536)
+                    source(s)
                 }
                 put("filename", action.filename); put("version", action.version)
                 put("anchor", action.anchor); put("replacement", action.replacement)
@@ -152,11 +213,24 @@ internal class AlbpMcp private constructor(
     private class Auth : Exception()
     private class Business : Exception()
 
-    fun execute(ctx: JsonObject, action: Action): Response {
+    // Only names leave discovery. A snapshot is never accepted as execution authority.
+    fun directory(ctx: JsonObject): Set<String> {
+        var names = emptySet<String>()
+        val reply = guarded(ctx, null, null) { names = java.util.Collections.unmodifiableSet(it.toMutableSet()) }
+        return if (reply.status == Status.ACCEPTED) names else emptySet()
+    }
+
+    fun execute(ctx: JsonObject, action: Action) = guarded(ctx, action, null) {}
+
+    // Dedicated native consumer, not a serializable tool result.
+    fun read(ctx: JsonObject, action: Action.Read, consume: (String) -> Unit) = guarded(ctx, action, consume) {}
+
+    private fun guarded(ctx: JsonObject, action: Action?, consume: ((String) -> Unit)?,
+                        publish: (Set<String>) -> Unit): Response {
         if (!busy.compareAndSet(false, true)) return Response(Status.DENIED)
         try {
             if (stopped) return Response(Status.DENIED)
-            return perform(AlbpJson.read(AlbpJson.write(ctx)), action)
+            return perform(AlbpJson.read(AlbpJson.write(ctx)), action, consume, publish)
         } catch (e: java.util.concurrent.CancellationException) {
             stopped = true
             throw e
@@ -172,14 +246,21 @@ internal class AlbpMcp private constructor(
         }
     }
 
-    private fun perform(ctx: JsonObject, action: Action): Response {
+    private fun perform(ctx: JsonObject, action: Action?, consume: ((String) -> Unit)?,
+                        publish: (Set<String>) -> Unit): Response {
         AlbpSchema.ctx(ctx)
         val denied = Response(Status.DENIED)
         var claim: AlbpInbox.Operation? = null
-        fun current() = run.phase == LocalPhase.CREATED && route.peer == run.scope.owner.peer &&
+        fun connected() = run.phase == LocalPhase.CREATED && route.peer == run.scope.owner.peer &&
             route.accepts(lease) && lease.online(run, route, ctx) && journal.current(run, claim)
-        if (!current() || (bound != null && bound != ctx)) return denied
-        val args = typed(action)
+        if (!connected() || (bound != null && bound != ctx)) {
+            if (initialized) stopped = true
+            return denied
+        }
+        val local = lease.local(run, ctx)?.snapshot() ?: return denied
+        if (local.epoch < 1 || (epoch != null && epoch != local.epoch)) return denied
+        fun current() = connected() && lease.local(run, ctx) == local
+        val args = action?.let { typed(it) } ?: empty
         fun lookup(method: String, params: JsonObject): JsonObject {
             valid(current())
             val reply = AlbpClient.exchange(lease, method, params) as AlbpClient.Outcome.Reply
@@ -190,25 +271,48 @@ internal class AlbpMcp private constructor(
         val port = caps.number("mcp_port")
         if (port !in 1024L..65535L || caps.text("mcp_path") != PATH || (endpoint != null && endpoint != port)) return denied
         val methods = caps.getValue("methods").jsonArray
-        if (listOfNotNull("call.issue", "context.status", action.grant?.let { "grant.status" }).any { JsonPrimitive(it) !in methods }) return denied
-        val capability = if (action is Action.Edit) "source.edit" else "source.read"
-        if (JsonPrimitive(capability) !in caps.getValue("capabilities").jsonArray ||
-            JsonPrimitive(action.name) !in caps.getValue("tools").jsonArray ||
-            (action is Action.Request && JsonPrimitive("lab_list") !in caps.getValue("tools").jsonArray)) return denied
-        val context = lookup("context.status", buildJsonObject { put("context_id", ctx.text("context_id")) })
+        if (listOf("call.issue", "context.status").any { JsonPrimitive(it) !in methods }) return denied
+        fun contextStatus() = lookup("context.status", buildJsonObject { put("context_id", ctx.text("context_id")) })
+        val context = contextStatus()
         if (context["ctx"] != ctx || context["identity"] != identity() || context.text("state") !in setOf("REGISTERED", "BOUND")) return denied
-        val grant = action.grant?.let { id ->
-            if (context.text("state") != "BOUND" || JsonPrimitive(id) !in context.getValue("grant_ids").jsonArray) return denied
-            val row = lookup("grant.status", buildJsonObject { put("grant_id", id) })
-            if (row.number("grant_generation") != action.generation || row["binding"] != ctx ||
-                row.text("resource_type") != "PROJECT" || row.text("resource_id") != action.project ||
-                row.text("state") != "ACTIVE" || JsonPrimitive(action.name) !in row.getValue("allowed_operations").jsonArray) return denied
-            row
+        fun ownRequest() = local.requestRef?.let { journal.request(run, it) }
+            ?.takeIf { JsonPrimitive(it) in context.getValue("request_ids").jsonArray }
+        val own = ownRequest()
+        val target = local.target
+        fun grantStatus(id: String) = lookup("grant.status", buildJsonObject { put("grant_id", id) })
+        val grant = if (own != null && target != null && context.text("state") == "BOUND" &&
+            JsonPrimitive("grant.status") in methods && JsonPrimitive(target.grant) in context.getValue("grant_ids").jsonArray) {
+            grantStatus(target.grant).takeIf { row ->
+                row.number("grant_generation") == target.generation && row["binding"] == ctx &&
+                    row.text("resource_type") == "PROJECT" && row.text("resource_id") == target.project &&
+                    row.text("request_id") == own && row.text("state") == "ACTIVE" &&
+                    row.number("valid_until") > System.currentTimeMillis()
+            }
+        } else null
+        fun supported(name: String) = local.allows(name) && JsonPrimitive(name) in caps.getValue("tools").jsonArray
+        fun capable(name: String) = name in local.capabilities && JsonPrimitive(name) in caps.getValue("capabilities").jsonArray
+        val requestable = resources.filter { (name, cap) -> supported(name) && capable(cap) }.keys
+        val candidates = buildSet<String> {
+            if (supported("workspace_request") && requestable.isNotEmpty()) add("workspace_request")
+            if (own != null && supported("workspace_request_status")) add("workspace_request_status")
+            if (grant != null) {
+                val allowed = grant.getValue("allowed_operations").jsonArray
+                for (tool in requestable) {
+                    if (JsonPrimitive(tool) in allowed) add(tool)
+                }
+            }
         }
-        fun live() = current() && (grant == null || grant.number("valid_until") > System.currentTimeMillis()) &&
-            lease.permits(run, ctx, action, grant)
+        if (candidates.isEmpty() || (action != null && action.name !in candidates)) return denied
+        if (action?.grant != null && (target == null || action.grant != target.grant ||
+            action.project != target.project || action.generation != target.generation)) return denied
+        val resource = grant.takeIf { action?.grant != null }
+        fun live() = current() && ownRequest() == own &&
+            (grant == null || grant.number("valid_until") > System.currentTimeMillis()) &&
+            (action == null || lease.permits(run, ctx, action, resource))
+        fun confirmed() = live() && lookup("bridge.capabilities", empty) == caps && contextStatus() == context &&
+            (grant == null || grantStatus(grant.text("grant_id")) == grant) && live()
         if (!live()) return denied
-        bound = ctx; endpoint = port
+        bound = ctx; endpoint = port; epoch = local.epoch
 
         fun rpc(method: String, params: JsonObject? = null): JsonObject {
             val id = UUID.randomUUID().toString()
@@ -221,10 +325,10 @@ internal class AlbpMcp private constructor(
             val bytes = message.toString().encodeToByteArray(throwOnInvalidSequence = true)
             valid(bytes.size <= MAX)
             val binding = buildJsonObject {
-                put("ctx", ctx); put("tool", if (method == CALL) action.name else method)
+                put("ctx", ctx); put("tool", if (method == CALL) requireNotNull(action).name else method)
                 put("body_sha256", MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) })
                 if (method == CALL) {
-                    grant?.let { put("grant_id", it.text("grant_id")); put("grant_generation", it.number("grant_generation")) }
+                    resource?.let { put("grant_id", it.text("grant_id")); put("grant_generation", it.number("grant_generation")) }
                     claim?.let { put("business_operation_id", it.id) }
                 }
             }
@@ -271,7 +375,7 @@ internal class AlbpMcp private constructor(
             return reply.obj("result")
         }
 
-        if (directory == null) {
+        if (!initialized) {
             val hello = rpc(INIT, buildJsonObject {
                 put("protocolVersion", VERSION); put("capabilities", empty)
                 putJsonObject("clientInfo") { put("name", "Studio"); put("version", "1") }
@@ -279,23 +383,38 @@ internal class AlbpMcp private constructor(
             valid(hello["protocolVersion"] == JsonPrimitive(VERSION) && hello.obj("capabilities")["tools"] is JsonObject)
             hello.obj("serverInfo").let { AlbpSchema.string(it.getValue("name")); AlbpSchema.string(it.getValue("version")) }
             rpc(NOTICE)
-            val page = rpc(LIST)
-            valid(page.keys == setOf("tools"))
-            val names = page.getValue("tools").jsonArray.map {
-                val tool = it.jsonObject
-                AlbpSchema.string(tool.getValue("name"))
-                valid(tool.obj("inputSchema")["type"] == JsonPrimitive("object"))
-                tool.text("name")
-            }
-            valid(names.distinct().size == names.size)
-            directory = names.toSet()
+            initialized = true
         }
-        if (action.name !in requireNotNull(directory) || !live()) return denied
+        val page = rpc(LIST)
+        valid(page.keys == setOf("tools"))
+        val names = page.getValue("tools").jsonArray.map {
+            val tool = it.jsonObject
+            AlbpSchema.string(tool.getValue("name"))
+            valid(tool.obj("inputSchema")["type"] == JsonPrimitive("object"))
+            tool.text("name")
+        }
+        valid(names.distinct().size == names.size)
+        val available = candidates.intersect(names.toSet()).toMutableSet()
+        val negotiated = requestable.intersect(names.toSet())
+        if (negotiated.isEmpty()) available.remove("workspace_request")
+        if (action is Action.Request && !negotiated.containsAll(action.requested)) return denied
+        if (!confirmed()) return denied
+        if (action == null) {
+            publish(available)
+            return Response(Status.ACCEPTED)
+        }
+        if (action.name !in available) return denied
         action.ref?.let { ref ->
-            val change = if (action is Action.Request) AlbpInbox.Change.REQUEST else AlbpInbox.Change.EDIT
+            val change = when (action) {
+                is Action.Request -> AlbpInbox.Change.REQUEST
+                is Action.Write -> AlbpInbox.Change.WRITE
+                is Action.Edit -> AlbpInbox.Change.EDIT
+                else -> return denied
+            }
             val semantic = buildJsonArray {
                 add(route.studio); add(route.peer.instance); add(route.pairing); add(route.peer.generation)
-                add(identity()); add(ctx); add(action.name); action.grant?.let { add(it) }; action.project?.let { add(it) }; add(args)
+                add(identity()); add(ctx); add(action.name); action.grant?.let { add(it) }; action.project?.let { add(it) }
+                action.generation?.let { add(it) }; add(args)
             }
             val revision = AlbpInbox.Revision(ref, change, PairProof.digest(semantic.toString()))
             val op = journal.take(run, revision) ?: return denied
@@ -308,6 +427,7 @@ internal class AlbpMcp private constructor(
             put("name", action.name)
             putJsonObject("arguments") {
                 args.forEach { (key, value) -> put(key, value) }
+                if (action is Action.RequestStatus) put("request_id", requireNotNull(own))
                 if (action is Action.Request) { put("request_id", requireNotNull(claim?.request)); put("beneficiary", ctx) }
             }
         })
@@ -325,18 +445,35 @@ internal class AlbpMcp private constructor(
         val value = envelope.obj("result")
         when (action) {
             is Action.Files -> AlbpSchema.fields("version" to AlbpSchema.generation, "files" to AlbpSchema.list(AlbpSchema.string))(value)
-            is Action.Request -> {
-                AlbpSchema.method("request.status").result(value)
-                valid(value.text("request_id") == claim?.request && value["intent"] == args["intent"] &&
-                    value["requester"] == ctx && value["beneficiary"] == ctx && (value["effective_beneficiary"] ?: ctx) == ctx)
+            is Action.Read -> {
+                AlbpSchema.fields("version" to AlbpSchema.generation, "nextOffset?" to AlbpSchema.n,
+                    "text" to { element: JsonElement ->
+                        valid(element is JsonPrimitive && element.isString)
+                        source(element.jsonPrimitive.content)
+                    })(value)
+                val text = value.text("text")
+                val count = text.codePointCount(0, text.length)
+                valid(count <= action.limit && (action.version == null || action.version == value.number("version")))
+                if ("nextOffset" in value) valid(count > 0 && value.number("nextOffset") == action.offset + count)
+                valid(confirmed())
+                consume?.invoke(text)
+                return Response(Status.ACCEPTED, JsonObject(value - "text"))
             }
-            is Action.Edit -> {
+            is Action.Request, is Action.RequestStatus -> {
+                AlbpSchema.method("request.status").result(value)
+                if (action is Action.Request) valid(value.text("request_id") == claim?.request && value["intent"] == args["intent"])
+                else valid(value.text("request_id") == own && confirmed())
+                valid(value["requester"] == ctx && value["beneficiary"] == ctx && (value["effective_beneficiary"] ?: ctx) == ctx)
+            }
+            is Action.Edit, is Action.Write -> {
                 AlbpSchema.method("receipt.get").result(value)
-                valid(value.text("operation_id") == claim?.id && ("project_id" !in value || value.text("project_id") == action.project) &&
+                valid(("request_id" !in value || value.text("request_id") == own) &&
+                    ("decision_id" !in value || value["decision_id"] == resource?.get("decision_id")) &&
+                    value.text("operation_id") == claim?.id && ("project_id" !in value || value.text("project_id") == action.project) &&
                     ("grant_id" !in value || value.text("grant_id") == action.grant) && ("context_id" !in value || value["context_id"] == ctx["context_id"]))
             }
         }
-        valid(live())
+        valid(if (action is Action.Files) confirmed() else live())
         // Not a ledger transition: mutations still require independent reconciliation.
         return Response(Status.ACCEPTED, value)
     }
