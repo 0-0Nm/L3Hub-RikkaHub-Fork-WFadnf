@@ -2,6 +2,9 @@ package me.rerere.rikkahub.service
 
 import me.rerere.rikkahub.data.chat.QuestionDrafts
 import android.app.Application
+import me.rerere.rikkahub.data.agentlab.AlbpClient
+import me.rerere.rikkahub.data.agentlab.PairRoute
+import me.rerere.rikkahub.data.agentlab.StudioScope
 import me.rerere.rikkahub.data.agentlab.AlbpInbox
 import me.rerere.rikkahub.data.agentlab.FirstPair
 import me.rerere.rikkahub.data.agentlab.RecoverySource
@@ -3339,7 +3342,33 @@ class ChatService(
         taskLedger.interrupt(run)
     }
 
-    private suspend fun taskTransition(id: Uuid, expected: StudioRun?, source: RecoverySource?): StudioRun? {
+    private suspend fun taskTransition(id: Uuid, expected: StudioRun?, source: RecoverySource?): StudioRun? =
+        withStudioScope(id) { scope, _ ->
+            if (expected == null) taskLedger.register(scope)
+            else taskLedger.recover(expected, scope, requireNotNull(source))
+        }
+
+    internal suspend fun prepareStudioOperation(run: StudioRun, revision: AlbpInbox.Revision) =
+        withStudioScope(Uuid.parse(run.scope.owner.conversation.toString())) { scope, _ ->
+            if (scope == run.scope) taskLedger.prepareOperation(run, revision) else null
+        }
+
+    internal suspend fun takeStudioOperationOnce(run: StudioRun, revision: AlbpInbox.Revision) =
+        withStudioScope(Uuid.parse(run.scope.owner.conversation.toString())) { scope, _ ->
+            if (scope == run.scope) taskLedger.takeOnce(run, revision) else null
+        }
+
+    internal suspend fun studioOperations(run: StudioRun) =
+        withStudioScope(Uuid.parse(run.scope.owner.conversation.toString())) { scope, _ ->
+            if (scope == run.scope) taskLedger.operations(run) else null
+        }
+
+    internal suspend fun reconcileStudioOperation(run: StudioRun, operation: String, lease: AlbpClient.VerifiedLease) =
+        withStudioScope(Uuid.parse(run.scope.owner.conversation.toString())) { scope, route ->
+            if (scope == run.scope) taskLedger.reconcile(run, operation, route, lease) else null
+        }
+
+    private suspend fun <T : Any> withStudioScope(id: Uuid, action: (StudioScope, PairRoute) -> T?): T? {
         val epoch = stopEpoch.get()
         if (stoppingTasks.get() != 0) return null
         return withContext(Dispatchers.IO) {
@@ -3355,7 +3384,7 @@ class ChatService(
                     chain.add(row to agent)
                     next = row.parentConversationId ?: break
                 }
-                FirstPair(context, null, pairedOnly = true).withTaskPair { peer, digest ->
+                FirstPair(context, null, pairedOnly = true).withTaskPair { peer, digest, route ->
                     val scope = studioScope(chain, peer, digest) { key ->
                         val server = settings.mcpServers.single { it.id.toString() == key }.commonOptions
                         server.enable.toString() + server.tools.map {
@@ -3369,8 +3398,7 @@ class ChatService(
                         if (!session.isInitialized || !session.existsInDatabase || !live.sameExecutionContext(row) ||
                             live.subAgentState != row.subAgentState) return@withTaskPair null
                     }
-                    val recorded = if (expected == null) taskLedger.register(scope)
-                    else taskLedger.recover(expected, scope, requireNotNull(source))
+                    val recorded = action(scope, route)
                     recorded?.takeIf { epoch == stopEpoch.get() && stoppingTasks.get() == 0 }
                 }
             }

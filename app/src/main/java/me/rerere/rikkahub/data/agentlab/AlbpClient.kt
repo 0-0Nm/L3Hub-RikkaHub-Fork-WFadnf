@@ -29,9 +29,30 @@ internal object AlbpClient {
     }
 
     fun exchange(lease: VerifiedLease, method: String, params: JsonObject, operation: String? = null): Outcome {
+        if (operation != null) return Outcome.Rejected("UNSUPPORTED_CAPABILITY")
         // A raw call cannot opt itself into E1 or bypass the trusted pull window.
         if (method == "bridge.health_page" || method == "events.pull") return Outcome.Rejected("UNSUPPORTED_CAPABILITY")
         return send(lease, method, params, operation)
+    }
+
+    fun inspect(lease: VerifiedLease, op: AlbpInbox.Operation): AlbpInbox.Operation? {
+        if (op.phase != AlbpInbox.Phase.UNKNOWN) return null
+        val receipt = op.receipt
+        val response = if (receipt == null) exchange(lease, "operation.status", buildJsonObject {
+            put("operation_id", op.id)
+        }) else exchange(lease, "receipt.get", buildJsonObject { put("receipt_id", receipt) })
+        val body = (response as? Outcome.Reply)?.body ?: return null
+        if (body["ok"] != JsonPrimitive(true)) return null
+        val result = body.obj("result")
+        if (receipt == null) return when (result.text("state")) {
+            "FAILED" -> if ("receipt_id" in result) null else op.copy(phase = AlbpInbox.Phase.FAILED)
+            "COMMITTED" -> if ("error_code" in result) null else op.copy(receipt = result.text("receipt_id"))
+            else -> null
+        }
+        if (result.text("operation_id") != op.id || result.text("receipt_id") != receipt) return null
+        if (op.request != null && result["request_id"] != JsonPrimitive(op.request)) return null
+        if (op.decision != null && result["decision_id"] != JsonPrimitive(op.decision)) return null
+        return op.copy(phase = AlbpInbox.Phase.COMMITTED)
     }
 
     // D must come from trusted continuous delivery evidence, never inferred from O or H.

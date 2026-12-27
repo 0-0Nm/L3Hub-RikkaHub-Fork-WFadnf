@@ -16,7 +16,7 @@ import java.util.UUID
 internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpenHelper(
     context.applicationContext,
     File(context.noBackupFilesDir, "albp-${databaseId ?: "studio"}.db").absolutePath,
-    null, 4,
+    null, 5,
 ) {
     override fun onConfigure(db: SQLiteDatabase) {
         db.setForeignKeyConstraintsEnabled(true)
@@ -44,13 +44,24 @@ internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpe
         createHints(db)
         addReferences(db)
         createRegistry(db)
+        createOperations(db)
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        check(oldVersion in 1..3 && newVersion == 4)
+        check(oldVersion in 1..4 && newVersion == 5)
         if (oldVersion == 1) migrateLegacy(db)
         if (oldVersion < 3) addReferences(db)
-        createRegistry(db)
+        if (oldVersion < 4) createRegistry(db)
+        createOperations(db)
+    }
+
+    // Legacy unresolved keys have no trustworthy intent. Keep them as independent blockers.
+    private fun createOperations(db: SQLiteDatabase) {
+        db.execSQL("""CREATE TABLE operations(
+            operation TEXT PRIMARY KEY NOT NULL, run TEXT NOT NULL REFERENCES native_runs(run),
+            local_ref TEXT UNIQUE NOT NULL, method TEXT NOT NULL, digest TEXT NOT NULL,
+            request_id TEXT, decision_id TEXT UNIQUE, phase TEXT NOT NULL, receipt TEXT)""")
+        db.execSQL("CREATE INDEX operation_run ON operations(run,phase)")
     }
 
     // Never promote historical 434 rows to native identities on upgrade.
@@ -92,6 +103,7 @@ internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpe
     // Single native ledger owner. A lost claim is never a retry license.
     override fun onOpen(db: SQLiteDatabase) {
         super.onOpen(db)
+        db.execSQL("UPDATE operations SET phase='UNKNOWN' WHERE phase='PREPARED'")
         db.execSQL("UPDATE native_tasks SET phase='INTERRUPTED' WHERE phase='CREATED'")
         db.execSQL("UPDATE hints SET state='UNKNOWN',token=NULL WHERE state='CLAIMED'")
     }
@@ -123,6 +135,8 @@ internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpe
         if (old == 0L) {
             execSQL("INSERT INTO peers VALUES(?,?)", arrayOf<Any>(peer.instance.toString(), peer.generation))
         } else if (old < peer.generation) {
+            execSQL("""UPDATE operations SET phase='UNKNOWN' WHERE phase='PREPARED' AND run IN
+                (SELECT active_run FROM tasks WHERE source=?)""", arrayOf(peer.instance))
             execSQL("UPDATE peers SET gen=? WHERE source=?", arrayOf<Any>(peer.generation, peer.instance.toString()))
         }
     }
@@ -186,21 +200,111 @@ internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpe
 
     fun interrupt(expected: StudioRun): Boolean = committed {
         if (expected.phase != LocalPhase.CREATED || !matches(expected)) return@committed false
+        fenceOperations(expected.attempt.task)
         execSQL("UPDATE native_tasks SET phase='INTERRUPTED' WHERE task=?", arrayOf(expected.attempt.task))
         true
     }
 
-    // Write-ahead uncertainty is independent of local hint consumption. No replay or
-    // clearing path until authoritative operation reconciliation is implemented.
-    fun trackPending(expected: StudioRun, operation: String) = committed {
-        require(matches(expected) && expected.phase == LocalPhase.CREATED)
-        execSQL("INSERT INTO unresolved VALUES(?,?)", arrayOf(operation, expected.attempt.run))
+    // Native immutable protected revision, never a path, ticket, RPC or tool ID.
+    // The owner supplies a digest over typed arguments, resource and beneficiary.
+    enum class Change(val wire: String) {
+        REQUEST("workspace_request"), DECIDE("approval.decide"), WRITE("lab_write"), EDIT("lab_edit"),
+        CHECKPOINT("lab_checkpoint"), SUBMIT("lab_submit"), PAUSE("control_pause"), RESUME("control_resume"),
+        FREEZE("control_freeze"), REVIEW("control_review"), REPORT("review_submit"), GRANT("grant.change"),
+        REGISTER("context.register"), INVALIDATE("context.invalidate"), REBIND("context.rebind")
+    }
+    data class Revision(val ref: UUID, val change: Change, val digest: String, val forRequest: String? = null) {
+        init {
+            require(Regex("[0-9a-f]{64}").matches(digest))
+            require((change == Change.DECIDE) == (forRequest != null))
+            forRequest?.let { require(Regex("[A-Za-z0-9_-]{1,96}").matches(it)) }
+        }
+    }
+    enum class Phase { PREPARED, UNKNOWN, COMMITTED, FAILED }
+    data class Operation(val id: String, val revision: Revision, val request: String?, val decision: String?,
+                         val phase: Phase, val receipt: String?)
+
+    private fun SQLiteDatabase.fenceOperations(task: String) {
+        execSQL("""UPDATE operations SET phase='UNKNOWN' WHERE phase='PREPARED'
+            AND run IN (SELECT run FROM runs WHERE task=?)""", arrayOf(task))
+    }
+
+    private fun SQLiteDatabase.inventory(run: StudioRun): List<Operation> = rows(
+        """SELECT operation,local_ref,method,digest,request_id,decision_id,phase,receipt
+            FROM operations JOIN runs USING(run) WHERE task=? ORDER BY operations.rowid""", run.attempt.task,
+    ).use { c ->
+        buildList {
+            while (c.moveToNext()) {
+                val change = Change.values().single { it.wire == c.getString(2) }
+                val revision = Revision(c.uuid(1), change, c.getString(3),
+                    if (change == Change.DECIDE) c.getString(4) else null)
+                add(Operation(c.getString(0), revision, c.getString(4), c.getString(5),
+                    Phase.valueOf(c.getString(6)), c.getString(7)))
+            }
+        }
+    }
+
+    fun operations(run: StudioRun) = committed {
+        require(activeIdentity(run))
+        inventory(run)
+    }
+
+    fun prepareOperation(run: StudioRun, revision: Revision): Operation = committed {
+        require(matches(run))
+        inventory(run).singleOrNull { it.revision.ref == revision.ref }?.let {
+            valid(it.revision == revision, "IDEMPOTENCY_CONFLICT")
+            return@committed it
+        }
+        valid(!rows("SELECT 1 FROM operations WHERE local_ref=?", revision.ref).use { it.moveToFirst() },
+            "IDEMPOTENCY_CONFLICT")
+        valid(!pending(run.attempt.task), "OPERATION_PENDING")
+        fun fresh() = UUID.randomUUID().toString()
+        val id = fresh()
+        val request = if (revision.change == Change.REQUEST) fresh() else revision.forRequest
+        val decision = if (revision.change == Change.DECIDE) fresh() else null
+        val keys = listOfNotNull(id, request, decision)
+        check(keys.distinct().size == keys.size)
+        check(!rows("SELECT 1 FROM unresolved WHERE operation=?", id).use { it.moveToFirst() })
+        execSQL("INSERT INTO operations VALUES(?,?,?,?,?,?,?,'PREPARED',NULL)", arrayOf(
+            id, run.attempt.run, revision.ref.toString(), revision.change.wire, revision.digest, request, decision))
+        Operation(id, revision, request, decision, Phase.PREPARED, null)
+    }
+
+    // Consume before returning the sole local permit. Even a crash before transport is
+    // uncertain. No transition back to PREPARED and no business transport in this release.
+    fun takeOnce(run: StudioRun, revision: Revision): Operation? = committed {
+        if (!matches(run)) return@committed null
+        val op = inventory(run).singleOrNull { it.revision.ref == revision.ref } ?: return@committed null
+        valid(op.revision == revision, "IDEMPOTENCY_CONFLICT")
+        if (op.phase != Phase.PREPARED) return@committed null
+        compileStatement("UPDATE operations SET phase='UNKNOWN' WHERE operation=? AND run=? AND phase='PREPARED'").use {
+            it.bindString(1, op.id); it.bindString(2, run.attempt.run)
+            if (it.executeUpdateDelete() != 1) return@committed null
+        }
+        op.copy(phase = Phase.UNKNOWN)
+    }
+
+    // Pin the receipt before looking it up. Each pass performs at most one read.
+    fun reconcile(run: StudioRun, id: String, route: PairRoute, lease: AlbpClient.VerifiedLease): Operation? {
+        fun SQLiteDatabase.live() = activeIdentity(run) && run.phase in setOf(LocalPhase.CREATED, LocalPhase.INTERRUPTED) &&
+            route.peer == run.scope.owner.peer && route.accepts(lease)
+        val op = committed {
+            if (live()) inventory(run).singleOrNull { it.id == id && it.phase == Phase.UNKNOWN } else null
+        } ?: return null
+        val next = AlbpClient.inspect(lease, op) ?: return null
+        return committed {
+            if (!live() || op !in inventory(run)) return@committed null
+            execSQL("UPDATE operations SET phase=?,receipt=? WHERE operation=? AND phase='UNKNOWN'",
+                arrayOf(next.phase.name, next.receipt, id))
+            next
+        }
     }
 
     private fun SQLiteDatabase.pending(task: String): Boolean = rows(
         """SELECT 1 FROM unresolved JOIN runs USING(run) WHERE task=? UNION ALL
+           SELECT 1 FROM operations JOIN runs USING(run) WHERE task=? AND phase NOT IN ('COMMITTED','FAILED') UNION ALL
            SELECT 1 FROM events LEFT JOIN hints USING(eid) WHERE task=? AND
-           (state IS NULL OR state!='CONSUMED') LIMIT 1""", task, task,
+           (state IS NULL OR state!='CONSUMED') LIMIT 1""", task, task, task,
     ).use { it.moveToFirst() }
 
     private fun SQLiteDatabase.activeIdentity(expected: StudioRun): Boolean =
@@ -216,6 +320,7 @@ internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpe
             expected.phase == LocalPhase.CANCELLED || expected.scope.copy(policy = live.policy) != live) return@committed null
         val task = expected.attempt.task
         if (expected.scope.policy != live.policy) {
+            fenceOperations(task)
             execSQL("UPDATE native_tasks SET policy=?,policy_gen=policy_gen+1,phase='PAUSED' WHERE task=?",
                 arrayOf(live.policy, task))
             return@committed null
@@ -236,6 +341,7 @@ internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpe
             WHERE stopped=0 AND (conversation=? OR parent=? OR root=?)""", conversation, conversation, conversation)
             .use { c -> buildList { while (c.moveToNext()) add(c.getString(0)) } }
         for (task in ids) {
+            fenceOperations(task)
             execSQL("UPDATE tasks SET stopped=1 WHERE task=?", arrayOf(task))
             execSQL("UPDATE native_tasks SET phase='CANCELLED',task_gen=task_gen+1 WHERE task=?", arrayOf(task))
         }

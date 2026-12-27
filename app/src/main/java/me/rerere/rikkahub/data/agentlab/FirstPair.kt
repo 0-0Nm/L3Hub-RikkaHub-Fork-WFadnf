@@ -195,12 +195,13 @@ internal class FirstPair(private val app: Context, private val approval: String?
         PairProof.pinned(record, studio, AlbpInstallation.pairingKey(app, studio), allowPending)
 
     // Local identity only. Retain revocation exclusion through the ledger transaction.
-    fun <T> withTaskPair(block: (Peer, String) -> T): T = locked(app.noBackupFilesDir) {
+    fun <T> withTaskPair(block: (Peer, String, PairRoute) -> T): T = locked(app.noBackupFilesDir) {
         record = readLocked()
         PairProof.active(record)
         val transcript = pinned()
         val parts = transcript.split('\n')
-        block(Peer(parts[4], parts[2].toLong()), PairProof.digest(transcript))
+        val peer = Peer(parts[4], parts[2].toLong())
+        block(peer, PairProof.digest(transcript), PairRoute(peer, parts[3], parts[1]))
     }
 
     fun initialInstance(): String = locked(app.noBackupFilesDir) {
@@ -420,4 +421,10 @@ internal class FirstPair(private val app: Context, private val approval: String?
         save("paired" to JsonPrimitive(true))
         return inspectPair()
     }
+}
+
+internal data class PairRoute(val peer: Peer, val studio: String, val pairing: String) {
+    fun accepts(lease: AlbpClient.VerifiedLease) = lease.profile == AlbpSchema.PROFILE &&
+        lease.lab == peer.instance && lease.generation == peer.generation &&
+        lease.studio == studio && lease.pairing == pairing
 }

@@ -129,6 +129,16 @@ class AlbpWireTest {
                 assertTrue(ids.add(q.text("rpc_id")))
                 if (calls == 2) return byteArrayOf(0)
                 if (calls == 3) throw IllegalStateException()
+                if (calls >= 4) return AlbpWire.encodeResponse(q, buildJsonObject {
+                    put("protocol_version", "ALBP/1"); put("profile", AlbpSchema.PROFILE)
+                    put("rpc_id", q.text("rpc_id")); put("ok", calls != 4)
+                    if (calls == 4) putJsonObject("error") { put("code", "NOT_FOUND"); put("action", "STOP") }
+                    else putJsonObject("result") { put("state", when (calls) {
+                        5 -> "PENDING"
+                        6 -> "UNKNOWN"
+                        else -> "FAILED"
+                    }) }
+                })
                 return AlbpWire.encodeResponse(q, JsonObject(sample(3).obj("response") + ("rpc_id" to q.getValue("rpc_id"))))
             }
         }
@@ -148,6 +158,12 @@ class AlbpWireTest {
         assertSame(AlbpClient.Outcome.Unknown, send())
         assertSame(AlbpClient.Outcome.Unknown, send())
         assertEquals(3, calls)
+        assertTrue(AlbpClient.exchange(lease, "pairing.revoke", buildJsonObject {}, "op") is AlbpClient.Outcome.Rejected)
+        assertEquals(3, calls)
+        val ref = AlbpInbox.Revision(java.util.UUID.randomUUID(), AlbpInbox.Change.WRITE, "a".repeat(64))
+        val op = AlbpInbox.Operation("op", ref, null, null, AlbpInbox.Phase.UNKNOWN, null)
+        repeat(3) { assertNull(AlbpClient.inspect(lease, op)) }
+        assertEquals(AlbpInbox.Phase.FAILED, AlbpClient.inspect(lease, op)?.phase)
     }
     private fun uid() = java.util.UUID.randomUUID().toString()
     private val peer = Peer(uid(), 3)

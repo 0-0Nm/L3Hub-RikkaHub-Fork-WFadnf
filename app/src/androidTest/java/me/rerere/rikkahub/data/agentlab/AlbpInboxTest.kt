@@ -2,6 +2,7 @@ package me.rerere.rikkahub.data.agentlab
 
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import kotlinx.serialization.json.*
 import java.io.File
 import java.util.UUID
 import org.junit.After
@@ -67,7 +68,11 @@ class AlbpInboxTest {
 
     @Test fun pendingAndChangedRightsNeverReplay() {
         val run = inbox.register(scope)
-        inbox.trackPending(run, id())
+        inbox.writableDatabase.apply {
+            execSQL("DROP TABLE operations")
+            execSQL("INSERT INTO unresolved VALUES(?,?)", arrayOf(id(), run.attempt.run))
+            version = 4
+        }
         reopen()
         val old = requireNotNull(inbox.lookup(run.attempt.task))
         for (source in RecoverySource.values()) assertNull(inbox.recover(old, scope, source))
@@ -75,6 +80,80 @@ class AlbpInboxTest {
         val changed = scope.copy(policy = id())
         assertNull(inbox.recover(old, changed, RecoverySource.MANUAL))
         assertEquals(old.copy(scope = changed, policyGeneration = 2, phase = LocalPhase.PAUSED), inbox.lookup(run.attempt.task))
+    }
+
+    @Test fun durableIntentSingleWinnerAndPinnedReceipt() {
+        val run = inbox.register(scope)
+        val ref = AlbpInbox.Revision(UUID.randomUUID(), AlbpInbox.Change.DECIDE, PairProof.digest("a "), id())
+        val op = inbox.prepareOperation(run, ref)
+        assertEquals(3, listOfNotNull(op.id, op.request, op.decision).distinct().size)
+        assertEquals(op, inbox.prepareOperation(run, ref))
+        assertTrue(runCatching { inbox.prepareOperation(run, ref.copy(digest = PairProof.digest("a"))) }.isFailure)
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(2)
+        try {
+            val gate = java.util.concurrent.CyclicBarrier(2)
+            val contenders = List(2) { pool.submit<AlbpInbox.Operation?> {
+                gate.await(); inbox.takeOnce(run, ref)
+            } }
+            assertEquals(1, contenders.mapNotNull { it.get(10, java.util.concurrent.TimeUnit.SECONDS) }.size)
+        } finally { pool.shutdownNow() }
+        reopen()
+        val old = requireNotNull(inbox.lookup(run.attempt.task))
+        assertEquals(AlbpInbox.Phase.UNKNOWN, inbox.operations(old).single().phase)
+        val route = PairRoute(owner.peer, id(), id())
+        var wrong = true
+        val methods = mutableListOf<String>()
+        val bridge = object : lab.agent.bridge.v1.IAlbpBridge {
+            override fun asBinder(): android.os.IBinder = error("local only")
+            override fun exchange(request: ByteArray): ByteArray {
+                val q = AlbpWire.request(request)
+                val method = q.text("method")
+                methods.add(method)
+                return AlbpWire.encodeResponse(q, buildJsonObject {
+                    put("protocol_version", "ALBP/1"); put("profile", AlbpSchema.PROFILE)
+                    put("rpc_id", q.text("rpc_id")); put("ok", true)
+                    putJsonObject("result") {
+                        put("receipt_id", "r1")
+                        if (method == "operation.status") put("state", "COMMITTED") else {
+                            put("operation_id", if (wrong) "other" else op.id); put("committed_at", 1)
+                            put("request_id", requireNotNull(op.request)); put("decision_id", requireNotNull(op.decision))
+                        }
+                    }
+                })
+            }
+        }
+        val lease = object : AlbpClient.VerifiedLease {
+            override val profile = AlbpSchema.PROFILE
+            override val studio = route.studio
+            override val lab = route.peer.instance
+            override val generation = route.peer.generation
+            override val pairing = route.pairing
+            override fun authorizedBridge(method: String, params: JsonObject, operation: String?) = bridge
+        }
+        assertNull(inbox.reconcile(old, op.id, route.copy(pairing = id()), lease))
+        assertEquals("r1", inbox.reconcile(old, op.id, route, lease)?.receipt)
+        reopen()
+        assertNull(inbox.reconcile(old, op.id, route, lease))
+        for (source in RecoverySource.values()) assertNull(inbox.recover(old, scope, source))
+        wrong = false
+        assertEquals(AlbpInbox.Phase.COMMITTED, inbox.reconcile(old, op.id, route, lease)?.phase)
+        assertEquals(listOf("operation.status", "receipt.get", "receipt.get"), methods)
+        val next = requireNotNull(inbox.recover(old, scope, RecoverySource.MANUAL))
+        assertEquals(op.id, inbox.prepareOperation(next, ref).id)
+        assertNull(inbox.takeOnce(next, ref))
+    }
+
+    @Test fun interruptedPreparationNeverReplays() {
+        val run = inbox.register(scope)
+        val ref = AlbpInbox.Revision(UUID.randomUUID(), AlbpInbox.Change.REQUEST, PairProof.digest("intent"))
+        val op = inbox.prepareOperation(run, ref)
+        assertNotEquals(op.id, requireNotNull(op.request))
+        assertNull(op.decision)
+        assertTrue(inbox.interrupt(run))
+        assertNull(inbox.takeOnce(run, ref))
+        val old = requireNotNull(inbox.lookup(run.attempt.task))
+        assertEquals(AlbpInbox.Phase.UNKNOWN, inbox.operations(old).single().phase)
+        assertNull(inbox.recover(old, scope, RecoverySource.AUTOMATIC))
     }
 
     @After fun close() {
@@ -194,6 +273,7 @@ class AlbpInboxTest {
 
     private fun historicalSchema(versionNumber: Int) {
         inbox.writableDatabase.apply {
+            execSQL("DROP TABLE operations")
             execSQL("DROP TABLE unresolved")
             execSQL("DROP TABLE native_runs")
             execSQL("DROP TABLE native_tasks")
