@@ -235,7 +235,7 @@ fun ChatList(
                 progress = previewProgress,
                 scope = scope,
                 layoutDirection = layoutDirection,
-                canEnterPreview = { !selectionState.selecting && currentConversation.messageNodes.isNotEmpty() },
+                canEnterPreview = { currentConversation.messageNodes.isNotEmpty() },
                 isPreviewMode = { currentPreviewMode },
                 onPreviewModeChange = { currentOnPreviewModeChange(it) },
             ),
@@ -253,6 +253,7 @@ fun ChatList(
                 innerPadding = innerPadding,
                 conversation = conversation,
                 state = state,
+                inMap = previewMode,
                 loading = loading,
                 compressing = compressing,
                 processingStatus = processingStatus,
@@ -297,9 +298,8 @@ fun ChatList(
                 ChatListPreview(
                     innerPadding = innerPadding,
                     conversation = conversation,
-                    chatListState = state,
+                    selection = selectionState,
                     listState = previewListState,
-                    settings = settings,
                     onJumpToMessage = onJumpToMessage,
                 )
             }
@@ -328,6 +328,7 @@ internal fun Modifier.topFadingEdge(height: Dp): Modifier = this
 
 @Composable
 private fun ChatListNormal(
+    inMap: Boolean,
     innerPadding: PaddingValues,
     conversation: Conversation,
     state: LazyListState,
@@ -402,7 +403,7 @@ private fun ChatListNormal(
     val selectedItems = selectionState.selectedItems
 
     // 自动跟随键盘滚动
-    if (!selectionState.selecting) ImeLazyListAutoScroller(lazyListState = state)
+    if (!inMap && !selectionState.selecting) ImeLazyListAutoScroller(lazyListState = state)
 
     val assistant = remember(
         settings.assistants,
@@ -581,7 +582,7 @@ private fun ChatListNormal(
         LaunchedEffect(conversation.messageNodes.size, selectionState.selecting) {
             val grew = conversation.messageNodes.size > lastNodeCount
             lastNodeCount = conversation.messageNodes.size
-            if (selectionState.selecting || !grew || !loadingState || state.isScrollInProgress) return@LaunchedEffect
+            if (inMap || selectionState.selecting || !grew || !loadingState || state.isScrollInProgress) return@LaunchedEffect
             if (!settings.displaySetting.enableAutoScroll) return@LaunchedEffect
             if (conversation.messageNodes.lastOrNull()?.role != MessageRole.ASSISTANT) return@LaunchedEffect
             if (!state.layoutInfo.visibleItemsInfo.isAtBottom()) return@LaunchedEffect
@@ -597,7 +598,7 @@ private fun ChatListNormal(
         }
 
         // 自动滚动到底部
-        if (!selectionState.selecting && settings.displaySetting.enableAutoScroll) {
+        if (!inMap && !selectionState.selecting && settings.displaySetting.enableAutoScroll) {
             LaunchedEffect(state) {
                 snapshotFlow { state.layoutInfo.visibleItemsInfo }.collect { visibleItemsInfo ->
                     // println("is bottom = ${visibleItemsInfo.isAtBottom()}, scroll = ${state.isScrollInProgress}, can_scroll = ${state.canScrollForward}, loading = $loading")
@@ -706,9 +707,9 @@ private fun ChatListNormal(
                                     // 否则每来一个 token 这里都会换一个新 lambda，旧消息也跟着整条重组
                                     onShare = {
                                         val nodes = conversationUpdated.messageNodes
-                                        val index = nodes.indexOfFirst { it.id == node.id }
+                                        val index = nodes.indexOfFirst { it.selectionKey == node.selectionKey }
                                         if (index >= 0) {
-                                            selectionState.start(nodes.take(index + 1).map { it.id })
+                                            selectionState.start(nodes.take(index + 1).map { it.selectionKey })
                                         }
                                     },
                                     onUpdate = {
@@ -730,12 +731,12 @@ private fun ChatListNormal(
                                 )
                             }
                             if (selectionState.selecting) {
-                                val checked = node.id in selectedItems
+                                val checked = node.selectionKey in selectedItems
                                 Box(
                                     Modifier.matchParentSize()
-                                        .background(if (checked) MaterialTheme.colorScheme.primary.copy(alpha = 0.13f) else Color.Transparent)
+                                        .background(if (checked || selectionState.anchor == node.selectionKey) MaterialTheme.colorScheme.primary.copy(alpha = 0.13f) else Color.Transparent)
                                         .toggleable(value = checked, role = Role.Checkbox) {
-                                            selectionState.toggle(node.id)
+                                            selectionState.toggle(node.selectionKey, conversationUpdated.messageNodes.map { it.selectionKey })
                                         },
                                 ) {
                                     androidx.compose.material3.Checkbox(
@@ -859,7 +860,7 @@ private fun ChatListNormal(
                     selectionState.cancel()
                 },
                 conversation = conversation,
-                selectedMessages = conversation.messageNodes.filter { it.id in selectedItems }
+                selectedMessages = conversation.messageNodes.filter { it.selectionKey in selectedItems }.distinctBy { it.selectionKey }
                     .map { it.currentMessage }
             )
 

@@ -21,14 +21,14 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.Checkbox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
@@ -43,131 +43,41 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.drop
-import kotlinx.coroutines.withContext
 import kotlinx.datetime.toJavaLocalDateTime
-import me.rerere.ai.core.MessageRole
-import me.rerere.ai.provider.Model
-import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Attachment01
 import me.rerere.hugeicons.stroke.Cancel01
-import me.rerere.hugeicons.stroke.FavouriteCircle
 import me.rerere.hugeicons.stroke.Image01
 import me.rerere.hugeicons.stroke.Search01
 import me.rerere.hugeicons.stroke.SearchRemove
 import me.rerere.hugeicons.stroke.Wrench01
 import me.rerere.rikkahub.R
-import me.rerere.rikkahub.data.datastore.Settings
-import me.rerere.rikkahub.data.datastore.getAssistantById
-import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.Conversation
-import me.rerere.rikkahub.data.model.MessageNode
-import me.rerere.rikkahub.ui.components.ui.AutoAIIcon
-import me.rerere.rikkahub.ui.components.ui.UIAvatar
 import me.rerere.rikkahub.utils.plus
 import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
 import java.time.format.FormatStyle
 import java.util.Locale
-import kotlin.uuid.Uuid
 
-/**
- * 概览里的一张卡片：一轮对话 = 一条用户消息 + 后面跟着的助手回复（工具调用会拆成多个节点，这里合并）。
- * 对话开头没有用户消息时（如开场白），[user] 为空。
- */
-private data class PreviewRound(
-    // 这一轮第一个节点的 id，用作列表 key
-    val id: Uuid,
-    // 点击跳转的目标，取这一轮第一个节点
-    val firstIndex: Int,
-    val lastIndex: Int,
-    val user: UIMessage?,
-    val reply: UIMessage?,
-    // 去掉 Markdown 标记、折叠空白后的纯文本，搜索和摘要都用它
-    val userText: String,
-    val replyText: String,
-    val replyParts: List<UIMessagePart>,
-    val favorite: Boolean,
-) {
-    fun matches(query: String): Boolean =
-        userText.contains(query, ignoreCase = true) || replyText.contains(query, ignoreCase = true)
-}
-
-private fun List<MessageNode>.toPreviewRounds(): List<PreviewRound> {
-    val groups = mutableListOf<MutableList<IndexedValue<MessageNode>>>()
-    forEachIndexed { index, node ->
-        if (node.currentMessage.role == MessageRole.USER || groups.isEmpty()) groups.add(mutableListOf())
-        groups.last().add(IndexedValue(index, node))
-    }
-    return groups.map { group ->
-        val user = group.first().value.currentMessage.takeIf { it.role == MessageRole.USER }
-        val replies = group.map { it.value.currentMessage }.filter { it.role != MessageRole.USER }
-        PreviewRound(
-            id = group.first().value.id,
-            firstIndex = group.first().index,
-            lastIndex = group.last().index,
-            user = user,
-            reply = replies.lastOrNull(),
-            userText = user?.toPreviewText().orEmpty(),
-            replyText = replies.map { it.toPreviewText() }.filter { it.isNotEmpty() }.joinToString(" "),
-            replyParts = replies.flatMap { it.parts },
-            favorite = group.any { it.value.isFavorite },
-        )
-    }
-}
-
-/**
- * 消息概览：聊天页左滑进入，每轮对话一张卡片，点击跳到对应位置。
- * [chatListState] 用来标出当前阅读位置，并在打开时把它滚到可见范围内。
- */
+// One row per active message, including consecutive tool replies. Never select a folded round.
 @Composable
 internal fun ChatListPreview(
     innerPadding: PaddingValues,
     conversation: Conversation,
-    chatListState: LazyListState,
+    selection: ChatSelectionState,
     listState: LazyListState,
-    settings: Settings,
     onJumpToMessage: (Int) -> Unit,
 ) {
-    var searchQuery by rememberSaveable { mutableStateOf("") }
+    var searchQuery by remember(conversation.id) { mutableStateOf("") }
     val query = searchQuery.trim()
-
-    // 长对话里逐条做正则清洗很慢，放到后台算；没算完时为 null。
-    // 生成中节点每个 chunk 都在变，conflate 掉中间状态，只算最新的
     val nodes by rememberUpdatedState(conversation.messageNodes)
-    val loadedRounds by produceState<List<PreviewRound>?>(initialValue = null) {
-        snapshotFlow { nodes }
-            .conflate()
-            .collect { value = withContext(Dispatchers.Default) { it.toPreviewRounds() } }
+    val expanded = remember(conversation.id) { androidx.compose.runtime.mutableStateMapOf<MessageKey, Boolean>() }
+    val filtered = remember(nodes, query) {
+        if (query.isEmpty()) nodes else nodes.filter { it.currentMessage.toText().contains(query, ignoreCase = true) }
     }
-    val rounds = loadedRounds.orEmpty()
-    val filtered = remember(rounds, query) {
-        if (query.isEmpty()) rounds else rounds.filter { it.matches(query) }
-    }
-
-    val assistant = remember(settings.assistants, conversation.assistantId) {
-        settings.getAssistantById(conversation.assistantId)
-    }
-    val modelById = remember(settings.providers) {
-        settings.providers.flatMap { it.models }.associateBy { it.id }
-    }
-
-    // 打开时的阅读位置；概览期间聊天列表不动，记一次就够
-    val currentIndex = remember { chatListState.firstVisibleItemIndex }
-    // listState 由外部持有（顶栏胶囊要读它），每次打开都重新定位：停在当前轮的前一轮，让上面露出一点上下文。
-    // 要等卡片算出来、列表里有内容之后才能滚
-    val loaded = loadedRounds != null
-    LaunchedEffect(loaded) {
-        if (!loaded) return@LaunchedEffect
-        val currentRound = rounds.indexOfFirst { currentIndex in it.firstIndex..it.lastIndex }
-        listState.scrollToItem((currentRound - 1).coerceAtLeast(0))
-    }
-    // 搜索框固定在列表外，滚到中间时改搜索词，结果要从头看
     LaunchedEffect(listState) {
         snapshotFlow { searchQuery.trim() }.drop(1).collect { listState.scrollToItem(0) }
     }
@@ -187,7 +97,7 @@ internal fun ChatListPreview(
                 .fillMaxSize()
                 .topFadingEdge(listTop),
         ) {
-            if (loaded && filtered.isEmpty()) {
+            if (filtered.isEmpty()) {
                 item(key = PreviewEmptyKey) {
                     Column(
                         modifier = Modifier
@@ -211,25 +121,48 @@ internal fun ChatListPreview(
                 }
             }
 
-            items(items = filtered, key = { it.id }) { round ->
-                val reply = round.reply
-                PreviewRoundCard(
-                    round = round,
-                    query = query,
-                    assistant = assistant,
-                    model = reply?.let { it.modelId?.let(modelById::get) ?: it.snapshotModel() },
-                    isCurrent = currentIndex in round.firstIndex..round.lastIndex,
-                    onClick = { onJumpToMessage(round.firstIndex) },
-                    modifier = Modifier.animateItem(),
-                )
+            items(items = filtered, key = { it.selectionKey.mapKey }) { node ->
+                val id = node.selectionKey
+                val message = node.currentMessage
+                val open = expanded[id] == true
+                val checked = id in selection.selectedItems
+                val raw = remember(message) { message.toText() }
+                fun jump() {
+                    val index = nodes.indexOfFirst { it.selectionKey == id }
+                    if (index >= 0) onJumpToMessage(index)
+                }
+                Surface(
+                    onClick = {
+                        if (selection.selecting) selection.toggle(id, nodes.map { it.selectionKey }) else jump()
+                    },
+                    shape = MaterialTheme.shapes.medium,
+                    color = if (checked) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainer,
+                    border = if (selection.anchor == id) BorderStroke(2.dp, MaterialTheme.colorScheme.primary) else null,
+                ) {
+                    Row(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        if (selection.selecting) Checkbox(checked = checked, onCheckedChange = null)
+                        Column(Modifier.weight(1f)) {
+                            Text("${if (node.isFavorite) "★ " else ""}${message.role} · ${message.createdAt.toJavaLocalDateTime().toPreviewTimeString()}",
+                                style = MaterialTheme.typography.labelSmall)
+                            if (open) Text(raw, style = MaterialTheme.typography.bodySmall)
+                            else HighlightedSnippet(raw.ifBlank { "附件或工具消息" }, query, 2,
+                                MaterialTheme.typography.bodySmall, MaterialTheme.colorScheme.onSurface)
+                            if (open || raw.isBlank()) PreviewAttachmentSummary(message.parts)
+                        }
+                        TextButton(onClick = { expanded[id] = !open }) { Text(if (open) "收起" else "展开") }
+                        if (selection.selecting) TextButton(onClick = { jump() }) { Text("原文") }
+                    }
+                }
             }
         }
 
         PreviewSearchBar(
+            onSelect = if (selection.selecting) null else ({ selection.start(emptyList()) }),
             query = searchQuery,
             onQueryChange = { searchQuery = it },
             resultCount = filtered.size,
-            totalCount = rounds.size,
+            totalCount = nodes.size,
             modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = searchBarTop),
         )
     }
@@ -240,6 +173,7 @@ private const val PreviewEmptyKey = "PreviewEmpty"
 
 @Composable
 private fun PreviewSearchBar(
+    onSelect: (() -> Unit)?,
     query: String,
     onQueryChange: (String) -> Unit,
     resultCount: Int,
@@ -293,6 +227,7 @@ private fun PreviewSearchBar(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(end = if (query.isEmpty()) 12.dp else 0.dp),
             )
+            if (onSelect != null) TextButton(onClick = onSelect) { Text("多选") }
             if (query.isNotEmpty()) {
                 IconButton(onClick = { onQueryChange("") }) {
                     Icon(
@@ -300,90 +235,6 @@ private fun PreviewSearchBar(
                         contentDescription = stringResource(R.string.chat_page_cancel),
                         modifier = Modifier.size(20.dp),
                     )
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun PreviewRoundCard(
-    round: PreviewRound,
-    query: String,
-    assistant: Assistant?,
-    model: Model?,
-    isCurrent: Boolean,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val colors = MaterialTheme.colorScheme
-    Surface(
-        onClick = onClick,
-        modifier = modifier.fillMaxWidth(),
-        shape = MaterialTheme.shapes.large,
-        color = colors.surfaceContainer,
-        border = if (isCurrent) BorderStroke(1.5.dp, colors.primary) else null,
-    ) {
-        Column(
-            modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            // 用户消息：一行
-            val user = round.user
-            if (user != null) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Box(modifier = Modifier.weight(1f)) {
-                        if (round.userText.isNotEmpty()) {
-                            HighlightedSnippet(
-                                text = round.userText,
-                                query = query,
-                                maxLines = 1,
-                                style = MaterialTheme.typography.titleSmallEmphasized,
-                                color = colors.onSurface,
-                            )
-                        } else {
-                            PreviewAttachmentSummary(parts = user.parts)
-                        }
-                    }
-                    if (round.favorite) {
-                        Icon(
-                            imageVector = HugeIcons.FavouriteCircle,
-                            contentDescription = null,
-                            modifier = Modifier.size(14.dp),
-                            tint = colors.primary,
-                        )
-                    }
-                    Text(
-                        text = remember(user.createdAt) {
-                            user.createdAt.toJavaLocalDateTime().toPreviewTimeString()
-                        },
-                        style = MaterialTheme.typography.labelSmall,
-                        color = colors.onSurfaceVariant,
-                        maxLines = 1,
-                    )
-                }
-            }
-
-            // 助手回复：两行，前面带模型图标区分角色
-            if (round.reply != null && (round.replyText.isNotEmpty() || round.replyParts.hasAttachmentSummary())) {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    PreviewReplyAvatar(assistant = assistant, model = model)
-                    Box(modifier = Modifier.weight(1f)) {
-                        if (round.replyText.isNotEmpty()) {
-                            HighlightedSnippet(
-                                text = round.replyText,
-                                query = query,
-                                maxLines = 2,
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = colors.onSurfaceVariant,
-                            )
-                        } else {
-                            PreviewAttachmentSummary(parts = round.replyParts)
-                        }
-                    }
                 }
             }
         }
@@ -419,29 +270,6 @@ private fun HighlightedSnippet(
 }
 
 @Composable
-private fun PreviewReplyAvatar(
-    assistant: Assistant?,
-    model: Model?,
-) {
-    // 和两行正文的首行对齐
-    val avatarModifier = Modifier
-        .padding(top = 1.dp)
-        .size(18.dp)
-    when {
-        assistant?.useAssistantAvatar == true -> UIAvatar(
-            name = assistant.name,
-            value = assistant.avatar,
-            modifier = avatarModifier,
-        )
-
-        model != null -> AutoAIIcon(name = model.modelId, modifier = avatarModifier)
-    }
-}
-
-/**
- * 图片、文件、工具调用没有文字，用图标 + 数量概括，避免整条只剩空白。
- */
-@Composable
 private fun PreviewAttachmentSummary(parts: List<UIMessagePart>) {
     val images = parts.count { it is UIMessagePart.Image }
     val files = parts.count { it is UIMessagePart.Document || it is UIMessagePart.Video || it is UIMessagePart.Audio }
@@ -464,11 +292,6 @@ private fun PreviewAttachmentSummary(parts: List<UIMessagePart>) {
             )
         }
     }
-}
-
-private fun List<UIMessagePart>.hasAttachmentSummary(): Boolean = any {
-    it is UIMessagePart.Image || it is UIMessagePart.Document || it is UIMessagePart.Video ||
-        it is UIMessagePart.Audio || it is UIMessagePart.Tool
 }
 
 @Composable
@@ -507,20 +330,6 @@ private fun LocalDateTime.toPreviewTimeString(): String {
     }
     return style.withLocale(Locale.getDefault()).format(this)
 }
-
-private val CodeFenceRegex = Regex("```[\\w-]*")
-private val HeadingRegex = Regex("(?m)^\\s{0,3}#{1,6}\\s+")
-private val QuoteRegex = Regex("(?m)^\\s{0,3}>\\s?")
-private val EmphasisRegex = Regex("\\*\\*|__|~~")
-private val WhitespaceRegex = Regex("\\s+")
-
-private fun UIMessage.toPreviewText(): String = toText()
-    .replace(CodeFenceRegex, " ")
-    .replace(HeadingRegex, "")
-    .replace(QuoteRegex, "")
-    .replace(EmphasisRegex, "")
-    .replace(WhitespaceRegex, " ")
-    .trim()
 
 /**
  * 截取包含搜索词的片段：匹配词前保留一小段上下文，保证三行内能看到匹配位置。

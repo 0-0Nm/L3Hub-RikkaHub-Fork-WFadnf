@@ -668,10 +668,29 @@ private fun ChatPageContent(
         // 没被受理（关闭队列后正在压缩上下文、或队列暂停还压着旧消息）则保留输入框内容
     }
 
-    var previewMode by rememberSaveable { mutableStateOf(false) }
+    var previewMode by rememberSaveable(conversation.id) { mutableStateOf(false) }
+    var preferMap by rememberSaveable(conversation.id) { mutableStateOf(false) }
     val previewListState = rememberLazyListState()
     val selectionState = androidx.compose.runtime.key(conversation.id) { rememberChatSelectionState() }
-    BackHandler(enabled = selectionState.selecting) { selectionState.cancel() }
+    fun switchReadingMode(map: Boolean, explicitIndex: Int? = null) {
+        if (map == previewMode) return
+        val nodes = latestConversation.messageNodes
+        val source = if (map) chatListState else previewListState
+        val key = source.layoutInfo.visibleItemsInfo.firstOrNull { it.index == source.firstVisibleItemIndex }?.key
+        val index = explicitIndex ?: nodes.indexOfFirst { if (map) it.id == key else it.selectionKey.mapKey == key }
+        if (index in nodes.indices) {
+            if (map) previewListState.requestScrollToItem(index)
+            else chatListState.requestScrollToItem(index)
+        }
+        previewMode = map
+        if (selectionState.selecting || map) preferMap = map
+    }
+    LaunchedEffect(selectionState.selecting) {
+        if (selectionState.selecting) preferMap = previewMode
+    }
+    BackHandler(enabled = selectionState.selecting) {
+        if (selectionState.ranging) selectionState.stopRange() else selectionState.cancel()
+    }
     LaunchedEffect(conversation.id, currentMessages.isEmpty()) {
         if (currentMessages.isEmpty()) selectionState.cancel()
     }
@@ -1179,8 +1198,8 @@ private fun ChatPageContent(
     TTSAutoPlay(vm = vm, setting = setting)
 
     // 概览页按返回键先回聊天页，不再直接退出会话
-    BackHandler(previewMode) {
-        previewMode = false
+    BackHandler(previewMode && !selectionState.selecting) {
+        switchReadingMode(false)
     }
 
     @Composable
@@ -1339,14 +1358,12 @@ private fun ChatPageContent(
                         onShowModelPicker = { openPane(ChatSidePane.ModelPicker) },
                         onSelectFolder = vm::updateFolder,
                         onCreateFolder = { showCreateFolderDialog = true },
-                        onShowOverview = {
-                            selectionState.cancel()
-                            previewMode = true
-                        },
+                        onShowOverview = { switchReadingMode(true) },
                         onExport = {
-                            // 跟消息上的分享一样进入多选，默认全选，用户可以再挑
-                            previewMode = false
-                            selectionState.start(latestConversation.messageNodes.map { it.id })
+                            if (!selectionState.selecting) {
+                                if (preferMap) switchReadingMode(true)
+                                selectionState.start(latestConversation.messageNodes.map { it.selectionKey })
+                            }
                         },
                         onDelete = { showDeleteConfirm = true },
                         showCapsuleBackground = listScrolledUnderTopBar,
@@ -1371,7 +1388,7 @@ private fun ChatPageContent(
                 }
             },
             bottomBar = {
-                if (!previewMode && currentMessages.isNotEmpty()) {
+                if ((!previewMode || selectionState.selecting) && currentMessages.isNotEmpty()) {
                     Box(Modifier.fillMaxWidth().onGloballyPositioned { inputHeight = it.size.height }) {
                         // Keep the composer (including in-progress input) mounted, but never place it under selection.
                         Column(Modifier.layout { measurable, constraints ->
@@ -1440,11 +1457,13 @@ private fun ChatPageContent(
                             }
                         }
                         if (selectionState.selecting) {
-                            val ids = conversation.messageNodes.map { it.id }
+                            val ids = conversation.messageNodes.map { it.selectionKey }
                             Surface(color = MaterialTheme.colorScheme.surface) {
                                 Box(Modifier.fillMaxWidth().navigationBarsPadding().imePadding().padding(vertical = 4.dp),
                                     contentAlignment = Alignment.Center) {
-                                    ChatSelectionToolbar(selectionState, ids, onConfirm = { selectionState.confirm(ids) })
+                                    ChatSelectionToolbar(selectionState, ids, previewMode,
+                                        switchMode = { switchReadingMode(!previewMode) },
+                                        onConfirm = { selectionState.confirm(latestConversation.messageNodes.map { it.selectionKey }) })
                                 }
                             }
                         }
@@ -1518,7 +1537,7 @@ private fun ChatPageContent(
                         onCreateNewChat = onCreateNewChat,
                         processingStatus = processingStatus,
                         previewMode = previewMode,
-                        onPreviewModeChange = { previewMode = it },
+                        onPreviewModeChange = { switchReadingMode(it) },
                         settings = setting,
                         bubbleHazeState = backgroundHazeState,
                         contentSource = backgroundHazeState,
@@ -1565,14 +1584,7 @@ private fun ChatPageContent(
                         onClearTranslation = { message ->
                             vm.clearTranslationField(message.id)
                         },
-                        onJumpToMessage = { index ->
-                            previewMode = false
-                            scope.launch {
-                                // 预览页滑出、主列表重新挂载都在这一帧，等下一次测量再定位，
-                                // 现在算距离用的是预览页那份还没挂上的布局
-                                chatListState.requestScrollToItem(index)
-                            }
-                        },
+                        onJumpToMessage = { index -> switchReadingMode(false, index) },
                         onToolApproval = { toolCallId, approved, reason ->
                             if (!approved) vm.handleToolApproval(toolCallId, false, reason)
                         },
