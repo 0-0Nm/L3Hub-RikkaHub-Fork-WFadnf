@@ -70,9 +70,9 @@ internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpe
         val old = generation(peer.instance)
         require(peer.generation >= old)
         if (old == 0L) {
-            execSQL("INSERT INTO peers VALUES(?,?)", arrayOf(peer.instance.toString(), peer.generation))
+            execSQL("INSERT INTO peers VALUES(?,?)", arrayOf<Any>(peer.instance.toString(), peer.generation))
         } else if (old < peer.generation) {
-            execSQL("UPDATE peers SET gen=? WHERE source=?", arrayOf(peer.generation, peer.instance.toString()))
+            execSQL("UPDATE peers SET gen=? WHERE source=?", arrayOf<Any>(peer.generation, peer.instance.toString()))
         }
     }
 
@@ -80,7 +80,7 @@ internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpe
         val peer = owner.peer
         require(generation(peer.instance) == peer.generation)
         execSQL("INSERT INTO tasks(task,conversation,agent,source,gen,active_run) VALUES(?,?,?,?,?,?)",
-            arrayOf(attempt.task.toString(), owner.conversation.toString(), owner.agent.toString(),
+            arrayOf<Any>(attempt.task.toString(), owner.conversation.toString(), owner.agent.toString(),
                 peer.instance.toString(), peer.generation, attempt.run.toString()))
         execSQL("INSERT INTO runs VALUES(?,?)", arrayOf(attempt.task.toString(), attempt.run.toString()))
     }
@@ -132,7 +132,7 @@ internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpe
         var mark = mark(peer, event.stream)
         if (match == Match.NEW) {
             execSQL("INSERT INTO events VALUES(?,?,?,?,?,?,?,?,?)",
-                arrayOf(source, gen, stream, event.sequence, event.eventId.toString(),
+                arrayOf<Any>(source, gen, stream, event.sequence, event.eventId.toString(),
                     event.attempt.task.toString(), event.attempt.run.toString(), event.signal.name, event.digest))
             if (event.sequence == mark.through + 1 && mark.highest > event.sequence) {
                 rows("""SELECT seq FROM events WHERE source=? AND gen=? AND stream=? AND seq>?
@@ -145,7 +145,7 @@ internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpe
                 mark = mark.advance(event.sequence) { emptyList<Long>().iterator() }
             }
             execSQL("INSERT OR REPLACE INTO marks VALUES(?,?,?,?,?)",
-                arrayOf(source, gen, stream, mark.through, mark.highest))
+                arrayOf<Any>(source, gen, stream, mark.through, mark.highest))
         }
         Receipt.Ack(peer, event.stream, event.eventId, match == Match.REPLAY,
             mark.through, mark.firstMissing, mark.delivery(event.sequence, active))
