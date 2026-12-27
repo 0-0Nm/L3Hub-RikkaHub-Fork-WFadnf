@@ -1,0 +1,94 @@
+package me.rerere.rikkahub.data.agentlab
+
+import kotlinx.serialization.json.*
+import me.rerere.rikkahub.data.agentlab.AlbpSchema.fields
+import me.rerere.rikkahub.data.agentlab.AlbpSchema.id
+import me.rerere.rikkahub.data.agentlab.AlbpSchema.generation
+import me.rerere.rikkahub.data.agentlab.AlbpSchema.string
+import me.rerere.rikkahub.data.agentlab.AlbpSchema.one
+
+internal object AlbpWire {
+    private val actions = buildMap<String, String> {
+        fun group(action: String, codes: String) = codes.split(' ').forEach { put(it, action) }
+        group("CORRECT", "INVALID_ARGUMENT INVALID_ENCODING PAYLOAD_TOO_LARGE")
+        group("STOP", "UNSUPPORTED_VERSION UNSUPPORTED_PROFILE UNKNOWN_METHOD UNSUPPORTED_CAPABILITY CALLER_UNTRUSTED PROOF_INVALID")
+        group("REPAIR", "PAIRING_REQUIRED INSTANCE_CHANGED PAIRING_REVOKED PAIRING_STALE")
+        group("WAIT", "PAIRING_PENDING APPROVAL_PENDING GRANT_SUSPENDED PROJECT_PAUSED BUSY TEMPORARILY_UNAVAILABLE")
+        group("REFRESH", "AUTH_CHANGED CONTEXT_STALE TICKET_EXPIRED TICKET_USED REQUEST_CHANGED STALE_VERSION STALE_GENERATION")
+        group("STOP", "TICKET_MISMATCH SCOPE_DENIED READ_ONLY SELF_APPROVAL REQUEST_REJECTED REQUEST_EXPIRED REQUEST_CANCELLED")
+        group("STOP", "GRANT_EXPIRED GRANT_REVOKED REBIND_DENIED TASK_STOPPED PROJECT_FROZEN QUOTA_EXCEEDED PROVISIONING_FAILED")
+        group("STOP", "NOT_FOUND IDEMPOTENCY_CONFLICT EVENT_CONFLICT")
+        group("RECONCILE", "OPERATION_PENDING OPERATION_UNKNOWN STREAM_GAP CURSOR_EXPIRED INTERNAL_ERROR TRANSPORT_UNKNOWN")
+    }
+    fun action(code: String) = actions[code] ?: "STOP"
+
+    private val requestShape = fields(
+        "protocol_version" to AlbpSchema.version, "profile" to AlbpSchema.profile, "rpc_id" to id,
+        "method" to string, "source" to one("STUDIO"), "source_instance_id" to id, "target_instance_id?" to id,
+        "pairing_id?" to id, "pairing_generation?" to generation, "operation_id?" to id, "params" to AlbpSchema.objectOnly,
+    )
+    private val replyShape = fields(
+        "protocol_version" to AlbpSchema.version, "profile" to AlbpSchema.profile, "rpc_id" to id,
+        "ok" to AlbpSchema.bool, "result?" to AlbpSchema.objectOnly, "error?" to AlbpSchema.objectOnly,
+    )
+    private val errorShape = fields(
+        "code" to string, "action" to one("STOP REFRESH RECONCILE WAIT REPAIR CORRECT"),
+        "retry_after_ms?" to AlbpSchema.n, "current_revision?" to generation,
+        "current_generation?" to generation, "message?" to string,
+    )
+    fun request(bytes: ByteArray): JsonObject = AlbpJson.read(bytes).also { q ->
+        requestShape(q)
+        val initialHello = q.text("method") == "bridge.hello" && "pairing_id" !in q
+        valid(("pairing_id" in q) == ("pairing_generation" in q))
+        if (!initialHello) valid("target_instance_id" in q && "pairing_id" in q)
+        val method = AlbpSchema.method(q.text("method"))
+        valid(("operation_id" in q) == method.mutation)
+        method.params(q.obj("params"))
+    }
+    fun encodeRequest(q: JsonObject) = AlbpJson.write(q).also { request(it) }
+
+    fun response(request: JsonObject, bytes: ByteArray): JsonObject {
+        val r = AlbpJson.read(bytes)
+        replyShape(r)
+        valid(r["rpc_id"] == request["rpc_id"])
+        val ok = r.getValue("ok").jsonPrimitive.boolean
+        valid(("result" in r) == ok && ("error" in r) != ok)
+        if (!ok) {
+            val error = r.obj("error")
+            errorShape(error)
+            val code = error.text("code")
+            valid(code.isNotBlank() && code != "TRANSPORT_UNKNOWN")
+            val expected = action(code)
+            if (code in actions) valid(error.text("action") == expected)
+            if ("retry_after_ms" in error) valid(error.text("action") == "WAIT" && error.number("retry_after_ms") in 100L..60000L)
+            if (code !in actions) return JsonObject(r + ("error" to JsonObject(
+                (error - "retry_after_ms") + ("action" to JsonPrimitive("STOP"))
+            )))
+        } else {
+            val result = r.obj("result")
+            val name = request.text("method")
+            AlbpSchema.method(name).result(result)
+            when (name) {
+                "receipt.get" -> valid(result["receipt_id"] == request.obj("params")["receipt_id"])
+                "bridge.hello" -> {
+                    if ("pairing_id" in request) valid("proof" in result)
+                    if ("target_instance_id" in request) valid(result["instance_id"] == request["target_instance_id"])
+                }
+                "state.reconcile" -> valid(result.getValue("items").jsonArray.size.toLong() <= request.obj("params").number("limit"))
+                "request.status", "approval.decide" -> valid(result["request_id"] == request.obj("params")["request_id"])
+                "project.status", "snapshot.status", "delivery.status", "review.status" -> {
+                    val key = name.substringBefore('.') + "_id"
+                    valid(result[key] == request.obj("params")[key])
+                }
+                "grant.change", "grant.status", "context.rebind" -> valid(result["grant_id"] == request.obj("params")["grant_id"])
+                "events.pull" -> AlbpSchema.page(request, result)
+            }
+        }
+        return r
+    }
+    fun encodeResponse(request: JsonObject, reply: JsonObject): ByteArray {
+        val bytes = AlbpJson.write(reply)
+        valid(response(request, bytes) == reply)
+        return bytes
+    }
+}
