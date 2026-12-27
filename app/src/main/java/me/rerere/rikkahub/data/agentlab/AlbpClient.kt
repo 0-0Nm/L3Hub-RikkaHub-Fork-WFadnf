@@ -29,6 +29,34 @@ internal object AlbpClient {
     }
 
     fun exchange(lease: VerifiedLease, method: String, params: JsonObject, operation: String? = null): Outcome {
+        // A raw call cannot opt itself into E1 or bypass the trusted pull window.
+        if (method == "bridge.health_page" || method == "events.pull") return Outcome.Rejected("UNSUPPORTED_CAPABILITY")
+        return send(lease, method, params, operation)
+    }
+
+    // D must come from trusted continuous delivery evidence, never inferred from O or H.
+    data class Window(val high: Long, val delivered: Long, val oldest: Long) {
+        init {
+            valid(high in 0L..AlbpSchema.LAST_SEQUENCE && delivered in 0L..high && oldest in 1L..(high + 1))
+        }
+        fun first(after: Long): Long? {
+            valid(after in 0L..9007199254740991L)
+            valid(after >= oldest - 1 && after <= delivered && after <= high, "STREAM_GAP")
+            return if (after == high) null else after + 1
+        }
+    }
+
+    fun pull(lease: VerifiedLease, stream: String, window: Window, after: Long, limit: Int): Outcome = try {
+        AlbpSchema.limit(JsonPrimitive(limit))
+        window.first(after)
+        send(lease, "events.pull", buildJsonObject {
+            put("stream_id", stream); put("after_sequence", after); put("limit", limit)
+        })
+    } catch (e: AlbpFault) {
+        Outcome.Rejected(e.code)
+    }
+
+    private fun send(lease: VerifiedLease, method: String, params: JsonObject, operation: String? = null): Outcome {
         // Initial hello is codec-only; the exchange path always needs a paired lease.
         if (lease.profile != AlbpSchema.PROFILE) return Outcome.Rejected("UNSUPPORTED_PROFILE")
         // New pairing and ticket contracts are codec-only; no challenge or ticket lifecycle yet.
@@ -59,9 +87,120 @@ internal object AlbpClient {
             Outcome.Reply(AlbpWire.response(request, reply))
         } catch (e: java.util.concurrent.CancellationException) {
             throw e
+        } catch (e: AlbpFault) {
+            if (method in setOf("bridge.health", "bridge.health_page") && e.code == "PAYLOAD_TOO_LARGE")
+                Outcome.Rejected(e.code) else Outcome.Unknown
         } catch (_: Exception) {
             // A lost or malformed reply is not evidence of failure. Never replay here.
             Outcome.Unknown
+        }
+    }
+
+    // One serialized worker per verified lease. One explicit step = at most one RPC.
+    // No inbox or ACK handle. Absence from a snapshot is not cleanup evidence.
+    class Discovery(private val lease: VerifiedLease, private val limit: Int = 32) {
+        private val scope = scopeNow()
+        private fun scopeNow() = listOf(lease.profile, lease.studio, lease.lab, lease.pairing, lease.generation.toString())
+        private var paged: Boolean? = null
+        private var cursor: String? = null
+        private var state: String? = null
+        private val seen = mutableSetOf<String>()
+        private val pending = linkedMapOf<String, JsonObject>()
+        var known: Map<String, JsonObject> = emptyMap()
+            private set
+        var complete: Map<String, JsonObject>? = null
+            private set
+        var rescan = false
+            private set
+        fun remind() { rescan = true }
+        private fun reset() {
+            cursor = null; state = null; pending.clear(); seen.clear()
+        }
+        fun step(): Outcome {
+            if (scope != scopeNow()) return Outcome.Rejected("PAIRING_STALE")
+            if (limit !in 1..32) return Outcome.Rejected("INVALID_ARGUMENT")
+            if (paged == null) {
+                val caps = exchange(lease, "bridge.capabilities", buildJsonObject {})
+                if (caps is Outcome.Reply && "result" in caps.body) {
+                    paged = JsonPrimitive("bridge.health_page") in caps.body.obj("result").getValue("methods").jsonArray
+                }
+                return caps
+            }
+            if (cursor == null) { complete = null; rescan = false }
+            val reply = if (paged == true) send(lease, "bridge.health_page", buildJsonObject {
+                put("limit", limit); cursor?.let { put("cursor", it) }
+            }) else exchange(lease, "bridge.health", buildJsonObject {})
+            if (reply === Outcome.Unknown) return reply // retain position for explicit retry
+            val code = when (reply) {
+                is Outcome.Rejected -> reply.code
+                is Outcome.Reply -> (reply.body["error"] as? JsonObject)?.text("code")
+                else -> null
+            }
+            if (code != null) {
+                reset()
+                if (code == "PAYLOAD_TOO_LARGE" && paged == false) {
+                    paged = null
+                    return Outcome.Rejected("HEALTH_PAGING_REQUIRED")
+                }
+                if (code != "CURSOR_EXPIRED") paged = null
+                return reply
+            }
+            val page = (reply as Outcome.Reply).body.obj("result")
+            val rows = page.getValue("streams").jsonArray.map { it.jsonObject }
+            val next = page["next_cursor"]?.jsonPrimitive?.content
+            val last = pending.keys.lastOrNull()
+            if ((state != null && state != page.text("state")) || (next != null && !seen.add(next)) ||
+                (last != null && rows.first().text("stream_id") <= last)) {
+                reset()
+                return Outcome.Rejected("INVALID_ARGUMENT")
+            }
+            state = page.text("state")
+            for (row in rows) pending[row.text("stream_id")] = row
+            cursor = next
+            if (next == null) {
+                complete = pending.toMap()
+                known = known + pending
+                reset()
+            }
+            return reply
+        }
+    }
+
+    // Codec only. Native owner retains the original request and terminal tombstone;
+    // confirm requires a fresh verified status lookup. Never bind, sign or send here.
+    class PairingRetry(original: ByteArray) {
+        private val request = AlbpWire.request(original)
+        private val method = request.text("method")
+        private val used = mutableSetOf(request.text("rpc_id"))
+        private var revoked = false
+        private var expired = false
+        private var awaiting: JsonObject? = null
+        fun receive(bytes: ByteArray): JsonObject {
+            val sent = awaiting ?: throw AlbpFault("INVALID_ARGUMENT")
+            val reply = AlbpWire.response(sent, bytes)
+            awaiting = null
+            val error = (reply["error"] as? JsonObject)?.text("code")
+            if (error == "PAIRING_REVOKED" || (method == "pairing.revoke" && "result" in reply)) revoked = true
+            if (error == "CHALLENGE_EXPIRED") expired = true
+            return reply
+        }
+        init {
+            valid(request.text("source") == "STUDIO" && method in setOf("pairing.begin", "pairing.confirm", "pairing.revoke"))
+        }
+        fun prepare(rpc: String, verifiedState: String, challengeLive: Boolean, candidate: ByteArray? = null): ByteArray {
+            valid(verifiedState in setOf("PENDING", "PAIRED", "EXPIRED", "REVOKED"))
+            if (verifiedState == "REVOKED") { revoked = true; awaiting = null }
+            valid(!revoked || method == "pairing.revoke", "PAIRING_REVOKED")
+            if (verifiedState == "EXPIRED" || (verifiedState == "PENDING" && !challengeLive)) {
+                expired = true
+                awaiting = null
+            }
+            valid(!expired || method == "pairing.revoke", "CHALLENGE_EXPIRED")
+            if (candidate != null) valid((AlbpWire.request(candidate) - "rpc_id") == (request - "rpc_id"), "IDEMPOTENCY_CONFLICT")
+            val bytes = AlbpWire.encodeRequest(JsonObject(request + ("rpc_id" to JsonPrimitive(rpc))))
+            valid(used.add(rpc))
+            awaiting = AlbpWire.request(bytes)
+            return bytes
         }
     }
 }

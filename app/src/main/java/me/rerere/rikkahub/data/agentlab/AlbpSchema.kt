@@ -134,7 +134,7 @@ internal object AlbpSchema {
         val high = row.number("high_water")
         valid(row.number("acked_through") <= high)
         valid(high < LAST_SEQUENCE || row.text("state") == "SEALED")
-        // Retention/pull boundary and health overflow policy are not inferred here.
+        valid(row.number("oldest_available") in 1L..(high + 1))
     }
     private val operation: Rule = {
         fields("state" to one("PENDING COMMITTED FAILED UNKNOWN"), "receipt_id?" to id, "error_code?" to string)(it)
@@ -253,7 +253,7 @@ internal object AlbpSchema {
         valid(("business_operation_id" in p) == (name in writes))
     }
     // Wire vocabulary, not an advertisement of executable handlers.
-    private val shared = setOf("bridge.hello", "bridge.health", "bridge.capabilities", "pairing.status",
+    private val shared = setOf("bridge.hello", "bridge.health", "bridge.health_page", "bridge.capabilities", "pairing.status",
         "pairing.revoke", "events.pull", "events.ack", "state.reconcile")
     private val details = setOf("request.status", "grant.status", "project.status", "delivery.status",
         "review.status", "context.status", "operation.status", "task.status", "pairing.status")
@@ -284,6 +284,8 @@ internal object AlbpSchema {
         "delivery.status" to Method(fields("delivery_id" to id), delivery),
         "review.status" to Method(fields("review_id" to id), review),
         "bridge.health" to Method(fields(), fields("state" to one("READY DEGRADED LOCKED"), "streams" to list(stream))),
+        "bridge.health_page" to Method(fields("limit" to limit, "cursor?" to id),
+            fields("state" to one("READY DEGRADED LOCKED"), "streams" to list(stream, 32), "next_cursor?" to id)),
         "bridge.capabilities" to Method(fields(), fields(
             "methods" to list(string), "tools" to list(string), "capabilities" to list(string),
             "event_types" to list(string), "mcp_port?" to n, "mcp_path?" to string,

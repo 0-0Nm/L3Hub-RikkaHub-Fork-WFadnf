@@ -107,7 +107,7 @@ internal object AlbpJson {
                     space()
                     if (!take(']')) {
                         do {
-                            valid(items.size < 64)
+                            valid(items.size < 64, "PAYLOAD_TOO_LARGE")
                             items.add(value(depth + 1))
                             space()
                         } while (take(','))

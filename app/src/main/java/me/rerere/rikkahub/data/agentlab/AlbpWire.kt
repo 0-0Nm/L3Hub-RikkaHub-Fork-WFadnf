@@ -85,6 +85,16 @@ internal object AlbpWire {
                     if ("pairing_id" in request) valid("proof" in result)
                     if ("target_instance_id" in request) valid(result["instance_id"] == request["target_instance_id"])
                 }
+                "bridge.health", "bridge.health_page" -> {
+                    val ids = result.getValue("streams").jsonArray.map { it.jsonObject.text("stream_id") }
+                    valid(ids.distinct().size == ids.size)
+                    if (name == "bridge.health_page") {
+                        val params = request.obj("params")
+                        valid(ids.size.toLong() <= params.number("limit") && ids == ids.sorted())
+                        valid(ids.isNotEmpty() || ("cursor" !in params && "next_cursor" !in result))
+                        if ("next_cursor" in result) valid(result["next_cursor"] != params["cursor"])
+                    }
+                }
                 "state.reconcile" -> {
                     val items = result.getValue("items").jsonArray
                     valid(items.size.toLong() <= request.obj("params").number("limit"))
@@ -108,6 +118,11 @@ internal object AlbpWire {
         return r
     }
     fun encodeResponse(request: JsonObject, reply: JsonObject): ByteArray {
+        if (request["method"] == JsonPrimitive("bridge.health")) {
+            val result = reply["result"] as? JsonObject
+            val streams = result?.get("streams") as? JsonArray
+            if (streams != null) valid(streams.size <= 64, "PAYLOAD_TOO_LARGE")
+        }
         val bytes = AlbpJson.write(reply)
         valid(response(request, bytes) == reply)
         return bytes

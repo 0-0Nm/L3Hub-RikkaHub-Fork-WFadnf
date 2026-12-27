@@ -291,4 +291,139 @@ class AlbpWireTest {
         bad("STREAM_GAP") { OperationPage.decode(route, requestBytes, pageBytes(event(2), event(1))) }
         bad("UNSUPPORTED_PROFILE") { OperationPage.decode(route.copy(profile = "1-draft1"), requestBytes, pageBytes(event(1))) }
     }
+
+    @Test fun e1PullWindow() {
+        fun first(h: Long, d: Long, o: Long, x: Long) = AlbpClient.Window(h, d, o).first(x)
+        assertNull(first(0, 0, 1, 0))
+        bad("STREAM_GAP") { first(10, 10, 5, 3) }
+        assertEquals(5L, first(10, 10, 5, 4)!!)
+        bad("STREAM_GAP") { first(10, 3, 5, 4) }
+        assertNull(first(10, 10, 11, 10))
+        bad("STREAM_GAP") { first(10, 10, 11, 9) }
+        bad("STREAM_GAP") { first(10, 9, 11, 10) }
+        bad { first(0, 0, 1, -1) }
+    }
+
+    private fun healthRows(start: Int, count: Int, next: String? = null) = buildJsonObject {
+        put("state", "READY")
+        putJsonArray("streams") {
+            repeat(count) { offset -> add(buildJsonObject {
+                put("stream_id", (start + offset).toString().padStart(3, '0'))
+                put("state", "OPEN"); put("high_water", 0); put("oldest_available", 1)
+                put("acked_through", 0); putJsonArray("event_types") {}
+            }) }
+        }
+        if (next != null) put("next_cursor", next)
+    }
+
+    private fun envelope(q: JsonObject, result: JsonObject, errorCode: String? = null) = buildJsonObject {
+        put("protocol_version", "ALBP/1"); put("profile", "1-draft2"); put("rpc_id", q.getValue("rpc_id"))
+        put("ok", errorCode == null)
+        if (errorCode == null) put("result", result) else putJsonObject("error") {
+            put("code", errorCode); put("action", AlbpWire.action(errorCode))
+        }
+    }
+
+    @Test fun e1LegacyEnvelope() {
+        val q = query("bridge.health", "{}")
+        val full = envelope(q, healthRows(0, 64)).toString().padEnd(65536).toByteArray()
+        assertEquals(64, AlbpWire.response(q, full).obj("result").getValue("streams").jsonArray.size)
+        bad("PAYLOAD_TOO_LARGE") { AlbpWire.encodeResponse(q, envelope(q, healthRows(0, 65))) }
+        bad("PAYLOAD_TOO_LARGE") { AlbpWire.response(q, full + 32.toByte()) }
+        bad { AlbpWire.encodeRequest(query("bridge.health", """{"limit":1}""")) }
+        bad { answer(query("bridge.health_page", """{"limit":1}"""), healthRows(0, 0, "loop").toString()) }
+    }
+
+    private class Lease(val handler: (JsonObject) -> ByteArray) : AlbpClient.VerifiedLease, IAlbpBridge {
+        override val profile = "1-draft2"
+        override val studio = "s1"
+        override val lab = "l1"
+        override val pairing = "pair-1"
+        override val generation = 1L
+        override fun authorizedBridge(method: String, params: JsonObject, operation: String?) = this
+        override fun asBinder(): android.os.IBinder = error("No Binder")
+        override fun exchange(request: ByteArray) = handler(AlbpWire.request(request))
+    }
+
+    private fun caps(pages: Boolean) = buildJsonObject {
+        putJsonArray("methods") { if (pages) add(JsonPrimitive("bridge.health_page")) }
+        putJsonArray("tools") {}; putJsonArray("capabilities") {}; putJsonArray("event_types") {}
+    }
+
+    @Test fun e1Discovery() {
+        var calls = 0
+        val ids = mutableSetOf<String>()
+        val scan = AlbpClient.Discovery(Lease { q ->
+            assertTrue(ids.add(q.text("rpc_id")))
+            val i = calls++
+            assertEquals(if (i == 0) "bridge.capabilities" else "bridge.health_page", q.text("method"))
+            assertFalse("operation_id" in q)
+            if (i > 0) {
+                assertEquals(32L, q.obj("params").number("limit"))
+                assertEquals(when (i) { 3, 4 -> "a"; 6 -> "b"; 7 -> "c"; else -> null },
+                    q.obj("params")["cursor"]?.jsonPrimitive?.content)
+            }
+            val result = when (i) {
+                0 -> caps(true)
+                1 -> healthRows(999, 1)
+                2 -> healthRows(800, 1, "a")
+                3 -> return@Lease byteArrayOf(0)
+                4 -> return@Lease envelope(q, buildJsonObject {}, "CURSOR_EXPIRED").toString().toByteArray()
+                5 -> healthRows(0, 32, "b")
+                6 -> healthRows(32, 32, "c")
+                7 -> healthRows(64, 1)
+                8 -> healthRows(0, 0)
+                else -> error("unexpected RPC")
+            }
+            envelope(q, result).toString().toByteArray()
+        })
+        scan.step(); scan.step(); scan.step()
+        assertSame(AlbpClient.Outcome.Unknown, scan.step())
+        assertEquals(4, calls)
+        scan.step(); scan.step(); scan.remind(); scan.step()
+        assertNull(scan.complete)
+        assertEquals(setOf("999"), scan.known.keys)
+        scan.step()
+        assertTrue(scan.rescan)
+        assertEquals(65, scan.complete!!.size)
+        assertFalse("800" in scan.known)
+        scan.step()
+        assertEquals(0, scan.complete!!.size)
+        assertEquals(66, scan.known.size)
+    }
+
+    @Test fun e1NoPaging() {
+        var calls = 0
+        val scan = AlbpClient.Discovery(Lease { q ->
+            val i = calls++
+            assertEquals(if (i == 0) "bridge.capabilities" else "bridge.health", q.text("method"))
+            envelope(q, if (i == 0) caps(false) else healthRows(0, 1),
+                if (i == 2) "PAYLOAD_TOO_LARGE" else null).toString().toByteArray()
+        })
+        scan.step(); scan.step()
+        assertEquals("HEALTH_PAGING_REQUIRED", (scan.step() as AlbpClient.Outcome.Rejected).code)
+        assertEquals(1, scan.known.size)
+        assertEquals(3, calls)
+    }
+
+    @Test fun e1Pairing() {
+        val q = JsonObject(query("pairing.confirm", """{"proof":"YQ"}""") + mapOf(
+            "operation_id" to JsonPrimitive("op-C"), "rpc_id" to JsonPrimitive("rpc-1")))
+        val bytes = AlbpWire.encodeRequest(q)
+        val retry = AlbpClient.PairingRetry(bytes)
+        val again = AlbpWire.request(retry.prepare("rpc-2", "PAIRED", false))
+        assertEquals(q - "rpc_id", again - "rpc_id")
+        assertEquals("rpc-2", again.text("rpc_id"))
+        val paired = buildJsonObject { put("state", "PAIRED") }
+        answer(again, paired.toString())
+        bad { AlbpWire.response(again, envelope(q, paired).toString().toByteArray()) }
+        bad("IDEMPOTENCY_CONFLICT") {
+            retry.prepare("rpc-3", "PAIRED", false, q.toString().replace("YQ", "Yg").toByteArray())
+        }
+        val terminal = envelope(again, paired, "PAIRING_REVOKED").toString().toByteArray()
+        assertEquals("PAIRING_REVOKED", retry.receive(terminal).obj("error").text("code"))
+        bad("PAIRING_REVOKED") { retry.prepare("rpc-4", "PAIRED", true) }
+        bad("PAIRING_REVOKED") { AlbpClient.PairingRetry(bytes).prepare("rpc-2", "REVOKED", true) }
+        bad("CHALLENGE_EXPIRED") { AlbpClient.PairingRetry(bytes).prepare("rpc-2", "PENDING", false) }
+    }
 }
