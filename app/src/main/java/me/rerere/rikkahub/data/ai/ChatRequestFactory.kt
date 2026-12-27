@@ -463,6 +463,11 @@ class ChatRequestFactory(
             policy = turn.settings.retryPolicy(),
             onRetry = { Log.w(TAG, "Compression request failed, retrying in ${it.delay}", it.cause) },
         ) {
+            // Compression retries run outside AgentLoop and must honor the same latch.
+            val native = me.rerere.rikkahub.data.agentlab.AlbpInbox.localRun(
+                context, java.util.UUID.fromString(turn.conversationId.toString()))
+            if (native?.phase == me.rerere.rikkahub.data.agentlab.LocalPhase.WAITING_WORKSPACE)
+                throw kotlinx.coroutines.CancellationException("等待工作区")
             usageRecorder.wrap(
                 providerManager.getProviderByType(turn.providerSetting),
                 UsageTag(UsageSource.COMPRESSION, turn.assistant.id, turn.conversationId),

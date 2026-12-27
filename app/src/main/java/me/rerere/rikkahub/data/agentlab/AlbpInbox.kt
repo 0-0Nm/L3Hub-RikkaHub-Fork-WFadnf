@@ -21,6 +21,14 @@ internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpe
     companion object {
         private var ledger: AlbpInbox? = null
 
+        // Shared by background memory scans and compression. No new database for ordinary chats.
+        fun localRun(context: Context, conversation: UUID): StudioRun? {
+            val file = File(context.noBackupFilesDir, "albp-studio.db")
+            if (java.nio.file.Files.notExists(file.toPath())) return null
+            check(file.isFile && file.canRead() && file.length() > 0)
+            return shared(context).boundTask(conversation)
+        }
+
         // onOpen fences the previous process. Never open a second helper for inspection.
         @Synchronized fun shared(context: Context): AlbpInbox =
             ledger ?: AlbpInbox(context.applicationContext).also { ledger = it }
@@ -191,10 +199,39 @@ internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpe
         StudioRun(scope, Attempt(task, c.getString(8)), c.getLong(9), c.getLong(10), LocalPhase.valueOf(c.getString(11)))
     }
 
+    // Only one live native owner may bind a conversation. Never guess by recency.
+    private fun SQLiteDatabase.bound(conversation: UUID): StudioRun? = rows(
+        """SELECT t.task FROM tasks t JOIN native_tasks n USING(task)
+           JOIN peers p ON p.source=t.source AND p.gen=t.gen
+           WHERE t.conversation=? AND t.stopped=0 LIMIT 2""", conversation,
+    ).use {
+        if (!it.moveToFirst()) return@use null
+        val task = it.getString(0)
+        check(!it.moveToNext()) { "原生任务绑定不唯一" }
+        snapshot(task)
+    }
+
+    fun boundTask(conversation: UUID) = committed {
+        bound(conversation)?.takeIf { activeIdentity(it) }
+    }
+
+    fun parkWorkspace(proof: LocalReview.VerifiedWait): Boolean = committed {
+        val (row, live, route) = proof.target
+        val run = row.run ?: return@committed false
+        if (live != run.scope || route == null || proof.until <= System.currentTimeMillis()) return@committed false
+        if (run.phase != LocalPhase.CREATED || bound(run.scope.owner.conversation) != run ||
+            !eligible(run, row, route)) return@committed false
+        fenceOperations(run.attempt.task)
+        execSQL("UPDATE native_tasks SET phase='WAITING_WORKSPACE' WHERE task=? AND phase='CREATED'",
+            arrayOf(run.attempt.task))
+        true
+    }
+
     fun lookup(task: String): StudioRun? = committed { snapshot(task) }
 
     fun register(scope: StudioScope): StudioRun = committed {
         install(scope.owner.peer)
+        check(bound(scope.owner.conversation) == null) { "已有原生任务" }
         val attempt = Attempt(UUID.randomUUID().toString(), UUID.randomUUID().toString())
         insertTask(scope.owner, attempt)
         execSQL("INSERT INTO native_tasks VALUES(?,?,?,?,?,1,1,'CREATED')", arrayOf(
@@ -263,7 +300,8 @@ internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpe
 
     // Only this exact, contiguous, unclaimed hint can be excluded from the task fence.
     private fun SQLiteDatabase.eligible(run: StudioRun, row: Evidence, route: PairRoute): Boolean {
-        if (!matches(run) || row.run != run || row.stale || row.stopped || row.state != "PENDING" ||
+        if (!activeIdentity(run) || run.phase !in setOf(LocalPhase.CREATED, LocalPhase.WAITING_WORKSPACE) ||
+            row.run != run || row.stale || row.stopped || row.state != "PENDING" ||
             row.kind != "WORKSPACE_REQUESTED" || row.request == null || route.peer != run.scope.owner.peer ||
             row.target != route.studio || row.pairing != route.pairing ||
             (row.expires ?: Long.MAX_VALUE) <= System.currentTimeMillis()) return false
@@ -294,7 +332,8 @@ internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpe
     }
 
     private fun SQLiteDatabase.reserve(run: StudioRun, revision: Revision, except: String?): Operation {
-        require(matches(run))
+        require(matches(run) || (except != null && revision.change == Change.DECIDE &&
+            run.phase == LocalPhase.WAITING_WORKSPACE && activeIdentity(run)))
         inventory(run).singleOrNull { it.revision.ref == revision.ref }?.let {
             valid(it.revision == revision, "IDEMPOTENCY_CONFLICT")
             return it
@@ -317,7 +356,8 @@ internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpe
     // Consume before returning the sole local permit. Even a crash before transport is
     // uncertain. No transition back to PREPARED even on transport failure.
     fun takeOnce(run: StudioRun, revision: Revision): Operation? = committed {
-        if (!matches(run)) return@committed null
+        if (!matches(run) && !(revision.change == Change.DECIDE &&
+                run.phase == LocalPhase.WAITING_WORKSPACE && activeIdentity(run))) return@committed null
         val op = inventory(run).singleOrNull { it.revision.ref == revision.ref } ?: return@committed null
         valid(op.revision == revision, "IDEMPOTENCY_CONFLICT")
         if (op.phase != Phase.PREPARED) return@committed null
@@ -330,7 +370,7 @@ internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpe
 
     // Pin the receipt before looking it up. Each pass performs at most one read.
     fun reconcile(run: StudioRun, id: String, route: PairRoute, lease: AlbpClient.VerifiedLease): Operation? {
-        fun SQLiteDatabase.live() = activeIdentity(run) && run.phase in setOf(LocalPhase.CREATED, LocalPhase.INTERRUPTED) &&
+        fun SQLiteDatabase.live() = activeIdentity(run) && run.phase in setOf(LocalPhase.CREATED, LocalPhase.INTERRUPTED, LocalPhase.WAITING_WORKSPACE) &&
             route.peer == run.scope.owner.peer && route.accepts(lease)
         val op = committed {
             if (live()) inventory(run).singleOrNull { it.id == id && it.phase == Phase.UNKNOWN } else null
@@ -361,7 +401,7 @@ internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpe
     // old run and requires fresh review; it never silently authorizes a new run.
     fun recover(expected: StudioRun, live: StudioScope, source: RecoverySource): StudioRun? = committed {
         if (!activeIdentity(expected) ||
-            expected.phase == LocalPhase.CANCELLED || expected.scope.copy(policy = live.policy) != live) return@committed null
+            expected.phase in setOf(LocalPhase.CANCELLED, LocalPhase.WAITING_WORKSPACE) || expected.scope.copy(policy = live.policy) != live) return@committed null
         val task = expected.attempt.task
         if (expected.scope.policy != live.policy) {
             fenceOperations(task)

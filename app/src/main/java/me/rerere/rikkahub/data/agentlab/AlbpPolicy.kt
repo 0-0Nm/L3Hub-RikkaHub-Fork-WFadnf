@@ -167,7 +167,7 @@ internal fun studioScope(
 }
 
 internal enum class RecoverySource { MANUAL, AUTOMATIC }
-internal enum class LocalPhase { CREATED, INTERRUPTED, READY_TO_RESUME, PAUSED, CANCELLED }
+internal enum class LocalPhase { CREATED, WAITING_WORKSPACE, INTERRUPTED, READY_TO_RESUME, PAUSED, CANCELLED }
 internal data class StudioRun(
     val scope: StudioScope, val attempt: Attempt, val taskGeneration: Long,
     val policyGeneration: Long, val phase: LocalPhase,

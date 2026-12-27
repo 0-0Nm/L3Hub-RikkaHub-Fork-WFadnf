@@ -22,6 +22,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.completeWith
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import me.rerere.rikkahub.data.agentlab.LocalPhase
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -368,6 +370,7 @@ class ChatService(
             Conversation.ofId(id, assistantId = settingsStore.settingsFlow.value.getCurrentAssistant().id)
         },
         onGenerationFinished = ::onSessionGenerationFinished,
+        // MemoryConsolidator rechecks the durable fence at scan and provider boundaries.
         onSessionRemoved = memoryConsolidationScheduler::onConversationLeft,
     )
 
@@ -433,6 +436,10 @@ class ChatService(
         activity: SessionActivity?,
     ) {
         // 取消只来自停止（已自行暂停）或删除，这里再暂停会盖掉停止后用户发送时恢复的队列
+        if (cause is WorkspaceHold) {
+            session.inbox.pause()
+            session.inbox.failReplyWaiters("等待工作区，未完成")
+        }
         if (cause != null && cause !is CancellationException) session.inbox.pause()
         if (session.state.value.isAwaitingToolApproval) {
             session.inbox.failReplyWaiters(context.getString(R.string.chat_page_voice_tool_approval))
@@ -441,11 +448,16 @@ class ChatService(
         val settlesChild = activity != SessionActivity.Compressing && session.state.value.parentConversationId != null
         if (settlesChild) settlingSubAgentRounds.add(session.id)
         val settleJob = appScope.launch {
+            val held = cause is WorkspaceHold || (cause == null &&
+                nativeRun(session.id)?.phase == LocalPhase.WAITING_WORKSPACE)
             // 先回报这一轮（读到的还是刚跑完的状态），再放行下一条排队消息：
             // 否则新的一轮已经把用户消息追加进来，轮次和内容都会算错
             try {
                 // 压缩任务也占任务槽，但它不是子代理的一轮，不能在这里回报
-                if (activity != SessionActivity.Compressing) reportSubAgentRound(session, cause)
+                if (held) {
+                    session.inbox.pause()
+                    // Do not publish a terminal child result or wake its parent.
+                } else if (activity != SessionActivity.Compressing) reportSubAgentRound(session, cause)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -454,10 +466,11 @@ class ChatService(
             }
             // finishGeneration 已先把工具输出落库。通知 claim 正常结束时才确认；
             // 异常时通知保留原稳定 ID，普通结果才退回普通队列，不会被 recordAbort 欠账压住。
-            settleSubAgentClaims(subAgentResultStore, session.id, takeClaims(session.id), cause)
+            settleSubAgentClaims(subAgentResultStore, session.id, takeClaims(session.id), if (held) null else cause)
             // 已纳入实际请求却没有首个有效输出的唤醒，在普通完成/失败/取消后关闭，绝不自动循环。
             // 进程强杀不会执行这里，PENDING 才会在下次启动按持久计数最多恢复一次。
             subAgentResultStore.discardWakeIntentIds(session.id, wakeLedger.finish(session.id))
+            if (held) return@launch
             // 先压缩再处理收件箱：压缩任务结束时会再回到这里
             if (cause == null && launchAutoCompressIfNeeded(session) != null) {
                 flushSubAgentResults(session.id)
@@ -1697,6 +1710,7 @@ class ChatService(
         ) {
             try {
                 ensureInitialized(session)
+                checkWorkspace(session)
                 finishInterruptedPendingTools(session)
 
                 val assistant = settingsStore.awaitLoaded().getStoredAssistantOf(session.state.value)
@@ -1780,6 +1794,7 @@ class ChatService(
                 )
                 // 加载前不知道是否在等审批；审批后执行完工具，这一轮会自己取走通知
                 if (session.state.value.isAwaitingToolApproval) return@launchGenerationJob
+                checkWorkspace(session)
                 val notices = session.inbox.takeNotices()
                 if (notices.isEmpty()) return@launchGenerationJob
                 // 存成 user 节点：重新生成和分支都和普通消息一样
@@ -1828,6 +1843,7 @@ class ChatService(
                 launchGenerationJob(conversationId = session.id) {
                 try {
                     // withLoadedSession 已完成读取；不在通知轮次里执行允许重建会话的初始化。
+                    checkWorkspace(session)
                     val currentJob = currentCoroutineContext()[Job]
                     // 门卫到 Job 真正运行之间仍可能有用户操作；重新检查，不抢跑用户队列。
                     val latestInbox = session.inbox.state.value
@@ -1892,6 +1908,7 @@ class ChatService(
                     previousJob?.join()
                     session.replyMessageId.value = null
                     ensureInitialized(session)
+                    checkWorkspace(session)
                     val node = session.state.value.getMessageNodeByMessageId(messageId)
                         ?: return@launchGenerationJob
 
@@ -2021,6 +2038,7 @@ class ChatService(
                 try {
                     afterPreviousGeneration(previousJob) {
                         ensureInitialized(session)
+                        checkWorkspace(session)
                         val newApprovalState = when {
                             answer != null -> ToolApprovalState.Answered(answer)
                             approved -> ToolApprovalState.Approved
@@ -2105,6 +2123,8 @@ class ChatService(
         // 生成开始前失败时通知只用来取消 Live Update，用不到发送者名称
         var senderName = ""
         try {
+            val pinned = nativeRun(conversationId)
+            checkWorkspace(session, pinned)
             val permits = NativeApprovals.begin(conversationId, origin == GenerationRunOrigin.TOOL_APPROVAL)
             session.startGenerationRun(runId, origin, conversationRepo::updateConversationConfig)
             val settings = settingsStore.awaitLoaded()
@@ -2209,7 +2229,10 @@ class ChatService(
                         },
                     )
                     finishReason = null
-                    val guarded = request.copy(admitCall = { message, call ->
+                    val gate: (suspend () -> Boolean)? = if (pinned == null) null else suspend {
+                        workspaceWaiting(conversationId, pinned)
+                    }
+                    val guarded = request.copy(workspaceWaiting = gate, admitCall = { message, call ->
                         val live = session.state.value
                         val permit = if (call.approvalState == ToolApprovalState.Approved)
                             permits.remove(call.toolCallId) else null
@@ -2263,6 +2286,9 @@ class ChatService(
                             }
                         }
                     }
+                    currentCoroutineContext().ensureActive()
+                    if (finishReason == AgentFinishReason.WaitingForWorkspace) throw WorkspaceHold()
+                    checkWorkspace(session, pinned)
                     if (finishReason != AgentFinishReason.Paused) break
 
                     afterCompression = compressMidTurn(session)
@@ -2271,6 +2297,7 @@ class ChatService(
                     session.replyMessageId.value = target.continuedMessageId
                 }
             } finally {
+                val active = currentCoroutineContext().isActive
                 withContext(NonCancellable) {
                     session.processingStatus.value = null
                     // 可能被取消了，或者意外结束，兜底保存
@@ -2283,13 +2310,16 @@ class ChatService(
                         AppEvent.ChatGenerationEnded(
                             conversationId = conversationId,
                             senderName = senderName,
-                            contentPreview = finished.currentMessages.lastOrNull()
-                                ?.toText()?.take(50)?.trim() ?: "",
+                            contentPreview = if (active && finishReason == AgentFinishReason.Completed &&
+                                !workspaceWaiting(conversationId, pinned)) {
+                                finished.currentMessages.lastOrNull()?.toText()?.take(50)?.trim().orEmpty()
+                            } else null,
                         )
                     )
                 }
             }
 
+            checkWorkspace(session, pinned)
             val reason = checkNotNull(finishReason)
             if (reason is AgentFinishReason.AwaitingApproval && savedTurn.messageNodes.lastOrNull()?.id == target.nodeId) {
                 // Persisted pending calls must never acquire a fresh TTL on resume.
@@ -2317,10 +2347,14 @@ class ChatService(
                 }
             }
             // 等待审批时这一轮还没结束，标题、建议和记忆整理等审批之后再做
-            if (reason !is AgentFinishReason.AwaitingApproval) {
+            if (reason == AgentFinishReason.Completed || reason == AgentFinishReason.StepLimitReached) {
+                checkWorkspace(session, pinned)
                 sessionManager.launchWithSession(conversationId) { generateTitle(conversationId) }
                 sessionManager.launchWithSession(conversationId) { generateSuggestion(conversationId) }
-                if (turn.assistant.enableMemory) memoryConsolidationScheduler.onTurnFinished(session.state.value)
+                if (turn.assistant.enableMemory) {
+                    checkWorkspace(session, pinned)
+                    memoryConsolidationScheduler.onTurnFinished(session.state.value)
+                }
             }
             return TurnResult.Finished(reason)
         } catch (e: CancellationException) {
@@ -2420,6 +2454,7 @@ class ChatService(
             if (!force && !settings.enableAutoTitle) return@withLoadedSession
 
             runCatching {
+                checkWorkspace(session)
                 val title = metaGenerator.generateTitle(settings, conversation)
                 // 只写标题这一列：这时可能已经在生成下一轮，不能把还没生成完的内容一起落库。
                 // 生成期间会话被删除的话不写入
@@ -2451,6 +2486,7 @@ class ChatService(
                 // 上一轮的建议在这一轮开始时已经清掉了
                 ensureInitialized(session)
                 val incarnation = session.incarnation
+                checkWorkspace(session)
                 val suggestions = metaGenerator.generateSuggestions(settings, session.state.value)
                     ?: return@runCatching
 
@@ -2672,6 +2708,7 @@ class ChatService(
             checkpointMessage?.let { add(it) }
             addAll(conversation.currentMessages.subList(checkpointIndex + 1, endIndex))
         }
+        checkWorkspace(session)
         val summary = requestFactory.generateCompressionSummary(
             turn = turn,
             messages = summaryMessages,
@@ -3323,6 +3360,36 @@ class ChatService(
     }
 
     // Trusted native entry only. Never registered with tools, Binder or event handlers.
+    private class WorkspaceHold : CancellationException("等待工作区，未完成")
+
+    private suspend fun nativeRun(id: Uuid): StudioRun? = withContext(Dispatchers.IO) {
+        AlbpInbox.localRun(context, java.util.UUID.fromString(id.toString()))
+    }
+
+    // Pin the task and run for the whole turn. Stop/replacement cannot turn a failed
+    // lookup into permission to send the next request. No IPC or polling for status.
+    private suspend fun workspaceWaiting(id: Uuid, pinned: StudioRun? = null): Boolean {
+        currentCoroutineContext().ensureActive()
+        val live = nativeRun(id)
+        if (pinned != null && (live == null || live.copy(phase = pinned.phase) != pinned))
+            throw CancellationException("原生任务已停止或变化")
+        if (live == null) return false
+        if (live.phase != LocalPhase.WAITING_WORKSPACE) {
+            if (pinned != null && live.phase != pinned.phase) throw CancellationException("任务阶段已变化")
+            return false
+        }
+        val verified = withStudioScope(id) { scope, _ ->
+            scope == live.scope && taskLedger.boundTask(scope.owner.conversation) == live
+        }
+        currentCoroutineContext().ensureActive()
+        if (verified != true) throw CancellationException("原生任务身份已变化")
+        return true
+    }
+
+    private suspend fun checkWorkspace(session: ConversationSession, pinned: StudioRun? = null) {
+        if (workspaceWaiting(session.id, pinned)) throw WorkspaceHold()
+    }
+
     private val taskLedger by lazy { AlbpInbox.shared(context) }
     private val taskLock = kotlinx.coroutines.sync.Mutex()
     private val stopEpoch = java.util.concurrent.atomic.AtomicLong()
@@ -3344,6 +3411,7 @@ class ChatService(
 
     private suspend fun taskTransition(id: Uuid, expected: StudioRun?, source: RecoverySource?): StudioRun? =
         withStudioScope(id) { scope, _ ->
+            if (sessionManager.get(id)?.hasGenerationWork == true) return@withStudioScope null
             if (expected == null) taskLedger.register(scope)
             else taskLedger.recover(expected, scope, requireNotNull(source))
         }

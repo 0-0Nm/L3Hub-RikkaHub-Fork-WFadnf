@@ -2,6 +2,8 @@ package me.rerere.ai.agent
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.FlowCollector
@@ -58,9 +60,30 @@ internal class AgentLoop(
         }
     }
 
+    private class WorkspaceBoundary : CancellationException()
+
+    private suspend fun checkpoint() {
+        currentCoroutineContext().ensureActive()
+        val waiting = request.workspaceWaiting?.invoke() == true
+        currentCoroutineContext().ensureActive()
+        if (waiting) throw WorkspaceBoundary()
+    }
+
     suspend fun run() {
+        try {
+            drive()
+        } catch (_: WorkspaceBoundary) {
+            currentCoroutineContext().ensureActive()
+            // No synthetic MessageUpdated when the first request was blocked.
+            val snapshot = message ?: UIMessage(role = MessageRole.ASSISTANT, parts = emptyList())
+            events.emit(AgentEvent.Finished(snapshot, AgentFinishReason.WaitingForWorkspace))
+        }
+    }
+
+    private suspend fun drive() {
         var steps = 0
         while (true) {
+            checkpoint()
             val current = message
             var toolsExecuted = false
             if (current != null && current.getTools().any { !it.isExecuted }) {
@@ -71,6 +94,7 @@ internal class AgentLoop(
                 val pending = requestApprovals(current)
                 if (pending.isNotEmpty()) return finish(AgentFinishReason.AwaitingApproval(pending))
                 executeTools()
+                checkpoint()
                 if (reviewBlocked.get()) throw ToolReviewRequired()
                 toolsExecuted = true
             } else if (current != null && steps > 0) {
@@ -79,6 +103,7 @@ internal class AgentLoop(
             if (steps == request.maxSteps) return finish(AgentFinishReason.StepLimitReached)
             // 只在刚执行完工具时问：接着一条已经执行完的消息继续时不问，否则暂停之后再运行又会立刻暂停
             if (toolsExecuted && hooks.shouldPause(checkNotNull(message))) return finish(AgentFinishReason.Paused)
+            checkpoint()
             generateStep()
             steps++
         }
@@ -147,12 +172,13 @@ internal class AgentLoop(
         val stepStart = base.copy(usage = null, generationTimeMs = null)
         var outputReported = false
         return try {
-            withRetry(request.retry, onRetry = { events.emit(AgentEvent.Retrying(it)) }) {
+            withRetry(request.retry, onRetry = { checkpoint(); events.emit(AgentEvent.Retrying(it)) }) {
                 // 每次重试都从本步开始时的消息重新合并，不会把重试的响应接在已经展示的半截回复后面；
                 // 各次尝试共用同一个消息 id，调用方直接覆盖即可。
                 val handler = StreamChunkHandler(params.model)
                 var attempt = stepStart
                 var firstChunk: TimeMark? = null
+                checkpoint()
                 request.provider.streamText(request.providerSetting, messages, params).collect { chunk ->
                     try {
                         val mark = firstChunk ?: TimeSource.Monotonic.markNow().also { firstChunk = it }
@@ -186,8 +212,9 @@ internal class AgentLoop(
     ): UIMessage {
         // 非流式拿不到首 token 时间，只能统计最后一次尝试的整个请求耗时
         var requestMark = TimeSource.Monotonic.markNow()
-        val result = withRetry(request.retry, onRetry = { events.emit(AgentEvent.Retrying(it)) }) {
+        val result = withRetry(request.retry, onRetry = { checkpoint(); events.emit(AgentEvent.Retrying(it)) }) {
             requestMark = TimeSource.Monotonic.markNow()
+            checkpoint()
             request.provider.generateText(request.providerSetting, messages, params)
         }
         val requestTime = requestMark.elapsedNow()
@@ -211,7 +238,9 @@ internal class AgentLoop(
         val tools = checkNotNull(message).getTools().filter { !it.isExecuted }
         var index = 0
         while (index < tools.size) {
-            if (canRunInParallel(tools[index])) {
+            checkpoint()
+            // A gated task cannot pre-start siblings, even for read-only definitions.
+            if (request.workspaceWaiting == null && canRunInParallel(tools[index])) {
                 var end = index + 1
                 while (end < tools.size && canRunInParallel(tools[end])) end++
                 executeParallel(tools.subList(index, end))
@@ -297,6 +326,7 @@ internal class AgentLoop(
                     return requireReview("缺少用户许可")
                 admit(current, tool)?.let { return requireReview(it) }
             }
+            checkpoint()
             return definition.execute(args).ifEmpty { listOf(UIMessagePart.Text(EMPTY_TOOL_OUTPUT)) }
         } catch (_: ToolReviewRequired) {
             return requireReview("工具授权失效")
@@ -322,6 +352,7 @@ internal class AgentLoop(
     }
 
     private suspend fun finish(reason: AgentFinishReason) {
+        checkpoint()
         events.emit(AgentEvent.Finished(checkNotNull(message), reason))
     }
 }

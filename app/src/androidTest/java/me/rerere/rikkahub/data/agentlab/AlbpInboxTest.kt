@@ -187,6 +187,20 @@ class AlbpInboxTest {
                 assertEquals(case, expected, calls)
                 assertEquals(row, inbox.review().first.single())
             }
+            mode = "task"
+            LocalReview.verify(inbox, target, lease, park = true) { true }
+            assertEquals(run, inbox.boundTask(owner.conversation))
+            mode = "ok"
+            LocalReview.verify(inbox, target, lease, park = true) { true }
+            val waiting = run.copy(phase = LocalPhase.WAITING_WORKSPACE)
+            assertEquals(waiting, inbox.boundTask(owner.conversation))
+            reopen()
+            assertEquals(waiting, inbox.boundTask(owner.conversation))
+            assertNull(inbox.recover(waiting, scope, RecoverySource.AUTOMATIC))
+            inbox.stopTree(owner.conversation)
+            assertNull(inbox.boundTask(owner.conversation))
+            LocalReview.verify(inbox, target, lease, park = true) { true }
+            assertEquals(LocalPhase.CANCELLED, inbox.lookup(run.attempt.task)?.phase)
         }
     }
 

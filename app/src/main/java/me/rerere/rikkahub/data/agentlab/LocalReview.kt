@@ -60,11 +60,16 @@ internal object LocalReview {
                                 commit(ledger, selected, lease, choice.offer, choice.approve, ::fresh)
                             } else {
                                 val status = verify(ledger, selected, lease?.takeIf { it.online() },
-                                    onOffer = { offer = it }, fresh = ::fresh)
+                                    park = true, onOffer = { offer = it }, fresh = ::fresh)
                                 status
                             }
                             val latest = read()
-                            if (latest.targets.getOrNull(index) == selected && onlineLease() === lease)
+                            val updated = latest.targets.getOrNull(index)
+                            if (choice == null && selected.row.run?.phase == LocalPhase.CREATED &&
+                                updated == selected.copy(row = selected.row.copy(
+                                    run = selected.row.run.copy(phase = LocalPhase.WAITING_WORKSPACE))) &&
+                                onlineLease() === lease) show(latest, "等待工作区 · 已停止续写，请重新核对")
+                            else if (updated == selected && onlineLease() === lease)
                                 show(latest, "第 ${index + 1} 条 · $result", offer, index)
                             else show(latest, "记录有变，结果未知，仅核对，不重发")
                         }
@@ -168,6 +173,12 @@ internal object LocalReview {
         put("task_generation", run.taskGeneration); put("policy_generation", run.policyGeneration)
     }
 
+    sealed interface VerifiedWait {
+        val target: Target
+        val until: Long
+    }
+    private class CheckedWait(override val target: Target, override val until: Long) : VerifiedWait
+
     class Offer internal constructor(val target: Target, val lease: AlbpClient.ReviewLease,
                                      val record: JsonObject, val context: JsonObject, val until: Long) {
         private val deadline = android.os.SystemClock.elapsedRealtime() + 60000L
@@ -202,13 +213,13 @@ internal object LocalReview {
         }
     }
 
-    // Snapshot only: no claim, consume, journal transition or recovery. No lock spans IPC.
+    // Only explicit native inspection may park. Reverification for a decision is read-only.
     suspend fun verify(ledger: AlbpInbox, target: Target, lease: AlbpClient.VerifiedLease?,
-                       onOffer: ((Offer) -> Unit)? = null, fresh: suspend () -> Boolean): String {
+                       park: Boolean = false, onOffer: ((Offer) -> Unit)? = null, fresh: suspend () -> Boolean): String {
         val (row, live, route) = target
         val run = row.run ?: return "无原生所有者，未发送"
         if (row.stale || row.stopped || run.scope != live || route == null || route.peer != run.scope.owner.peer ||
-            run.phase !in setOf(LocalPhase.CREATED, LocalPhase.INTERRUPTED)) return "配对或任务身份不可用，未发送"
+            run.phase !in setOf(LocalPhase.CREATED, LocalPhase.INTERRUPTED, LocalPhase.WAITING_WORKSPACE)) return "配对或任务身份不可用，未发送"
         val request = row.kind == "WORKSPACE_REQUESTED"
         if (row.kind == "OP" && row.state == "PREPARED") return "尚未领取，未发送"
         if (request) {
@@ -255,8 +266,18 @@ internal object LocalReview {
         val state = record.text("state")
         if (state in setOf("PENDING", "APPROVED", "PROVISIONING", "PROVISIONING_FAILED") &&
             JsonPrimitive(id) !in detail.getValue("request_ids").jsonArray) return UNKNOWN
+        // A phase change invalidates the target and any old offer. A fresh click is
+        // required for a decision. Neither approval nor a later status clears the latch.
+        if (park && run.phase == LocalPhase.CREATED && lease is AlbpClient.ReviewLease &&
+            state in setOf("PENDING", "PROVISIONING") && row.state == "PENDING" &&
+            detail.getValue("request_ids").jsonArray.count { it == JsonPrimitive(id) } == 1 &&
+            (state != "PENDING" || ("decision_id" !in record && "grant_id" !in record)) &&
+            lease.permits(run, record) && validNow() && !elapsed()) {
+            if (!ledger.parkWorkspace(CheckedWait(target, record.number("expires_at")))) return UNKNOWN
+            return "对端已核实 · 等待工作区，请重新核对后操作"
+        }
         if (onOffer != null && lease is AlbpClient.ReviewLease && state == "PENDING" &&
-            run.phase == LocalPhase.CREATED && row.state == "PENDING" &&
+            run.phase in setOf(LocalPhase.CREATED, LocalPhase.WAITING_WORKSPACE) && row.state == "PENDING" &&
             detail.getValue("request_ids").jsonArray.count { it == JsonPrimitive(id) } == 1 &&
             "decision_id" !in record && "grant_id" !in record && ledger.canDecide(run, row, route)) {
             val intent = record.obj("intent")
@@ -302,6 +323,7 @@ internal object LocalReview {
         }
         val status = when {
             row.expires != null && row.expires <= now -> "已过期"
+            run.phase == LocalPhase.WAITING_WORKSPACE -> "等待工作区 · 不自动续写"
             run.phase == LocalPhase.PAUSED -> "已暂停 · 待核对"
             row.state == "PREPARED" -> "已准备，尚未领取"
             row.state == "CLAIMED" -> "已领取 · 待核对"

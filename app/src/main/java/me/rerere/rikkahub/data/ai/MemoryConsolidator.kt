@@ -74,11 +74,17 @@ class MemoryConsolidator(
     private val memoryRepository: MemoryRepository,
     private val conversationRepo: ConversationRepository,
     private val consolidationDao: MemoryConsolidationDAO,
+    private val context: android.content.Context,
     private val settingsStore: SettingsStore,
 ) : MemoryConsolidationWorker {
 
+    private fun waiting(id: Uuid): Boolean =
+        me.rerere.rikkahub.data.agentlab.AlbpInbox.localRun(context, java.util.UUID.fromString(id.toString()))
+            ?.phase == me.rerere.rikkahub.data.agentlab.LocalPhase.WAITING_WORKSPACE
+
     override suspend fun pendingOf(conversation: Conversation): PendingMemoryConversation? =
         withContext(Dispatchers.IO) {
+            if (waiting(conversation.id)) return@withContext null
             val assistant = settingsStore.awaitLoaded().getAssistantById(conversation.assistantId)
                 ?.takeIf { it.enableMemory } ?: return@withContext null
             val pending = loadPendingTurns(conversation)
@@ -158,6 +164,7 @@ class MemoryConsolidator(
         val assistantIds = assistants.map { it.id }.toSet()
 
         val batches = conversationIds
+            .filterNot(::waiting)
             .mapNotNull { conversationRepo.getConversationById(it) }
             .filter { it.assistantId in assistantIds }
             .sortedByDescending { it.updateAt }
@@ -211,9 +218,11 @@ class MemoryConsolidator(
                 stream = false,
                 maxSteps = MAX_STEPS,
                 retry = settings.retryPolicy(),
+                workspaceWaiting = { batches.any { waiting(it.conversation.id) } },
             ),
             hooks = hooks,
         ).filterIsInstance<AgentEvent.Finished>().single()
+        if (finished.reason == AgentFinishReason.WaitingForWorkspace) return null
         if (finished.reason == AgentFinishReason.StepLimitReached) {
             Logging.log(TAG, "consolidate $memoryId: stopped after $MAX_STEPS steps")
         }

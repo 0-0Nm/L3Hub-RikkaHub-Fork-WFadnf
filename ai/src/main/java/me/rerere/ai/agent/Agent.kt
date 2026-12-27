@@ -31,6 +31,8 @@ data class AgentRequest(
     /** 最多请求模型的次数 */
     val maxSteps: Int = 256,
     val retry: RetryPolicy = RetryPolicy.NONE,
+    // Native latch only. Never derived from generated text, arguments or tool output.
+    val workspaceWaiting: (suspend () -> Boolean)? = null,
     // Studio binds approvals to a live turn, never just the serialized Approved flag.
     val admitCall: (suspend (UIMessage, UIMessagePart.Tool) -> String?)? = null,
 )
@@ -99,6 +101,9 @@ sealed interface AgentEvent {
 sealed interface AgentFinishReason {
     /** 模型最后一步没有再调用工具 */
     data object Completed : AgentFinishReason
+
+    /** Terminal for this invocation. Not a compression checkpoint or a tool approval. */
+    data object WaitingForWorkspace : AgentFinishReason
 
     /** 有工具在等待用户审批；写入审批结果后，用这条消息再运行一次即可继续 */
     data class AwaitingApproval(val toolCallIds: Set<String>) : AgentFinishReason

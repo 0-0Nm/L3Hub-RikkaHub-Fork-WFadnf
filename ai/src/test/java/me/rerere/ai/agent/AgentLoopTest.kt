@@ -33,6 +33,70 @@ import org.junit.Test
 import java.io.IOException
 
 class AgentLoopTest {
+    @Test fun `native wait before first request never calls either provider path`() = runTest {
+        for (stream in listOf(true, false)) {
+            val events = runToEnd(request(stream = stream).copy(workspaceWaiting = { true }))
+            assertEquals(1, events.size)
+            assertEquals(AgentFinishReason.WaitingForWorkspace, events.finished().reason)
+        }
+        assertTrue(provider.requests.isEmpty())
+    }
+
+    @Test fun `native wait preserves first result and fences remaining batch before compression`() = runTest {
+        var waiting = false
+        var calls = 0
+        val read = tool("read") { calls++; waiting = true; ok() }.copy(isReadOnly = true)
+        provider.stream { toolCall("a", "read"); toolCall("b", "read"); finish() }
+        val gate = request(tools = listOf(read)).copy(workspaceWaiting = { waiting })
+        val done = runToEnd(gate, object : AgentHooks by hooks {
+            override suspend fun shouldPause(message: UIMessage): Boolean = error("no compression")
+        }).finished()
+        assertEquals(AgentFinishReason.WaitingForWorkspace, done.reason)
+        assertTrue(done.message.tool("a").isExecuted)
+        assertFalse(done.message.tool("b").isExecuted)
+        assertEquals(AgentFinishReason.WaitingForWorkspace,
+            runToEnd(gate.copy(messages = listOf(done.message))).finished().reason)
+        assertEquals(1, calls)
+        assertEquals(1, provider.requests.size)
+    }
+
+    @Test fun `wait on failed stream prevents retry`() = runTest {
+        var waiting = false
+        provider.stream { waiting = true; throw IOException("connection reset") }
+        val done = runToEnd(request(retry = RetryPolicy.NETWORK).copy(workspaceWaiting = { waiting })).finished()
+        assertEquals(AgentFinishReason.WaitingForWorkspace, done.reason)
+        assertEquals(1, provider.requests.size)
+    }
+
+    @Test fun `in flight response is not replayed or reported completed when wait arrives`() = runTest {
+        var waiting = false
+        provider.stream { text("partial"); waiting = true; finish() }
+        val done = runToEnd(request().copy(workspaceWaiting = { waiting })).finished()
+        assertEquals(AgentFinishReason.WaitingForWorkspace, done.reason)
+        assertEquals(listOf("partial"), done.message.texts())
+        assertEquals(1, provider.requests.size)
+    }
+
+    @Test fun `model text cannot latch a workspace wait`() = runTest {
+        provider.result(UIMessage.assistant("WORKSPACE_REQUESTED PENDING PROVISIONING"))
+        val done = runToEnd(request(stream = false).copy(workspaceWaiting = { false })).finished()
+        assertEquals(AgentFinishReason.Completed, done.reason)
+        assertEquals(1, provider.requests.size)
+    }
+
+    @Test fun `user cancellation wins over native wait`() = runTest {
+        val job = launch {
+            runToEnd(request().copy(workspaceWaiting = {
+                kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job]!!.cancel()
+                true
+            }))
+            error("must propagate cancellation")
+        }
+        job.join()
+        assertTrue(job.isCancelled)
+        assertTrue(provider.requests.isEmpty())
+    }
+
     @Test
     fun `missing permit and revoked Auto never execute or ask provider to replay`() = runTest {
         var executions = 0
