@@ -138,8 +138,15 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
                 Column(Modifier.heightIn(max = 380.dp).verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(review.summary)
-                    Text("按本机未决记录计数，含历史留痕；同一事项可能有多条。仅为扫描时快照。未接通外部收发、审批、结果核对或恢复执行。")
-                    review.lines.forEachIndexed { index, line -> Text("${index + 1}. $line") }
+                    Text("本机记录可能重复。仅手动核对单条快照，不审批、不恢复、不重试。当前无双向认证租约，不会向对端发送。")
+                    review.result?.let { Text(it) }
+                    val displayed = review
+                    displayed.lines.forEachIndexed { index, line ->
+                        Text("${index + 1}. 本机 · $line")
+                        TextButton(onClick = { if (!inspection) LocalReview.checkPeer(displayed, index) }) {
+                            Text("只读核对第 ${index + 1} 条")
+                        }
+                    }
                 }
             },
             confirmButton = { TextButton(onClick = { if (!inspection) LocalReview.refresh() }) { Text("刷新") } },

@@ -48,9 +48,90 @@ class AlbpInboxTest {
         assertTrue(LocalReview.describe(request.copy(expires = 2), scope, route, 2).contains("过期"))
         assertFalse(LocalReview.describe(rows.last(), scope, route, 2).contains(op.id))
         reopen()
-        assertTrue(inbox.review().first.any { LocalReview.describe(it, scope, route, 2).contains("结果未知") })
+        val reopened = inbox.review().first.single { it.kind == "OP" }
+        assertEquals(op.id, reopened.key)
+        assertEquals("UNKNOWN", reopened.state)
+        assertTrue(LocalReview.describe(reopened, scope, route, 2).contains("结果未知"))
+        assertNull(inbox.takeOnce(requireNotNull(reopened.run), op.revision))
         inbox.stopTree(owner.conversation)
         assertTrue(inbox.review().first.all { LocalReview.describe(it, null, null, 2).contains("已停止") })
+    }
+
+    @Test fun manualRequestChecksOnlySelfAndNeverConsumes() {
+        val run = inbox.register(scope)
+        val route = PairRoute(owner.peer, id(), id())
+        val requestId = id()
+        val hint = OperationHint(route.studio, route.pairing, id(), 1, null, null, null, requestId)
+        val event = first.copy(attempt = run.attempt, signal = Signal.WORKSPACE_REQUESTED, hint = hint)
+        assertTrue(inbox.receive(owner, event) is Receipt.Ack)
+        val row = inbox.review().first.single()
+        val target = LocalReview.Target(row, scope, route)
+        val calls = mutableListOf<String>()
+        var mode = "ok"
+        fun ctx(gen: Int) = buildJsonObject { put("context_id", "ctx"); put("context_generation", gen) }
+        val bridge = object : lab.agent.bridge.v1.IAlbpBridge {
+            override fun asBinder(): android.os.IBinder = error("local only")
+            override fun exchange(request: ByteArray): ByteArray {
+                val q = AlbpWire.request(request)
+                val method = q.text("method")
+                calls.add(method)
+                check("operation_id" !in q)
+                if (mode == "lost") return byteArrayOf()
+                return AlbpWire.encodeResponse(q, buildJsonObject {
+                    put("protocol_version", "ALBP/1"); put("profile", AlbpSchema.PROFILE)
+                    put("rpc_id", q.text("rpc_id")); put("ok", true)
+                    putJsonObject("result") {
+                        if (method == "request.status") {
+                            put("request_id", requestId); put("request_version", 1)
+                            put("requester", ctx(1)); put("beneficiary", ctx(if (mode == "other") 2 else 1))
+                            if (mode == "moved") put("effective_beneficiary", ctx(2))
+                            put("state", "PENDING"); put("expires_at", if (mode == "expired") 1L else 9007199254740991L)
+                            putJsonObject("intent") {
+                                put("workspace_type", "TEXT"); put("reason", "private")
+                                putJsonArray("requested_capabilities") { add("source.read") }
+                                putJsonArray("requested_operations") { add("lab_read") }
+                                put("duration_ms", 1000); put("allow_rebind", false)
+                            }
+                        } else {
+                            check(method == "context.status")
+                            put("ctx", ctx(if (mode == "generation") 2 else 1)); put("state", "REGISTERED")
+                            putJsonArray("grant_ids") {}
+                            putJsonArray("request_ids") { if (mode != "missing") add(requestId) }
+                            putJsonObject("identity") {
+                                put("assistant_id", owner.agent.toString()); put("principal_type", "WORKER")
+                                put("conversation_id", if (mode == "chat") id() else owner.conversation.toString())
+                                put("parent_conversation_id", scope.parent.toString())
+                                put("task_id", if (mode == "task") id() else run.attempt.task)
+                                put("run_id", run.attempt.run); put("task_generation", 1); put("policy_generation", 1)
+                            }
+                        }
+                    }
+                })
+            }
+        }
+        val lease = object : AlbpClient.VerifiedLease {
+            override val profile = AlbpSchema.PROFILE
+            override val studio = route.studio
+            override val lab = route.peer.instance
+            override val generation = route.peer.generation
+            override val pairing = route.pairing
+            override fun authorizedBridge(method: String, params: JsonObject, operation: String?) = bridge
+        }
+        kotlinx.coroutines.runBlocking {
+            assertTrue(LocalReview.verify(inbox, target.copy(row = row.copy(expires = 1L)), lease) { true }.contains("过期"))
+            assertTrue(calls.isEmpty())
+            for (case in listOf("lost", "expired", "other", "moved", "chat", "task", "generation", "missing", "ok")) {
+                mode = case
+                calls.clear()
+                val result = LocalReview.verify(inbox, target, lease) { true }
+                assertEquals(case, case == "ok", result.contains("对端已核实"))
+                assertFalse(result.contains("private"))
+                val expected = if (case in setOf("lost", "expired", "other", "moved")) listOf("request.status")
+                    else listOf("request.status", "context.status")
+                assertEquals(case, expected, calls)
+                assertEquals(row, inbox.review().first.single())
+            }
+        }
     }
 
     @Test fun restartAndConcurrentRecoveryHaveOneWinnerThenParentStopWins() {
@@ -155,6 +236,21 @@ class AlbpInboxTest {
             override val generation = route.peer.generation
             override val pairing = route.pairing
             override fun authorizedBridge(method: String, params: JsonObject, operation: String?) = bridge
+        }
+        val target = LocalReview.Target(inbox.review().first.single(), scope, route)
+        kotlinx.coroutines.runBlocking {
+            assertTrue(LocalReview.verify(inbox, target, null) { true }.contains("租约"))
+            assertTrue(LocalReview.verify(inbox, target, lease) { false }.contains("未发送"))
+            assertTrue(methods.isEmpty())
+            assertTrue(LocalReview.verify(inbox, target, lease) { true }.contains("结果未知"))
+            assertEquals(listOf("operation.status", "receipt.get"), methods)
+            methods.clear()
+            wrong = false
+            assertTrue(LocalReview.verify(inbox, target, lease) { true }.contains("已核实"))
+            assertEquals(listOf("operation.status", "receipt.get"), methods)
+            methods.clear()
+            wrong = true
+            assertNull(inbox.operations(old).single().receipt)
         }
         assertNull(inbox.reconcile(old, op.id, route.copy(pairing = id()), lease))
         assertEquals("r1", inbox.reconcile(old, op.id, route, lease)?.receipt)

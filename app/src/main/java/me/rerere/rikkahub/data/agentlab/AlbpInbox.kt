@@ -499,6 +499,7 @@ internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpe
     data class Evidence(
         val run: StudioRun?, val stopped: Boolean, val stale: Boolean,
         val kind: String, val state: String, val target: String?, val pairing: String?, val expires: Long?,
+        val key: String, val request: String?, val receipt: String?,
     )
 
     // Independent budgets prevent a large event backlog from hiding journal blockers.
@@ -513,23 +514,24 @@ internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpe
                 while (c.moveToNext()) {
                     if (++count > limit) { more = true; break }
                     val run = snapshot(c.getString(0))
-                    val stale = c.getString(1) != c.getString(10) || c.getLong(11) != c.getLong(12) ||
-                        (!c.isNull(7) && (c.getString(7) != c.getString(13) || c.getLong(8) != c.getLong(12)))
-                    result += Evidence(run, c.getInt(9) != 0, stale, c.getString(2), c.getString(3),
-                        c.getString(4), c.getString(5), if (c.isNull(6)) null else c.getLong(6))
+                    val stale = c.getString(1) != c.getString(13) || c.getLong(14) != c.getLong(15) ||
+                        (!c.isNull(7) && (c.getString(7) != c.getString(16) || c.getLong(8) != c.getLong(15)))
+                    result += Evidence(run, c.getInt(12) != 0, stale, c.getString(2), c.getString(3),
+                        c.getString(4), c.getString(5), if (c.isNull(6)) null else c.getLong(6),
+                        c.getString(9), c.getString(10), c.getString(11))
                 }
             }
         }
         collect("""SELECT e.task AS task,e.run,e.signal,
             CASE WHEN h.state IS NULL THEN 'LEGACY'
                  WHEN h.state='PENDING' AND e.seq>coalesce(m.frontier,0) THEN 'HELD' ELSE h.state END,
-            h.target,h.pairing,h.expires,e.source,e.gen FROM events e LEFT JOIN hints h USING(eid)
+            h.target,h.pairing,h.expires,e.source,e.gen,e.eid,h.request_id,h.receipt FROM events e LEFT JOIN hints h USING(eid)
             LEFT JOIN marks m ON m.source=e.source AND m.gen=e.gen AND m.stream=e.stream
             WHERE h.state IS NULL OR h.state!='CONSUMED' ORDER BY e.rowid DESC LIMIT ${limit + 1}""")
-        collect("""SELECT r.task AS task,o.run,'OP',o.phase,NULL,NULL,NULL,NULL,NULL
+        collect("""SELECT r.task AS task,o.run,'OP',o.phase,NULL,NULL,NULL,NULL,NULL,o.operation,o.request_id,o.receipt
             FROM operations o JOIN runs r USING(run) WHERE o.phase NOT IN ('COMMITTED','FAILED')
             ORDER BY o.rowid DESC LIMIT ${limit + 1}""")
-        collect("""SELECT r.task AS task,u.run,'OLD','UNKNOWN',NULL,NULL,NULL,NULL,NULL
+        collect("""SELECT r.task AS task,u.run,'OLD','UNKNOWN',NULL,NULL,NULL,NULL,NULL,u.operation,NULL,NULL
             FROM unresolved u JOIN runs r USING(run) ORDER BY u.rowid DESC LIMIT ${limit + 1}""")
         result.toList() to more
     }
