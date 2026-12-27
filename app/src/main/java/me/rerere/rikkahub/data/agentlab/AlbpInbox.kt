@@ -18,6 +18,14 @@ internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpe
     File(context.noBackupFilesDir, "albp-${databaseId ?: "studio"}.db").absolutePath,
     null, 5,
 ) {
+    companion object {
+        private var ledger: AlbpInbox? = null
+
+        // onOpen fences the previous process. Never open a second helper for inspection.
+        @Synchronized fun shared(context: Context): AlbpInbox =
+            ledger ?: AlbpInbox(context.applicationContext).also { ledger = it }
+    }
+
     override fun onConfigure(db: SQLiteDatabase) {
         db.setForeignKeyConstraintsEnabled(true)
         db.execSQL("PRAGMA synchronous=FULL")
@@ -485,6 +493,45 @@ internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpe
             ORDER BY e.source,e.gen,e.stream,e.seq""").use { c ->
             buildList { while (c.moveToNext()) add(readItem(c)) }
         }
+    }
+
+    // Internal only: never send identifiers or ownership data to Compose.
+    data class Evidence(
+        val run: StudioRun?, val stopped: Boolean, val stale: Boolean,
+        val kind: String, val state: String, val target: String?, val pairing: String?, val expires: Long?,
+    )
+
+    // Independent budgets prevent a large event backlog from hiding journal blockers.
+    fun review(limit: Int = 24): Pair<List<Evidence>, Boolean> = committed {
+        require(limit in 1..64)
+        val result = mutableListOf<Evidence>()
+        var more = false
+        fun collect(source: String) {
+            rows("""SELECT q.*,t.stopped,t.active_run,p.gen,t.gen,t.source FROM ($source) q
+                JOIN tasks t ON t.task=q.task JOIN peers p ON p.source=t.source LIMIT ${limit + 1}""").use { c ->
+                var count = 0
+                while (c.moveToNext()) {
+                    if (++count > limit) { more = true; break }
+                    val run = snapshot(c.getString(0))
+                    val stale = c.getString(1) != c.getString(10) || c.getLong(11) != c.getLong(12) ||
+                        (!c.isNull(7) && (c.getString(7) != c.getString(13) || c.getLong(8) != c.getLong(12)))
+                    result += Evidence(run, c.getInt(9) != 0, stale, c.getString(2), c.getString(3),
+                        c.getString(4), c.getString(5), if (c.isNull(6)) null else c.getLong(6))
+                }
+            }
+        }
+        collect("""SELECT e.task AS task,e.run,e.signal,
+            CASE WHEN h.state IS NULL THEN 'LEGACY'
+                 WHEN h.state='PENDING' AND e.seq>coalesce(m.frontier,0) THEN 'HELD' ELSE h.state END,
+            h.target,h.pairing,h.expires,e.source,e.gen FROM events e LEFT JOIN hints h USING(eid)
+            LEFT JOIN marks m ON m.source=e.source AND m.gen=e.gen AND m.stream=e.stream
+            WHERE h.state IS NULL OR h.state!='CONSUMED' ORDER BY e.rowid DESC LIMIT ${limit + 1}""")
+        collect("""SELECT r.task AS task,o.run,'OP',o.phase,NULL,NULL,NULL,NULL,NULL
+            FROM operations o JOIN runs r USING(run) WHERE o.phase NOT IN ('COMMITTED','FAILED')
+            ORDER BY o.rowid DESC LIMIT ${limit + 1}""")
+        collect("""SELECT r.task AS task,u.run,'OLD','UNKNOWN',NULL,NULL,NULL,NULL,NULL
+            FROM unresolved u JOIN runs r USING(run) ORDER BY u.rowid DESC LIMIT ${limit + 1}""")
+        result.toList() to more
     }
 
     fun claim(owner: Owner, id: String): InboxClaim? = committed {

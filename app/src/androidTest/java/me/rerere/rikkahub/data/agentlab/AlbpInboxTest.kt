@@ -27,6 +27,32 @@ class AlbpInboxTest {
 
     private val scope = StudioScope(owner, listOf(UUID.randomUUID()), id(), id())
 
+    @Test fun reviewIsBoundedRedactedAndDoesNotClaimOrInterrupt() {
+        assertTrue(inbox.review().first.isEmpty())
+        val run = inbox.register(scope)
+        val route = PairRoute(owner.peer, id(), id())
+        val op = inbox.prepareOperation(run, AlbpInbox.Revision(UUID.randomUUID(), AlbpInbox.Change.WRITE, "b".repeat(64)))
+        val hint = OperationHint(route.studio, route.pairing, id(), 1, null, null, null, id())
+        val event = first.copy(attempt = run.attempt, signal = Signal.WORKSPACE_REQUESTED, hint = hint)
+        inbox.receive(owner, event)
+        inbox.receive(owner, event.copy(eventId = id(), sequence = 3))
+        val (rows, more) = inbox.review(1)
+        assertTrue(more)
+        assertEquals(2, rows.size)
+        assertEquals(run, inbox.lookup(run.attempt.task))
+        assertEquals(op, inbox.operations(run).single())
+        val request = rows.first()
+        assertTrue(LocalReview.describe(request, scope, route, 2).contains("缺口"))
+        assertTrue(LocalReview.describe(request, scope, route.copy(pairing = id()), 2).contains("失效"))
+        assertTrue(LocalReview.describe(request, scope.copy(policy = id()), route, 2).contains("失效"))
+        assertTrue(LocalReview.describe(request.copy(expires = 2), scope, route, 2).contains("过期"))
+        assertFalse(LocalReview.describe(rows.last(), scope, route, 2).contains(op.id))
+        reopen()
+        assertTrue(inbox.review().first.any { LocalReview.describe(it, scope, route, 2).contains("结果未知") })
+        inbox.stopTree(owner.conversation)
+        assertTrue(inbox.review().first.all { LocalReview.describe(it, null, null, 2).contains("已停止") })
+    }
+
     @Test fun restartAndConcurrentRecoveryHaveOneWinnerThenParentStopWins() {
         val initial = inbox.register(scope)
         assertNull(inbox.lookup(attempt.task))

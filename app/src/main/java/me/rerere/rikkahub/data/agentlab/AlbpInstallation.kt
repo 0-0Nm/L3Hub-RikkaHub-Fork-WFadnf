@@ -16,6 +16,13 @@ internal object AlbpInstallation {
     private const val ALIAS = "albp.studio.p256.v1"
     fun instance(context: Context) = load(context.noBackupFilesDir, ALIAS)
 
+    fun existing(context: Context): Pair<String, String> {
+        val id = load(context.noBackupFilesDir, ALIAS, create = false)
+        val bytes = KeyStore.getInstance(STORE).apply { load(null) }.getCertificate(ALIAS).publicKey.encoded
+        valid(load(context.noBackupFilesDir, ALIAS, create = false) == id, "INSTANCE_CHANGED")
+        return id to Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
+    }
+
     fun pairingKey(context: Context, expected: String): String {
         check(instance(context) == expected)
         val store = KeyStore.getInstance(STORE).apply { load(null) }
@@ -49,12 +56,12 @@ internal object AlbpInstallation {
 
     // One writer across both threads and processes. Never adopt 429's unsigned ID.
     @Synchronized
-    internal fun load(dir: File, alias: String): String =
+    internal fun load(dir: File, alias: String, create: Boolean = true): String =
         RandomAccessFile(File(dir, "$alias.lock"), "rw").use { file ->
-            file.channel.lock().use { resolve(AtomicFile(File(dir, alias)), alias) }
+            file.channel.lock().use { resolve(AtomicFile(File(dir, alias)), alias, create) }
         }
 
-    private fun resolve(record: AtomicFile, alias: String): String {
+    private fun resolve(record: AtomicFile, alias: String, create: Boolean): String {
         val store = KeyStore.getInstance(STORE).apply { load(null) }
         val data = try {
             record.openRead().use { input ->
@@ -81,6 +88,7 @@ internal object AlbpInstallation {
             })
             return id
         }
+        valid(create, "INSTANCE_CHANGED")
         // Replace both halves together. Provider errors abort instead of falling back.
         val pair = KeyPairGenerator.getInstance(KeyProperties.KEY_ALGORITHM_EC, STORE).run {
             initialize(KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_SIGN or KeyProperties.PURPOSE_VERIFY)

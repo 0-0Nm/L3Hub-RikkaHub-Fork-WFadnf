@@ -3323,7 +3323,7 @@ class ChatService(
     }
 
     // Trusted native entry only. Never registered with tools, Binder or event handlers.
-    private val taskLedger by lazy { AlbpInbox(context) }
+    private val taskLedger by lazy { AlbpInbox.shared(context) }
     private val taskLock = kotlinx.coroutines.sync.Mutex()
     private val stopEpoch = java.util.concurrent.atomic.AtomicLong()
 

@@ -270,6 +270,13 @@ class RouteActivity : ComponentActivity() {
                 }
                 var locked by remember { mutableStateOf(appLockState.shouldLock()) }
                 val settings by settingsStore.settingsFlow.collectAsStateWithLifecycle()
+                if (!locked && !settings.init && !androidx.compose.ui.platform.LocalInspectionMode.current) {
+                    val appScope = koinInject<AppScope>()
+                    val chats = koinInject<me.rerere.rikkahub.data.repository.ConversationRepository>()
+                    LaunchedEffect(Unit) {
+                        me.rerere.rikkahub.data.agentlab.LocalReview.start(applicationContext, appScope, settingsStore, chats)
+                    }
+                }
                 val awaitingSettings = settings.init && !locked && appLockState.leftAt != 0L
 
                 // 显示模式：竖屏 / 横屏 / 自动 / 跟随系统。改动即时生效；

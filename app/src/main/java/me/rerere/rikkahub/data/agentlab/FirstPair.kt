@@ -198,7 +198,8 @@ internal class FirstPair(private val app: Context, private val approval: String?
     fun <T> withTaskPair(block: (Peer, String, PairRoute) -> T): T = locked(app.noBackupFilesDir) {
         record = readLocked()
         PairProof.active(record)
-        val transcript = pinned()
+        val (instance, key) = AlbpInstallation.existing(app)
+        val transcript = PairProof.pinned(record, instance, key)
         val parts = transcript.split('\n')
         val peer = Peer(parts[4], parts[2].toLong())
         block(peer, PairProof.digest(transcript), PairRoute(peer, parts[3], parts[1]))

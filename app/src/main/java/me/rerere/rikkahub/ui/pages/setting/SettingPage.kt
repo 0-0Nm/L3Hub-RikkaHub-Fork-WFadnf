@@ -49,6 +49,10 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.launch
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import me.rerere.rikkahub.data.agentlab.LocalReview
 import me.rerere.rikkahub.data.agentlab.AlbpProbe
 import me.rerere.rikkahub.data.agentlab.FirstPair
 import me.rerere.hugeicons.HugeIcons
@@ -123,6 +127,25 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
     val probeContext = LocalContext.current.applicationContext
+    val review by LocalReview.state.collectAsStateWithLifecycle()
+    var reviewing by remember { mutableStateOf(false) }
+    val inspection = androidx.compose.ui.platform.LocalInspectionMode.current
+    if (reviewing) {
+        AnimatedAlertDialog(
+            onDismissRequest = { reviewing = false },
+            title = { Text("AgentLab · 本机恢复记录") },
+            text = {
+                Column(Modifier.heightIn(max = 380.dp).verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(review.summary)
+                    Text("按本机未决记录计数，含历史留痕；同一事项可能有多条。仅为扫描时快照。未接通外部收发、审批、结果核对或恢复执行。")
+                    review.lines.forEachIndexed { index, line -> Text("${index + 1}. $line") }
+                }
+            },
+            confirmButton = { TextButton(onClick = { if (!inspection) LocalReview.refresh() }) { Text("刷新") } },
+            dismissButton = { TextButton(onClick = { reviewing = false }) { Text("关闭") } },
+        )
+    }
     var capabilityLabel by remember { mutableStateOf("仅检查已有配对，不授权、不发票、不启动模型") }
     var checkingLab by remember { mutableStateOf(false) }
     var labResult by remember { mutableStateOf("点击只读检查，不配对、不授权") }
@@ -439,6 +462,17 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
                         supportingContent = {
                             Text(if (checkingLab) "正在检查签名、服务与协议…" else labResult)
                         },
+                    )
+                    item(
+                        onClick = {
+                            if (!inspection) {
+                                LocalReview.refresh()
+                                reviewing = true
+                            }
+                        },
+                        leadingContent = { CardGroupIcon(HugeIcons.Link01, containerColor = containerColor, contentColor = contentColor) },
+                        headlineContent = { Text("AgentLab · 恢复待办（只读）") },
+                        supportingContent = { Text(review.summary) },
                     )
                     item(
                         onClick = { if (!checkingLab && !pairing) prompt = FirstPair.View("") },
