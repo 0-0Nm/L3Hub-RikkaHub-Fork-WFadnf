@@ -14,8 +14,11 @@ internal fun valid(condition: Boolean, code: String = "INVALID_ARGUMENT") {
 internal object AlbpJson {
     private const val MAX = 65536
 
-    fun read(bytes: ByteArray): JsonObject {
-        valid(bytes.size <= MAX, "PAYLOAD_TOO_LARGE")
+    fun read(bytes: ByteArray): JsonObject = parse(bytes, MAX)
+    fun mcp(bytes: ByteArray): JsonObject = parse(bytes, 512 * 1024)
+
+    private fun parse(bytes: ByteArray, ceiling: Int): JsonObject {
+        valid(bytes.size <= ceiling, "PAYLOAD_TOO_LARGE")
         val text = try {
             Charsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)).toString()
         } catch (_: CharacterCodingException) {

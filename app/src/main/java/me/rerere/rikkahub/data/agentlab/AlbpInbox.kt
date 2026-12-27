@@ -294,6 +294,14 @@ internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpe
         inventory(run)
     }
 
+    // Never exempt other pending work or a claim from a previous run.
+    fun mcpCurrent(run: StudioRun, claim: Operation?): Boolean = committed {
+        matches(run) && !pending(run.attempt.task, ownOp = claim?.id) &&
+            (claim == null || (claim.phase == Phase.UNKNOWN && claim.receipt == null &&
+                claim in inventory(run) && rows("SELECT 1 FROM operations WHERE run=? AND operation=?",
+                    run.attempt.run, claim.id).use { it.moveToFirst() }))
+    }
+
     fun prepareOperation(run: StudioRun, revision: Revision): Operation = committed {
         reserve(run, revision, null)
     }

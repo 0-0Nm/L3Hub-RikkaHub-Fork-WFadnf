@@ -41,6 +41,16 @@ internal object AlbpWire {
         "retry_after_ms?" to AlbpSchema.n, "current_revision?" to generation,
         "current_generation?" to generation, "message?" to string,
     )
+    fun checkedError(error: JsonObject): String {
+        errorShape(error)
+        val code = error.text("code")
+        valid(code.isNotBlank() && code != "TRANSPORT_UNKNOWN")
+        val expected = action(code)
+        if (code in actions) valid(error.text("action") == expected)
+        if ("retry_after_ms" in error) valid(error.text("action") == "WAIT" && error.number("retry_after_ms") in 100L..60000L)
+        return code
+    }
+
     fun request(bytes: ByteArray): JsonObject = AlbpJson.read(bytes).also { q ->
         requestShape(q)
         val initialHello = q.text("method") == "bridge.hello" && "pairing_id" !in q
@@ -65,12 +75,7 @@ internal object AlbpWire {
         valid(("result" in r) == ok && ("error" in r) != ok)
         if (!ok) {
             val error = r.obj("error")
-            errorShape(error)
-            val code = error.text("code")
-            valid(code.isNotBlank() && code != "TRANSPORT_UNKNOWN")
-            val expected = action(code)
-            if (code in actions) valid(error.text("action") == expected)
-            if ("retry_after_ms" in error) valid(error.text("action") == "WAIT" && error.number("retry_after_ms") in 100L..60000L)
+            val code = checkedError(error)
             if (code !in actions) return JsonObject(r + ("error" to JsonObject(
                 (error - "retry_after_ms") + ("action" to JsonPrimitive("STOP"))
             )))

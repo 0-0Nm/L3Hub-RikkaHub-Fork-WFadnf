@@ -80,7 +80,7 @@ internal object AlbpClient {
     }
 
     fun exchange(lease: VerifiedLease, method: String, params: JsonObject, operation: String? = null): Outcome {
-        if (operation != null) return Outcome.Rejected("UNSUPPORTED_CAPABILITY")
+        if (operation != null || method == "call.issue") return Outcome.Rejected("UNSUPPORTED_CAPABILITY")
         // A raw call cannot opt itself into E1 or bypass the trusted pull window.
         if (method == "bridge.health_page" || method == "events.pull") return Outcome.Rejected("UNSUPPORTED_CAPABILITY")
         return send(lease, method, params, operation)
@@ -132,7 +132,7 @@ internal object AlbpClient {
                      beforeExchange: () -> Boolean = { true }): Outcome {
         // Initial hello lives in AlbpProbe; the exchange path always needs a paired lease.
         if (lease.profile != AlbpSchema.PROFILE) return Outcome.Rejected("UNSUPPORTED_PROFILE")
-        // New pairing and ticket contracts are codec-only; no challenge or ticket lifecycle yet.
+        // Pairing and MCP ticket issuance are private to their respective state machines.
         if (method in setOf("pairing.begin", "pairing.confirm", "call.issue")) return Outcome.Rejected("UNSUPPORTED_CAPABILITY")
         if (lease.generation < 1) return Outcome.Rejected("PAIRING_REQUIRED")
         val bytes = try {
