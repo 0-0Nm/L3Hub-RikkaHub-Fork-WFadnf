@@ -49,6 +49,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.launch
+import me.rerere.rikkahub.data.agentlab.AlbpProbe
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.AiMagic
 import me.rerere.hugeicons.stroke.Alert01
@@ -120,6 +121,9 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
     val notificationPermission = rememberNotificationPermissionState()
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
+    val probeContext = LocalContext.current.applicationContext
+    var checkingLab by remember { mutableStateOf(false) }
+    var labResult by remember { mutableStateOf("点击只读检查，不配对、不授权") }
     var relayOptions by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(false) }
     if (relayOptions) me.rerere.rikkahub.ui.pages.chat.RelayOptions { relayOptions = false }
     val showProviderWarning = settings.isNotConfigured()
@@ -383,6 +387,25 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
                 CardGroup(
                     title = { Text(stringResource(sections[1].titleRes)) },
                 ) {
+                    item(
+                        onClick = {
+                            if (!checkingLab) {
+                                checkingLab = true
+                                scope.launch {
+                                    try {
+                                        labResult = AlbpProbe.check(probeContext).label
+                                    } finally {
+                                        checkingLab = false
+                                    }
+                                }
+                            }
+                        },
+                        leadingContent = { CardGroupIcon(HugeIcons.Link01, containerColor = containerColor, contentColor = contentColor) },
+                        headlineContent = { Text("AgentLab · 连接检查") },
+                        supportingContent = {
+                            Text(if (checkingLab) "正在检查签名、服务与协议…" else labResult)
+                        },
+                    )
                     item(
                         onClick = { relayOptions = true },
                         leadingContent = { CardGroupIcon(HugeIcons.Link01, containerColor = containerColor, contentColor = contentColor) },

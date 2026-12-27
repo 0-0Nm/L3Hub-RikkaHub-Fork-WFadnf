@@ -1,0 +1,179 @@
+package me.rerere.rikkahub.data.agentlab
+
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.content.ServiceConnection
+import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
+import android.os.Build
+import android.os.IBinder
+import android.os.UserHandle
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import lab.agent.bridge.v1.IAlbpBridge
+import java.security.MessageDigest
+import java.security.SecureRandom
+import java.util.Base64
+import java.util.UUID
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+
+// No pairing tuple, credential, reverse service or business lease. One initial hello only.
+internal object AlbpProbe {
+    private const val PIN = "3b2864442355767f3d1e99ee5bbfd7289ddc798b5660e92430ec2d22fa52c29c"
+    private const val LAB = AlbpClient.LAB_APPLICATION_ID
+    private val worker = Executors.newSingleThreadExecutor()
+    private val occupied = AtomicBoolean()
+
+    enum class Status(val label: String) {
+        ABSENT("未安装 AgentLab"),
+        UNAVAILABLE("未提供可绑定的 ALBP 服务"),
+        MISMATCH("身份不匹配，请核对安装来源和签名"),
+        INCOMPATIBLE("协议不兼容或响应无效，需 ALBP/1 · 1-draft2"),
+        CANDIDATE("单向 hello 通过，可配对但未信任。双向 hello 和能力清单未验证"),
+        DENIED("对端拒绝检查，未验证信任"),
+        LOST("连接中断，检查结果未知"),
+        TIMEOUT("检查超时，结果未知"),
+        BUSY("检查尚未返回，请稍后重试"),
+    }
+
+    internal fun matches(pkg: String, owners: List<String>?, signers: List<String>?) =
+        pkg == LAB && owners == listOf(LAB) && signers == listOf(PIN)
+
+    @Suppress("DEPRECATION")
+    private fun inspect(context: Context, component: ComponentName): Status? {
+        val pm = context.packageManager
+        val flags = if (Build.VERSION.SDK_INT >= 28) PackageManager.GET_SIGNING_CERTIFICATES
+            else PackageManager.GET_SIGNATURES
+        val pkg = try {
+            pm.getPackageInfo(LAB, flags)
+        } catch (_: PackageManager.NameNotFoundException) {
+            return Status.ABSENT
+        }
+        val app = pkg.applicationInfo ?: return Status.MISMATCH
+        val current = if (Build.VERSION.SDK_INT >= 28) pkg.signingInfo?.apkContentsSigners else pkg.signatures
+        val hashes = current?.map { signer ->
+            MessageDigest.getInstance("SHA-256").digest(signer.toByteArray()).joinToString("") { "%02x".format(it) }
+        }
+        if (pkg.sharedUserId != null || app.packageName != LAB ||
+            UserHandle.getUserHandleForUid(app.uid) != android.os.Process.myUserHandle() ||
+            !matches(pkg.packageName, pm.getPackagesForUid(app.uid)?.toList(), hashes)
+        ) return Status.MISMATCH
+        val info = pm.resolveService(Intent().setComponent(component), 0)?.serviceInfo ?: return Status.UNAVAILABLE
+        val serviceApp = info.applicationInfo ?: return Status.MISMATCH
+        if (info.packageName != LAB || info.name != AlbpClient.LAB_SERVICE || serviceApp.packageName != LAB ||
+            serviceApp.uid != app.uid || info.flags and ServiceInfo.FLAG_ISOLATED_PROCESS != 0
+        ) return Status.MISMATCH
+        return if (app.enabled && serviceApp.enabled && info.enabled && info.exported) null else Status.UNAVAILABLE
+    }
+
+    internal fun hello(instance: String, exchange: (ByteArray) -> ByteArray?): Status {
+        val challenge = ByteArray(32).also { SecureRandom().nextBytes(it) }
+        val request = buildJsonObject {
+            put("protocol_version", "ALBP/1")
+            put("profile", AlbpSchema.PROFILE)
+            put("rpc_id", UUID.randomUUID().toString())
+            put("method", "bridge.hello")
+            put("source", "STUDIO")
+            put("source_instance_id", instance)
+            put("params", buildJsonObject {
+                put("challenge", Base64.getUrlEncoder().withoutPadding().encodeToString(challenge))
+            })
+        }
+        val bytes = exchange(AlbpWire.encodeRequest(request)) ?: return Status.LOST
+        val reply = try {
+            AlbpWire.response(request, bytes)
+        } catch (_: IllegalArgumentException) {
+            return Status.INCOMPATIBLE
+        }
+        if ("error" in reply) return when (reply.obj("error").text("code")) {
+            "UNSUPPORTED_VERSION", "UNSUPPORTED_PROFILE", "UNKNOWN_METHOD", "UNSUPPORTED_CAPABILITY" -> Status.INCOMPATIBLE
+            "CALLER_UNTRUSTED", "INSTANCE_CHANGED", "PROOF_INVALID" -> Status.MISMATCH
+            "BUSY", "TEMPORARILY_UNAVAILABLE" -> Status.BUSY
+            else -> Status.DENIED
+        }
+        // A proof without a pinned transcript cannot establish trust. Contract 02 requires
+        // a real pairing tuple for bridge.capabilities, including E1 method discovery.
+        val result = reply.obj("result")
+        return if ("proof" in result || result.text("instance_id") == instance) Status.MISMATCH else Status.CANDIDATE
+    }
+
+    // Install-local public ID, not a pairing key. Never persist a probe result.
+    private fun instance(context: Context): String {
+        val file = context.noBackupFilesDir.resolve("albp-studio-instance")
+        if (!file.exists()) file.writeText(UUID.randomUUID().toString())
+        return file.readText().also { require(UUID.fromString(it).toString() == it) }
+    }
+
+    suspend fun check(context: Context): Status = withContext(Dispatchers.Main.immediate) {
+        try {
+            withTimeoutOrNull(5000L) { connect(context.applicationContext) } ?: Status.TIMEOUT
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: SecurityException) {
+            Status.DENIED
+        } catch (_: Exception) {
+            Status.LOST
+        }
+    }
+
+    private suspend fun connect(app: Context): Status {
+        if (occupied.get()) return Status.BUSY
+        val target = ComponentName(LAB, AlbpClient.LAB_SERVICE)
+        withContext(Dispatchers.IO) { inspect(app, target) }?.let { return it }
+        val result = CompletableDeferred<Status>()
+        val started = AtomicBoolean()
+        val connection = object : ServiceConnection {
+            override fun onNullBinding(name: ComponentName) { result.complete(Status.UNAVAILABLE) }
+            override fun onBindingDied(name: ComponentName) { result.complete(Status.LOST) }
+            override fun onServiceDisconnected(name: ComponentName) { result.complete(Status.LOST) }
+            override fun onServiceConnected(name: ComponentName, binder: IBinder) {
+                if (!result.isActive || !started.compareAndSet(false, true)) return
+                if (name != target) {
+                    result.complete(Status.MISMATCH)
+                    return
+                }
+                // A synchronous Binder call cannot be forcibly interrupted. Bound outstanding
+                // calls to one; cancellation unbinds independently and discards late replies.
+                if (!occupied.compareAndSet(false, true)) {
+                    result.complete(Status.BUSY)
+                    return
+                }
+                worker.execute {
+                    try {
+                        val status = inspect(app, target) ?: when {
+                            !result.isActive || !binder.isBinderAlive -> Status.LOST
+                            binder.interfaceDescriptor != AlbpClient.DESCRIPTOR -> Status.INCOMPATIBLE
+                            !result.isActive -> Status.LOST
+                            else -> hello(instance(app)) { bytes ->
+                                if (result.isActive && binder.isBinderAlive) IAlbpBridge.Stub.asInterface(binder).exchange(bytes)
+                                else null
+                            }
+                        }
+                        result.complete(if (binder.isBinderAlive) status else Status.LOST)
+                    } catch (_: SecurityException) {
+                        result.complete(Status.DENIED)
+                    } catch (_: Exception) {
+                        result.complete(Status.LOST)
+                    } finally {
+                        occupied.set(false)
+                    }
+                }
+            }
+        }
+        try {
+            if (!app.bindService(Intent().setComponent(target), connection, Context.BIND_AUTO_CREATE)) return Status.UNAVAILABLE
+            return result.await()
+        } finally {
+            result.cancel()
+            // Android may retain the dispatcher even for a failed bind.
+            try { app.unbindService(connection) } catch (_: IllegalArgumentException) { /* not registered */ }
+        }
+    }
+}

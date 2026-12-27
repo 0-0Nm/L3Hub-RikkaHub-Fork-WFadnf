@@ -17,7 +17,7 @@ internal object AlbpClient {
         object Unknown : Outcome { const val code = "TRANSPORT_UNKNOWN" }
     }
 
-    // No binding or implementation in this release. Only a future native trust owner
+    // AlbpProbe never creates a lease. Only a future native trust owner
     // may supply a live, mutually authenticated, authorized lease on a worker thread.
     interface VerifiedLease {
         val profile: String
@@ -57,7 +57,7 @@ internal object AlbpClient {
     }
 
     private fun send(lease: VerifiedLease, method: String, params: JsonObject, operation: String? = null): Outcome {
-        // Initial hello is codec-only; the exchange path always needs a paired lease.
+        // Initial hello lives in AlbpProbe; the exchange path always needs a paired lease.
         if (lease.profile != AlbpSchema.PROFILE) return Outcome.Rejected("UNSUPPORTED_PROFILE")
         // New pairing and ticket contracts are codec-only; no challenge or ticket lifecycle yet.
         if (method in setOf("pairing.begin", "pairing.confirm", "call.issue")) return Outcome.Rejected("UNSUPPORTED_CAPABILITY")
