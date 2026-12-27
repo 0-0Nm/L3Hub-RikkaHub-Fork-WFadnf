@@ -1,6 +1,10 @@
 package me.rerere.rikkahub.data.agentlab
 
 import java.util.UUID
+import me.rerere.rikkahub.data.ai.subagent.dispatchableSubAgents
+import me.rerere.rikkahub.data.ai.tools.local.LocalToolOption
+import me.rerere.rikkahub.data.model.Assistant
+import me.rerere.rikkahub.data.model.Conversation
 
 // ALBP/1 local projection only. No deserializer, credentials, body, model text or transport status.
 private val externalId = Regex("[A-Za-z0-9_-]{1,96}")
@@ -106,3 +110,69 @@ internal data class InboxItem(val owner: Owner, val event: Envelope, val handlin
 internal data class InboxClaim(val item: InboxItem, val token: UUID)
 
 internal fun Envelope.recoverable(): Boolean = sequence <= 9007199254740991L && hint?.validFor(signal) == true
+
+// Native snapshots only. No wire constructor, permit, grant, ticket or online flag.
+internal data class StudioScope(
+    val owner: Owner, val ancestors: List<UUID>, val pairingDigest: String, val policy: String,
+) {
+    val parent get() = ancestors.firstOrNull()
+    val principalType get() = if (parent == null) "CONTROLLER" else "WORKER"
+}
+
+// Leaf first. Verify every edge, including inherited dispatch restrictions. The caller
+// supplies persisted conversations and unique stored assistants, never tool arguments.
+internal fun studioScope(
+    chain: List<Pair<Conversation, Assistant>>, peer: Peer, pairingDigest: String,
+    serverPolicy: (String) -> String,
+): StudioScope {
+    require(chain.size in 1..3 && chain.map { it.first.id }.distinct().size == chain.size)
+    val fields = StringBuilder()
+    fun field(value: Any?) {
+        val text = value?.toString()
+        fields.append(text?.length ?: -1).append(':').append(text.orEmpty())
+    }
+    fun group(values: Collection<*>?) {
+        field(values?.size)
+        values?.map { it.toString() }?.sorted()?.forEach { field(it) }
+    }
+    chain.forEachIndexed { index, (chat, agent) ->
+        val parent = chain.getOrNull(index + 1)
+        require(chat.assistantId == agent.id && chat.parentConversationId == parent?.first?.id)
+        require(chat.subAgentState != "stopped")
+        if (parent == null) {
+            require(chat.subAgentTask == null && chat.subAgentState == null && !agent.isSubAgent)
+        } else {
+            require(LocalToolOption.SubAgent in parent.second.localTools &&
+                dispatchableSubAgents(parent.second, listOf(agent)).size == 1)
+            parent.first.config?.dispatchToolLimit?.let { limit ->
+                require("dispatch_sub_agent" in limit && limit.containsAll(requireNotNull(chat.config?.dispatchToolLimit)))
+            }
+        }
+        val config = chat.config
+        field(agent.executionPermission.name); field(agent.allowSubAgentContinuation)
+        field(agent.enableMemory); field(agent.enableMemoryWrite); field(agent.useGlobalMemory)
+        field(agent.enableRecentChatsReference); field(agent.enableWebSearch); field(config?.enableWebSearch ?: agent.enableWebSearch)
+        field(config?.builtInSearch ?: false); field(config?.relayIsolated ?: false)
+        group(agent.localTools); group(agent.allowedSubAgentIds); group(config?.dispatchToolLimit)
+        group(agent.allWorkspaceIds); group(config?.let { it.workspaceIds + listOfNotNull(it.workspaceId) } ?: agent.allWorkspaceIds)
+        group(agent.enabledSkills); group(config?.enabledSkills ?: agent.enabledSkills)
+        group(agent.mcpServers); group(config?.mcpServers ?: agent.mcpServers)
+        (agent.mcpServers + config?.mcpServers.orEmpty()).map { it.toString() }.sorted().forEach { field(serverPolicy(it)) }
+    }
+    val leaf = chain.first().first
+    val owner = Owner(UUID.fromString(leaf.id.toString()), UUID.fromString(leaf.assistantId.toString()), peer)
+    val ancestors = chain.drop(1).map { UUID.fromString(it.first.id.toString()) }
+    val binding = chain.joinToString("/") { "${it.first.id}:${it.second.id}" }
+    return StudioScope(owner, ancestors, PairProof.digest("$pairingDigest/$binding"), PairProof.digest(fields.toString()))
+}
+
+internal enum class RecoverySource { MANUAL, AUTOMATIC }
+internal enum class LocalPhase { CREATED, INTERRUPTED, READY_TO_RESUME, PAUSED, CANCELLED }
+internal data class StudioRun(
+    val scope: StudioScope, val attempt: Attempt, val taskGeneration: Long,
+    val policyGeneration: Long, val phase: LocalPhase,
+) {
+    // Pure preview. Even a positive answer is only eligibility for local CAS.
+    fun preview(live: StudioScope, unresolved: Boolean): Boolean =
+        !unresolved && scope == live && phase in setOf(LocalPhase.INTERRUPTED, LocalPhase.READY_TO_RESUME)
+}

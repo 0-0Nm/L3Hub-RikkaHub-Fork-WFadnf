@@ -24,6 +24,59 @@ class AlbpInboxTest {
         start(owner, attempt)
     }
 
+    private val scope = StudioScope(owner, listOf(UUID.randomUUID()), id(), id())
+
+    @Test fun restartAndConcurrentRecoveryHaveOneWinnerThenParentStopWins() {
+        val initial = inbox.register(scope)
+        assertNull(inbox.lookup(attempt.task))
+        reopen()
+        val old = requireNotNull(inbox.lookup(initial.attempt.task))
+        assertEquals(initial.copy(phase = LocalPhase.INTERRUPTED), old)
+        assertNull(inbox.recover(old, scope.copy(ancestors = emptyList()), RecoverySource.MANUAL))
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(2)
+        try {
+            val gate = java.util.concurrent.CyclicBarrier(2)
+            val candidates = RecoverySource.values().map { source ->
+                pool.submit<StudioRun?> { gate.await(); inbox.recover(old, scope, source) }
+            }
+            val winner = candidates.mapNotNull { it.get(10, java.util.concurrent.TimeUnit.SECONDS) }.single()
+            assertEquals(old.attempt.task, winner.attempt.task)
+            assertNotEquals(old.attempt.run, winner.attempt.run)
+            assertEquals(2L, winner.taskGeneration)
+            assertEquals(1L, winner.policyGeneration)
+            assertTrue(inbox.interrupt(winner))
+            inbox.stopTree(scope.ancestors.single())
+            reopen()
+            assertNull(inbox.recover(winner.copy(phase = LocalPhase.INTERRUPTED), scope, RecoverySource.AUTOMATIC))
+            assertEquals(LocalPhase.CANCELLED, inbox.lookup(old.attempt.task)?.phase)
+        } finally { pool.shutdownNow() }
+    }
+
+    @Test fun unprocessed434HintBlocksRecoveryAndCannotMintAnotherIdentity() {
+        val run = inbox.register(scope)
+        val event = first.copy(attempt = run.attempt)
+        assertTrue(inbox.receive(owner, event) is Receipt.Ack)
+        assertTrue(inbox.interrupt(run))
+        val old = requireNotNull(inbox.lookup(run.attempt.task))
+        assertNull(inbox.recover(old, scope, RecoverySource.MANUAL))
+        assertEquals(old, inbox.lookup(run.attempt.task))
+        val unknown = Attempt(id(), id())
+        assertEquals(Receipt.Unbound, inbox.receive(owner, event.copy(attempt = unknown)))
+        assertNull(inbox.lookup(unknown.task))
+    }
+
+    @Test fun pendingAndChangedRightsNeverReplay() {
+        val run = inbox.register(scope)
+        inbox.trackPending(run, id())
+        reopen()
+        val old = requireNotNull(inbox.lookup(run.attempt.task))
+        for (source in RecoverySource.values()) assertNull(inbox.recover(old, scope, source))
+        assertEquals(old, inbox.lookup(run.attempt.task))
+        val changed = scope.copy(policy = id())
+        assertNull(inbox.recover(old, changed, RecoverySource.MANUAL))
+        assertEquals(old.copy(scope = changed, policyGeneration = 2, phase = LocalPhase.PAUSED), inbox.lookup(run.attempt.task))
+    }
+
     @After fun close() {
         inbox.close()
         android.database.sqlite.SQLiteDatabase.deleteDatabase(File(context.noBackupFilesDir, "albp-$databaseId.db"))
@@ -141,6 +194,9 @@ class AlbpInboxTest {
 
     private fun historicalSchema(versionNumber: Int) {
         inbox.writableDatabase.apply {
+            execSQL("DROP TABLE unresolved")
+            execSQL("DROP TABLE native_runs")
+            execSQL("DROP TABLE native_tasks")
             execSQL("DROP TABLE hints")
             execSQL("ALTER TABLE events RENAME TO fixture_events")
             execSQL("""CREATE TABLE events(source TEXT NOT NULL, gen INTEGER NOT NULL, stream TEXT NOT NULL,

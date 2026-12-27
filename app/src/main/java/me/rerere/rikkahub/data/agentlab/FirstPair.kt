@@ -194,6 +194,15 @@ internal class FirstPair(private val app: Context, private val approval: String?
     private fun pinned(allowPending: Boolean = false) =
         PairProof.pinned(record, studio, AlbpInstallation.pairingKey(app, studio), allowPending)
 
+    // Local identity only. Retain revocation exclusion through the ledger transaction.
+    fun <T> withTaskPair(block: (Peer, String) -> T): T = locked(app.noBackupFilesDir) {
+        record = readLocked()
+        PairProof.active(record)
+        val transcript = pinned()
+        val parts = transcript.split('\n')
+        block(Peer(parts[4], parts[2].toLong()), PairProof.digest(transcript))
+    }
+
     fun initialInstance(): String = locked(app.noBackupFilesDir) {
         val saved = readLocked()
         if ("stop" in saved) PairProof.active(saved)

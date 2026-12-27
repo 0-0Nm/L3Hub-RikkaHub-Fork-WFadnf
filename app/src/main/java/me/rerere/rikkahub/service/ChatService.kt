@@ -2,6 +2,11 @@ package me.rerere.rikkahub.service
 
 import me.rerere.rikkahub.data.chat.QuestionDrafts
 import android.app.Application
+import me.rerere.rikkahub.data.agentlab.AlbpInbox
+import me.rerere.rikkahub.data.agentlab.FirstPair
+import me.rerere.rikkahub.data.agentlab.RecoverySource
+import me.rerere.rikkahub.data.agentlab.StudioRun
+import me.rerere.rikkahub.data.agentlab.studioScope
 import android.util.Log
 import androidx.annotation.StringRes
 import androidx.core.net.toUri
@@ -3314,15 +3319,93 @@ class ChatService(
         deleteMessage(conversationId, message.id, failIfMissing = false)
     }
 
+    // Trusted native entry only. Never registered with tools, Binder or event handlers.
+    private val taskLedger by lazy { AlbpInbox(context) }
+    private val taskLock = kotlinx.coroutines.sync.Mutex()
+    private val stopEpoch = java.util.concurrent.atomic.AtomicLong()
+
+    private val stoppingTasks = java.util.concurrent.atomic.AtomicInteger()
+
+    internal suspend fun registerStudioTask(id: Uuid): StudioRun? = taskTransition(id, null, null)
+
+    internal suspend fun recoverStudioTask(expected: StudioRun, source: RecoverySource): StudioRun? =
+        taskTransition(Uuid.parse(expected.scope.owner.conversation.toString()), expected, source)
+
+    internal suspend fun readStudioTask(task: String): StudioRun? = withContext(Dispatchers.IO) {
+        taskLedger.lookup(task)
+    }
+
+    internal suspend fun interruptStudioTask(run: StudioRun): Boolean = withContext(Dispatchers.IO) {
+        taskLedger.interrupt(run)
+    }
+
+    private suspend fun taskTransition(id: Uuid, expected: StudioRun?, source: RecoverySource?): StudioRun? {
+        val epoch = stopEpoch.get()
+        if (stoppingTasks.get() != 0) return null
+        return withContext(Dispatchers.IO) {
+            taskLock.withLock {
+                val settings = settingsStore.awaitLoaded()
+                val chain = mutableListOf<Pair<Conversation, Assistant>>()
+                var next = id
+                while (true) {
+                    if (chain.size >= 3) return@withLock null
+                    val row = conversationRepo.getConversationById(next) ?: return@withLock null
+                    if (row.id != next) return@withLock null
+                    val agent = settings.assistants.singleOrNull { it.id == row.assistantId } ?: return@withLock null
+                    chain.add(row to agent)
+                    next = row.parentConversationId ?: break
+                }
+                FirstPair(context, null, pairedOnly = true).withTaskPair { peer, digest ->
+                    val scope = studioScope(chain, peer, digest) { key ->
+                        val server = settings.mcpServers.single { it.id.toString() == key }.commonOptions
+                        server.enable.toString() + server.tools.map {
+                            "${it.name.length}:${it.name}:${it.enable}:${it.needsApproval}"
+                        }.sorted().joinToString()
+                    }
+                    if (settingsStore.settingsFlow.value != settings || epoch != stopEpoch.get()) return@withTaskPair null
+                    for ((row, _) in chain) {
+                        val session = sessionManager.get(row.id) ?: continue
+                        val live = session.state.value
+                        if (!session.isInitialized || !session.existsInDatabase || !live.sameExecutionContext(row) ||
+                            live.subAgentState != row.subAgentState) return@withTaskPair null
+                    }
+                    val recorded = if (expected == null) taskLedger.register(scope)
+                    else taskLedger.recover(expected, scope, requireNotNull(source))
+                    recorded?.takeIf { epoch == stopEpoch.get() && stoppingTasks.get() == 0 }
+                }
+            }
+        }
+    }
+
+    private suspend fun stopStudioTasks(id: Uuid) {
+        stoppingTasks.incrementAndGet()
+        stopEpoch.incrementAndGet()
+        try {
+            withContext(NonCancellable + Dispatchers.IO) {
+                taskLock.withLock {
+                    if (java.io.File(context.noBackupFilesDir, "albp-studio.db").exists()) {
+                        taskLedger.stopTree(java.util.UUID.fromString(id.toString()))
+                    }
+                }
+            }
+        } finally {
+            stoppingTasks.decrementAndGet()
+        }
+    }
+
     // 停止当前会话生成任务（不清理会话缓存）
     suspend fun stopGeneration(conversationId: Uuid, expectedJob: Job? = null) {
-        val session = sessionManager.get(conversationId) ?: return
+        val session = sessionManager.get(conversationId) ?: run {
+            if (expectedJob == null) stopStudioTasks(conversationId)
+            return
+        }
         val jobs = synchronized(session) {
             // setJob uses this same monitor. Never pause the next turn for a stale dialog.
             if (expectedJob != null && !matchesStopTurn(expectedJob, session.getJob())) return
             session.inbox.pause()
             session.cancelJobs(RequestedGenerationStop())
         }
+        stopStudioTasks(conversationId)
         if (jobs.isEmpty()) return
         jobs.forEach { it.join() }
         if (session.isInitialized) finishInterruptedPendingTools(session)

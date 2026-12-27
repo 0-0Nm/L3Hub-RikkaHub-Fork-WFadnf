@@ -16,7 +16,7 @@ import java.util.UUID
 internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpenHelper(
     context.applicationContext,
     File(context.noBackupFilesDir, "albp-${databaseId ?: "studio"}.db").absolutePath,
-    null, 3,
+    null, 4,
 ) {
     override fun onConfigure(db: SQLiteDatabase) {
         db.setForeignKeyConstraintsEnabled(true)
@@ -43,12 +43,25 @@ internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpe
             PRIMARY KEY(source,gen,stream,seq), FOREIGN KEY(task,run) REFERENCES runs(task,run))""")
         createHints(db)
         addReferences(db)
+        createRegistry(db)
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        check(oldVersion in 1..2 && newVersion == 3)
+        check(oldVersion in 1..3 && newVersion == 4)
         if (oldVersion == 1) migrateLegacy(db)
-        addReferences(db)
+        if (oldVersion < 3) addReferences(db)
+        createRegistry(db)
+    }
+
+    // Never promote historical 434 rows to native identities on upgrade.
+    private fun createRegistry(db: SQLiteDatabase) {
+        db.execSQL("""CREATE TABLE native_tasks(task TEXT PRIMARY KEY NOT NULL REFERENCES tasks(task),
+            parent TEXT, root TEXT, binding TEXT NOT NULL, policy TEXT NOT NULL,
+            task_gen INTEGER NOT NULL, policy_gen INTEGER NOT NULL, phase TEXT NOT NULL)""")
+        db.execSQL("""CREATE TABLE native_runs(run TEXT PRIMARY KEY NOT NULL REFERENCES runs(run),
+            task_gen INTEGER NOT NULL, policy_gen INTEGER NOT NULL, origin TEXT NOT NULL)""")
+        db.execSQL("""CREATE TABLE unresolved(operation TEXT PRIMARY KEY NOT NULL,
+            run TEXT NOT NULL REFERENCES native_runs(run))""")
     }
 
     // Keep all v2 keys and foreign keys intact. Old eid values are bare UUIDs;
@@ -79,6 +92,7 @@ internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpe
     // Single native ledger owner. A lost claim is never a retry license.
     override fun onOpen(db: SQLiteDatabase) {
         super.onOpen(db)
+        db.execSQL("UPDATE native_tasks SET phase='INTERRUPTED' WHERE phase='CREATED'")
         db.execSQL("UPDATE hints SET state='UNKNOWN',token=NULL WHERE state='CLAIMED'")
     }
 
@@ -101,7 +115,9 @@ internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpe
     private fun SQLiteDatabase.generation(source: String): Long =
         rows("SELECT gen FROM peers WHERE source=?", source).use { if (it.moveToFirst()) it.getLong(0) else 0L }
 
-    fun installLocalGeneration(peer: Peer) = committed {
+    fun installLocalGeneration(peer: Peer) = committed { install(peer) }
+
+    private fun SQLiteDatabase.install(peer: Peer) {
         val old = generation(peer.instance)
         require(peer.generation >= old)
         if (old == 0L) {
@@ -111,7 +127,9 @@ internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpe
         }
     }
 
-    fun start(owner: Owner, attempt: Attempt) = committed {
+    fun start(owner: Owner, attempt: Attempt) = committed { insertTask(owner, attempt) }
+
+    private fun SQLiteDatabase.insertTask(owner: Owner, attempt: Attempt) {
         val peer = owner.peer
         require(generation(peer.instance) == peer.generation)
         execSQL("INSERT INTO tasks(task,conversation,agent,source,gen,active_run) VALUES(?,?,?,?,?,?)",
@@ -123,6 +141,7 @@ internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpe
     // null = unknown binding. false = known historical binding, never eligible again.
     private fun SQLiteDatabase.current(owner: Owner, attempt: Attempt): Boolean? = rows(
         """SELECT t.stopped=0 AND t.active_run=r.run AND t.gen=p.gen
+           AND NOT EXISTS(SELECT 1 FROM native_tasks n WHERE n.task=t.task AND n.phase!='CREATED')
            FROM tasks t JOIN runs r ON r.task=t.task JOIN peers p ON p.source=t.source
            WHERE t.task=? AND r.run=? AND t.conversation=? AND t.agent=? AND t.source=? AND t.gen=?""",
         attempt.task, attempt.run, owner.conversation, owner.agent, owner.peer.instance, owner.peer.generation,
@@ -130,14 +149,96 @@ internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpe
 
     fun rotate(owner: Owner, expected: Attempt, next: String) = committed {
         Attempt(expected.task, next) // validate before writing
-        require(current(owner, expected) == true)
+        require(snapshot(expected.task) == null && current(owner, expected) == true)
         execSQL("INSERT INTO runs VALUES(?,?)", arrayOf(expected.task.toString(), next.toString()))
         execSQL("UPDATE tasks SET active_run=? WHERE task=?", arrayOf(next.toString(), expected.task.toString()))
     }
 
     fun stop(owner: Owner, expected: Attempt) = committed {
-        require(current(owner, expected) == true)
+        require(snapshot(expected.task) == null && current(owner, expected) == true)
         execSQL("UPDATE tasks SET stopped=1 WHERE task=?", arrayOf(expected.task.toString()))
+    }
+
+    private fun SQLiteDatabase.snapshot(task: String): StudioRun? = rows(
+        """SELECT conversation,agent,source,gen,parent,root,binding,policy,active_run,task_gen,policy_gen,phase
+           FROM tasks JOIN native_tasks USING(task) WHERE task=?""", task,
+    ).use { c ->
+        if (!c.moveToFirst()) return@use null
+        val owner = Owner(c.uuid(0), c.uuid(1), Peer(c.getString(2), c.getLong(3)))
+        val scope = StudioScope(owner, (4..5).filterNot { c.isNull(it) }.map { c.uuid(it) }, c.getString(6), c.getString(7))
+        StudioRun(scope, Attempt(task, c.getString(8)), c.getLong(9), c.getLong(10), LocalPhase.valueOf(c.getString(11)))
+    }
+
+    fun lookup(task: String): StudioRun? = committed { snapshot(task) }
+
+    fun register(scope: StudioScope): StudioRun = committed {
+        install(scope.owner.peer)
+        val attempt = Attempt(UUID.randomUUID().toString(), UUID.randomUUID().toString())
+        insertTask(scope.owner, attempt)
+        execSQL("INSERT INTO native_tasks VALUES(?,?,?,?,?,1,1,'CREATED')", arrayOf(
+            attempt.task, scope.parent?.toString(), scope.ancestors.getOrNull(1)?.toString(), scope.pairingDigest, scope.policy))
+        execSQL("INSERT INTO native_runs VALUES(?,1,1,'NATIVE')", arrayOf(attempt.run))
+        checkNotNull(snapshot(attempt.task))
+    }
+
+    private fun SQLiteDatabase.matches(expected: StudioRun): Boolean =
+        snapshot(expected.attempt.task) == expected && current(expected.scope.owner, expected.attempt) == true
+
+    fun interrupt(expected: StudioRun): Boolean = committed {
+        if (expected.phase != LocalPhase.CREATED || !matches(expected)) return@committed false
+        execSQL("UPDATE native_tasks SET phase='INTERRUPTED' WHERE task=?", arrayOf(expected.attempt.task))
+        true
+    }
+
+    // Write-ahead uncertainty is independent of local hint consumption. No replay or
+    // clearing path until authoritative operation reconciliation is implemented.
+    fun trackPending(expected: StudioRun, operation: String) = committed {
+        require(matches(expected) && expected.phase == LocalPhase.CREATED)
+        execSQL("INSERT INTO unresolved VALUES(?,?)", arrayOf(operation, expected.attempt.run))
+    }
+
+    private fun SQLiteDatabase.pending(task: String): Boolean = rows(
+        """SELECT 1 FROM unresolved JOIN runs USING(run) WHERE task=? UNION ALL
+           SELECT 1 FROM events LEFT JOIN hints USING(eid) WHERE task=? AND
+           (state IS NULL OR state!='CONSUMED') LIMIT 1""", task, task,
+    ).use { it.moveToFirst() }
+
+    private fun SQLiteDatabase.activeIdentity(expected: StudioRun): Boolean =
+        snapshot(expected.attempt.task) == expected && rows(
+            """SELECT 1 FROM tasks t JOIN peers p ON t.source=p.source AND t.gen=p.gen
+               WHERE t.task=? AND t.stopped=0 AND t.active_run=?""", expected.attempt.task, expected.attempt.run,
+        ).use { it.moveToFirst() }
+
+    // Same exclusive transaction for both sources. A change of rights fences the
+    // old run and requires fresh review; it never silently authorizes a new run.
+    fun recover(expected: StudioRun, live: StudioScope, source: RecoverySource): StudioRun? = committed {
+        if (!activeIdentity(expected) ||
+            expected.phase == LocalPhase.CANCELLED || expected.scope.copy(policy = live.policy) != live) return@committed null
+        val task = expected.attempt.task
+        if (expected.scope.policy != live.policy) {
+            execSQL("UPDATE native_tasks SET policy=?,policy_gen=policy_gen+1,phase='PAUSED' WHERE task=?",
+                arrayOf(live.policy, task))
+            return@committed null
+        }
+        if (!expected.preview(live, pending(task))) return@committed null
+        val run = UUID.randomUUID().toString()
+        execSQL("INSERT INTO runs VALUES(?,?)", arrayOf(task, run))
+        execSQL("UPDATE tasks SET active_run=? WHERE task=?", arrayOf(run, task))
+        execSQL("UPDATE native_tasks SET task_gen=task_gen+1,phase='CREATED' WHERE task=?", arrayOf(task))
+        execSQL("INSERT INTO native_runs SELECT ?,task_gen,policy_gen,? FROM native_tasks WHERE task=?",
+            arrayOf(run, source.name, task))
+        checkNotNull(snapshot(task))
+    }
+
+    // Stop targets logical tasks, not a potentially stale run. Include descendants.
+    fun stopTree(conversation: UUID) = committed {
+        val ids = rows("""SELECT task FROM tasks JOIN native_tasks USING(task)
+            WHERE stopped=0 AND (conversation=? OR parent=? OR root=?)""", conversation, conversation, conversation)
+            .use { c -> buildList { while (c.moveToNext()) add(c.getString(0)) } }
+        for (task in ids) {
+            execSQL("UPDATE tasks SET stopped=1 WHERE task=?", arrayOf(task))
+            execSQL("UPDATE native_tasks SET phase='CANCELLED',task_gen=task_gen+1 WHERE task=?", arrayOf(task))
+        }
     }
 
     private val projection = """SELECT e.task,e.run,e.stream,e.seq,e.wire_id,e.signal,e.digest,
