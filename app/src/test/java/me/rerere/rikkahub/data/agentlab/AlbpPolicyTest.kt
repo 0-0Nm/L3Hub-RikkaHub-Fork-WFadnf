@@ -43,4 +43,16 @@ class AlbpPolicyTest {
         assertTrue(runCatching { Peer(id(), 0) }.isFailure)
         assertEquals(1L, Watermark(0, 0).advance(Long.MAX_VALUE - 1) { error("unexpected scan") }.firstMissing)
     }
+
+    @Test fun onlyCompleteLocalOperationHintsAreRecoverable() {
+        val hint = OperationHint(id(), id(), id(), 1, null, id(), id())
+        val ok = event.copy(signal = Signal.RESULT_OFFERED, hint = hint)
+        assertTrue(ok.recoverable())
+        assertTrue(!ok.copy(hint = null).recoverable())
+        assertTrue(!ok.copy(hint = hint.copy(receipt = null)).recoverable())
+        assertTrue(!ok.copy(hint = hint.copy(expiresAt = 0)).recoverable())
+        assertTrue(!event.copy(hint = hint).recoverable())
+        assertTrue(ok.copy(signal = Signal.FAILURE_REPORTED, hint = hint.copy(receipt = null)).recoverable())
+        assertEquals(Match.COLLISION, classify(ok, listOf(ok.copy(hint = hint.copy(operation = id())))))
+    }
 }

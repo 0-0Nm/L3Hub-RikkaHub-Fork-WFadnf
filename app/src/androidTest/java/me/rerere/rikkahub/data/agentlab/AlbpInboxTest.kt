@@ -16,7 +16,8 @@ class AlbpInboxTest {
     private val databaseId = id()
     private val owner = Owner(id(), id(), Peer(id(), 1))
     private val attempt = Attempt(id(), id())
-    private val first = Envelope(attempt, id(), 1, id(), Signal.RESULT_OFFERED, "a".repeat(64))
+    private val first = Envelope(attempt, id(), 1, id(), Signal.RESULT_OFFERED, "a".repeat(64),
+        OperationHint(id(), id(), id(), 1, null, id(), id()))
     private val second = first.copy(sequence = 2, eventId = id())
     private var inbox = AlbpInbox(context, databaseId).apply {
         installLocalGeneration(owner.peer)
@@ -84,7 +85,82 @@ class AlbpInboxTest {
         val failure = runCatching { inbox.receive(owner, first) }.exceptionOrNull()
         assertTrue(failure is android.database.sqlite.SQLiteException)
         assertNull(inbox.inspect(owner, attempt, first.stream, 1))
+        assertTrue(inbox.outstanding().isEmpty())
+        assertEquals(Watermark(0, 0), inbox.watermark(owner, attempt, first.stream))
         db.execSQL("DROP TRIGGER fail_mark")
         assertFalse((inbox.receive(owner, first) as Receipt.Ack).duplicate)
+    }
+
+    private fun reopen() {
+        inbox.close()
+        inbox = AlbpInbox(context, databaseId)
+    }
+
+    @Test fun coldInventoryNeedsOnlyDatabaseIdentity() {
+        inbox.receive(owner, first)
+        reopen()
+        val row = inbox.outstanding().single()
+        assertEquals(first, row.event)
+        assertEquals(owner, row.owner)
+        val claim = requireNotNull(inbox.claim(row.owner, row.event.eventId))
+        assertNull(inbox.claim(row.owner, row.event.eventId))
+        assertFalse(inbox.finish(claim.copy(token = id()), true))
+        assertTrue(inbox.finish(claim, true))
+        assertFalse(inbox.finish(claim, true))
+        reopen()
+        assertTrue(inbox.outstanding().isEmpty())
+        assertTrue((inbox.receive(owner, first) as Receipt.Ack).duplicate)
+        assertNull(inbox.claim(owner, first.eventId))
+    }
+
+    @Test fun failedAndLostClaimsDoNotReplay() {
+        inbox.receive(owner, second)
+        assertNull(inbox.claim(owner, second.eventId))
+        inbox.receive(owner, first)
+        assertTrue(inbox.finish(requireNotNull(inbox.claim(owner, first.eventId)), false))
+        val lost = requireNotNull(inbox.claim(owner, second.eventId))
+        reopen()
+        assertFalse(inbox.finish(lost, true))
+        assertEquals(listOf(Handling.FAILED, Handling.UNKNOWN), inbox.outstanding().map { it.handling })
+        for (event in listOf(first, second)) {
+            assertTrue((inbox.receive(owner, event) as Receipt.Ack).duplicate)
+            assertNull(inbox.claim(owner, event.eventId))
+        }
+    }
+
+    @Test fun invalidAndFailedHintWritesNeverAdvance() {
+        assertEquals(Receipt.Invalid, inbox.receive(owner, first.copy(hint = null)))
+        assertEquals(Receipt.Invalid, inbox.receive(owner, first.copy(hint = first.hint!!.copy(receipt = null))))
+        inbox.writableDatabase.execSQL("""CREATE TRIGGER fail_hint BEFORE INSERT ON hints
+            BEGIN SELECT RAISE(ABORT,'injected failure'); END""")
+        assertTrue(runCatching { inbox.receive(owner, first) }.isFailure)
+        reopen()
+        assertTrue(inbox.outstanding().isEmpty())
+        assertEquals(Watermark(0, 0), inbox.watermark(owner, attempt, first.stream))
+    }
+
+    @Test fun oldSummariesAreEvidenceNotReliablePrefix() {
+        inbox.receive(owner, first)
+        inbox.writableDatabase.apply {
+            execSQL("DROP TABLE hints") // recreate the exact v1 schema
+            version = 1
+        }
+        reopen()
+        assertEquals(Handling.LEGACY, inbox.outstanding().single().handling)
+        assertEquals(Receipt.Conflict, inbox.receive(owner, first))
+        assertEquals(0L, (inbox.receive(owner, second) as Receipt.Ack).contiguousThrough)
+        assertNull(inbox.claim(owner, first.eventId))
+        assertNull(inbox.claim(owner, second.eventId))
+    }
+
+    @Test fun stopDuringClaimAndExpiryStayEvidence() {
+        inbox.receive(owner, first)
+        inbox.receive(owner, second.copy(hint = second.hint!!.copy(expiresAt = 2)))
+        assertNull(inbox.claim(owner, second.eventId))
+        val stale = requireNotNull(inbox.claim(owner, first.eventId))
+        inbox.stop(owner, attempt)
+        assertFalse(inbox.finish(stale, true))
+        reopen()
+        assertTrue(inbox.outstanding().all { it.delivery == Delivery.EVIDENCE_ONLY })
     }
 }

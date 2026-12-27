@@ -11,14 +11,33 @@ internal data class Peer(val instance: UUID, val generation: Long) {
 internal data class Owner(val conversation: UUID, val agent: UUID, val peer: Peer)
 internal data class Attempt(val task: UUID, val run: UUID)
 internal enum class Signal { PROGRESS, RESULT_OFFERED, FAILURE_REPORTED }
+// Local operation-status hints only, not a wire codec or a promise of other event mappings.
+internal data class OperationHint(
+    val target: UUID,
+    val pairing: UUID,
+    val correlation: UUID,
+    val createdAt: Long,
+    val expiresAt: Long?,
+    val operation: UUID,
+    val receipt: UUID?,
+) {
+    fun validFor(signal: Signal): Boolean = createdAt in 0L..9007199254740991L &&
+        (expiresAt == null || expiresAt in createdAt..9007199254740991L) && when (signal) {
+            Signal.RESULT_OFFERED -> receipt != null // operation.committed
+            Signal.FAILURE_REPORTED -> receipt == null // operation.failed
+            Signal.PROGRESS -> false
+        }
+}
+
 internal data class Envelope(
     val attempt: Attempt,
     val stream: UUID,
     val sequence: Long,
     val eventId: UUID,
     val signal: Signal,
-    // Trusted adapter must compute this over the canonical non-secret event, not trust a claimed hash.
+    // Adapter fingerprint remains part of collision detection, never a substitute for the hint.
     val digest: String,
+    val hint: OperationHint? = null, // null only for v1 evidence or rejected input
 ) {
     init {
         require(sequence in 1 until Long.MAX_VALUE)
@@ -28,6 +47,7 @@ internal data class Envelope(
 
 internal enum class Delivery { HELD, READY, EVIDENCE_ONLY }
 internal sealed interface Receipt {
+    data object Invalid : Receipt
     data object Unbound : Receipt
     data object Conflict : Receipt
     data class Ack(
@@ -72,3 +92,9 @@ internal fun classify(incoming: Envelope, hits: List<Envelope>): Match = when {
     hits.singleOrNull() == incoming -> Match.REPLAY
     else -> Match.COLLISION
 }
+
+internal enum class Handling { PENDING, CLAIMED, CONSUMED, FAILED, UNKNOWN, LEGACY }
+internal data class InboxItem(val owner: Owner, val event: Envelope, val handling: Handling, val delivery: Delivery)
+internal data class InboxClaim(val item: InboxItem, val token: UUID)
+
+internal fun Envelope.recoverable(): Boolean = sequence <= 9007199254740991L && hint?.validFor(signal) == true
