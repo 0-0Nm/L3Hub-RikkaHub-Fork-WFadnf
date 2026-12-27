@@ -33,6 +33,24 @@ import org.junit.Test
 import java.io.IOException
 
 class AgentLoopTest {
+    @Test
+    fun `missing permit and revoked Auto never execute or ask provider to replay`() = runTest {
+        var executions = 0
+        var admissions = 0
+        for (state in listOf(ToolApprovalState.Approved, ToolApprovalState.Auto)) {
+            val message = assistant(UIMessagePart.Tool("call-1", "write", "{}"))
+                .withApproval("call-1", state)
+            val guarded = request(messages = listOf(message), tools = listOf(tool("write") {
+                executions++
+                ok()
+            })).copy(admitCall = { _, _ -> admissions++; "许可失效" })
+            assertTrue(runCatching { runToEnd(guarded) }.exceptionOrNull() is ToolReviewRequired)
+        }
+        assertEquals(2, admissions)
+        assertEquals(0, executions)
+        assertTrue(provider.requests.isEmpty())
+    }
+
     private val model = Model(modelId = "test-model")
     private val provider = FakeProvider()
     private val hooks = RecordingHooks(model)

@@ -134,7 +134,16 @@ internal class McpSessionRegistry(
         }
     }
 
-    suspend fun callTool(serverId: Uuid, toolName: String, args: JsonObject): CallToolResult {
+    suspend fun callTool(expected: McpServerConfig, toolName: String, args: JsonObject): CallToolResult {
+        val serverId = expected.id
+        fun verifyCurrent() {
+            if (!expected.commonOptions.enable || expected.commonOptions.tools.singleOrNull {
+                    it.name == toolName
+                }?.enable != true || settingsStore.settingsFlow.value.mcpServers.singleOrNull {
+                    it.id == serverId
+                } != expected) throw McpClientUnavailableException("MCP 权限已变，需重新审批")
+        }
+        verifyCurrent()
         val session = sessions[serverId]
             ?: throw McpClientUnavailableException("No MCP session for server $serverId")
         val freshConfig = oauthCoordinator.ensureFreshToken(session.config)
@@ -145,7 +154,13 @@ internal class McpSessionRegistry(
 
         val sdkClient = session.client
             ?: throw McpClientUnavailableException("MCP client $serverId is not connected")
-        val config = session.connectedConfig ?: session.config
+        val config = session.connectedConfig
+            ?: throw McpClientUnavailableException("MCP 连接失效，需重新审批")
+        verifyCurrent()
+        if (sessions[serverId] !== session || session.client !== sdkClient ||
+            !hasSameConnectionParameters(config, expected) || !hasSameConnectionParameters(freshConfig, expected)) {
+            throw McpClientUnavailableException("MCP 连接已变，需重新审批")
+        }
         Log.i(TAG, "Calling tool $toolName on $serverId (${config.commonOptions.name})")
         return try {
             sdkClient.callTool(

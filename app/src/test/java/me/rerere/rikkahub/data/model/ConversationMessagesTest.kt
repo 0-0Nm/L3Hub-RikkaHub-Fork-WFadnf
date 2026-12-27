@@ -15,6 +15,34 @@ import kotlin.uuid.Uuid
 
 class ConversationMessagesTest {
     @Test
+    fun `approval tolerates only known cosmetic and unrelated changes`() {
+        val owner = Assistant()
+        val other = Assistant()
+        val base = me.rerere.rikkahub.data.datastore.Settings(assistants = listOf(owner, other))
+        fun failure(next: me.rerere.rikkahub.data.datastore.Settings, name: String = "todo_write") =
+            me.rerere.rikkahub.service.approvalSettingsFailure(base, next, owner, name)
+        assertNull(failure(base.copy(displaySetting = base.displaySetting.copy(fontSizeRatio = 1.5f))))
+        val changed = base.copy(assistants = listOf(owner, other.copy(isSubAgent = true)))
+        assertNull(failure(changed))
+        assertEquals("派发权限变化", failure(changed, "dispatch_sub_agent"))
+        assertEquals("助手权限变化", failure(base.copy(assistants = listOf(owner.copy(planMode = !owner.planMode)))))
+        assertEquals("配置变化", failure(base.copy(developerMode = !base.developerMode)))
+    }
+
+    @Test
+    fun `approval binds selected MCP and rejects ambiguous identity`() {
+        val server = me.rerere.rikkahub.data.ai.mcp.McpServerConfig.SseTransportServer()
+        val owner = Assistant(mcpServers = setOf(server.id))
+        val base = me.rerere.rikkahub.data.datastore.Settings(assistants = listOf(owner), mcpServers = listOf(server))
+        fun failure(next: me.rerere.rikkahub.data.datastore.Settings) =
+            me.rerere.rikkahub.service.approvalSettingsFailure(base, next, owner, "mcp__a__b")
+        assertNull(failure(base.copy(mcpServers = listOf(server, server.copy(id = Uuid.random())))))
+        assertEquals("MCP 权限变化", failure(base.copy(mcpServers = emptyList())))
+        assertEquals("MCP 权限变化", failure(base.copy(mcpServers = listOf(server, server))))
+        assertEquals("MCP 权限变化", failure(base.copy(mcpServers = listOf(server.copy(url = "changed")))))
+    }
+
+    @Test
     fun `deleting the only message of a node removes the node`() {
         val user = UIMessage.user("hi")
         val reply = UIMessage.assistant("hello")

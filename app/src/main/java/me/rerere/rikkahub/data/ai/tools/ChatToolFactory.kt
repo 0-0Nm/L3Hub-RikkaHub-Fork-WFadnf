@@ -167,7 +167,7 @@ class ChatToolFactory(
                 )
             }
 
-            val mcpTools = mcpManager.getAllAvailableTools(assistant)
+            val mcpTools = mcpManager.getAllAvailableTools(assistant, settings)
             val invalidNames = mcpTools
                 .map { it.second }
                 .distinct()
@@ -182,7 +182,7 @@ class ChatToolFactory(
                         description = tool.description ?: "",
                         parameters = { tool.inputSchema },
                         needsApproval = { tool.needsApproval },
-                        execute = { mcpManager.callTool(serverId, tool.name, it.jsonObject) },
+                        execute = { mcpManager.callTool(settings.mcpServers.single { s -> s.id == serverId }, tool.name, it.jsonObject) },
                     )
                 )
             }

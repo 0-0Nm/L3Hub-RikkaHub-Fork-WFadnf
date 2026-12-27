@@ -32,7 +32,7 @@ data class AgentRequest(
     val maxSteps: Int = 256,
     val retry: RetryPolicy = RetryPolicy.NONE,
     // Studio binds approvals to a live turn, never just the serialized Approved flag.
-    val admitCall: ((UIMessage, UIMessagePart.Tool) -> Boolean)? = null,
+    val admitCall: (suspend (UIMessage, UIMessagePart.Tool) -> String?)? = null,
 )
 
 /** 调用方在循环各个节点上的介入点 */

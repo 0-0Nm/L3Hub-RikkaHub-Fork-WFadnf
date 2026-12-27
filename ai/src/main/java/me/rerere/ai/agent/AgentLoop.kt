@@ -28,11 +28,20 @@ private const val EMPTY_TOOL_OUTPUT = "(no output)"
 
 private class StreamChunkHandlingException(override val cause: Throwable) : RuntimeException(cause)
 
+class ToolReviewRequired : IllegalStateException("工具授权失效，需重新审批")
+
 internal class AgentLoop(
     private val request: AgentRequest,
     private val hooks: AgentHooks,
     private val events: FlowCollector<AgentEvent>,
 ) {
+    private val reviewBlocked = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    private fun requireReview(reason: String): List<UIMessagePart> {
+        reviewBlocked.set(true)
+        return errorOutput("$reason，需重新审批；请勿自动重试")
+    }
+
     private val history: List<UIMessage>
 
     // 本轮的助手消息；新的一轮在第一次请求模型时才创建
@@ -57,11 +66,12 @@ internal class AgentLoop(
             if (current != null && current.getTools().any { !it.isExecuted }) {
                 if (request.admitCall != null) {
                     val ids = current.getTools().map { it.toolCallId }
-                    check(ids.none { it.isBlank() } && ids.distinct().size == ids.size) { "Ambiguous Studio tool call" }
+                    check(ids.none { it.isBlank() } && ids.distinct().size == ids.size) { "调用标识不唯一，需重新审批" }
                 }
                 val pending = requestApprovals(current)
                 if (pending.isNotEmpty()) return finish(AgentFinishReason.AwaitingApproval(pending))
                 executeTools()
+                if (reviewBlocked.get()) throw ToolReviewRequired()
                 toolsExecuted = true
             } else if (current != null && steps > 0) {
                 return finish(AgentFinishReason.Completed)
@@ -268,22 +278,34 @@ internal class AgentLoop(
             ToolApprovalState.Pending -> error("Tool ${tool.toolCallId} is still waiting for approval")
         }
 
-    private suspend fun runTool(tool: UIMessagePart.Tool): List<UIMessagePart> = try {
-        val definition = findTool(tool.toolName) ?: error("Tool ${tool.toolName} not found")
-        val args = runCatching { json.parseToJsonElement(tool.input.ifBlank { "{}" }) }
-            .getOrElse { error("Invalid tool arguments JSON for ${tool.toolName}: ${it.message}") }
-        request.admitCall?.let { admit ->
-            val current = checkNotNull(message)
-            check(current.getTools().count { it.toolCallId == tool.toolCallId } == 1 &&
-                tool.toolCallId.isNotBlank() && admit(current, tool)) { "Invalid or expired Studio call" }
-            if (tool.approvalState == ToolApprovalState.Auto) check(!definition.needsApproval(args))
+    private suspend fun runTool(tool: UIMessagePart.Tool): List<UIMessagePart> {
+        try {
+            val definition = findTool(tool.toolName) ?: if (request.admitCall != null) {
+                return requireReview("工具不可用")
+            } else error("Tool ${tool.toolName} not found")
+            val args = runCatching { json.parseToJsonElement(tool.input.ifBlank { "{}" }) }
+                .getOrElse {
+                    if (request.admitCall != null) return requireReview("参数无效")
+                    error("Invalid tool arguments JSON for ${tool.toolName}: ${it.message}")
+                }
+            request.admitCall?.let { admit ->
+                val current = checkNotNull(message)
+                if (tool.toolCallId.isBlank() || current.getTools().count { it.toolCallId == tool.toolCallId } != 1)
+                    return requireReview("调用标识不唯一")
+                if (tool.approvalState == ToolApprovalState.Auto &&
+                    runCatching { definition.needsApproval(args) }.getOrDefault(true))
+                    return requireReview("缺少用户许可")
+                admit(current, tool)?.let { return requireReview(it) }
+            }
+            return definition.execute(args).ifEmpty { listOf(UIMessagePart.Text(EMPTY_TOOL_OUTPUT)) }
+        } catch (_: ToolReviewRequired) {
+            return requireReview("工具授权失效")
+        } catch (e: CancellationException) {
+            // 取消必须向上传播，否则停止生成会被误报为工具执行错误
+            throw e
+        } catch (e: Throwable) {
+            return errorOutput("[${e.javaClass.name}] ${e.message}\n${e.stackTraceToString()}")
         }
-        definition.execute(args).ifEmpty { listOf(UIMessagePart.Text(EMPTY_TOOL_OUTPUT)) }
-    } catch (e: CancellationException) {
-        // 取消必须向上传播，否则停止生成会被误报为工具执行错误
-        throw e
-    } catch (e: Throwable) {
-        errorOutput("[${e.javaClass.name}] ${e.message}\n${e.stackTraceToString()}")
     }
 
     private fun findTool(name: String) =

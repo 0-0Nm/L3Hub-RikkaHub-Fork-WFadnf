@@ -80,7 +80,25 @@ private const val TAG = "ChatRequestFactory"
  * 正常对话和压缩用同一份上下文组装请求，系统提示词、工具定义、参数和 sessionId 都相同，
  * 压缩请求的前缀才能和上一轮对话一致，命中提示词缓存。
  */
+class ToolScope(
+    val chatId: Uuid,
+    val parent: Uuid?,
+    val task: String?,
+    val prompt: String?,
+    val userMessage: Uuid?,
+    val settings: Settings,
+    val assistant: Assistant,
+    val model: Model,
+    val cwd: Map<String, String>,
+    val folder: Uuid?,
+    val binding: me.rerere.rikkahub.data.model.WorkspaceBinding,
+    val workspaces: List<me.rerere.rikkahub.data.db.entity.WorkspaceEntity?>,
+    val config: me.rerere.rikkahub.data.model.ConversationConfig?,
+    val backupRun: Uuid?,
+)
+
 class ChatTurnContext(
+    val scope: ToolScope,
     val settings: Settings,
     val assistant: Assistant,
     val model: Model,
@@ -103,7 +121,7 @@ class ChatRequestFactory(
     private val memoryRepository: MemoryRepository,
     private val folderRepository: FolderRepository,
     templateTransformer: TemplateTransformer,
-    workspaceRepository: WorkspaceRepository,
+    private val workspaceRepository: WorkspaceRepository,
 ) {
     private val workspaceReminderTransformer = WorkspaceReminderTransformer(workspaceRepository)
 
@@ -125,17 +143,50 @@ class ChatRequestFactory(
         RegexOutputTransformer,
     )
 
+    private suspend fun workspaceState(assistant: Assistant) = assistant.allWorkspaceIds.map {
+        workspaceRepository.getById(it.toString())?.copy(lastAccessAt = null)
+    }
+
+    internal suspend fun scopeFailure(scope: ToolScope, chat: Conversation, name: String, fallback: Boolean): String? {
+        if (chat.id != scope.chatId || chat.parentConversationId != scope.parent || chat.subAgentTask != scope.task ||
+            chat.customSystemPrompt != scope.prompt || chat.currentMessages.lastOrNull {
+                it.role == me.rerere.ai.core.MessageRole.USER
+            }?.id != scope.userMessage) return "任务变化"
+        val binding = folderRepository.workspaceBindingOf(chat)
+        if (scope.folder != chat.folderId || scope.binding != binding) return "工作区绑定变化"
+        val assistant = scope.settings.getAssistantOf(chat).withWorkspaceBinding(binding)
+        if (assistant != scope.assistant || assistant.allWorkspaceIds.toList() != scope.assistant.allWorkspaceIds.toList() ||
+            scope.settings.getChatModelOf(chat) != scope.model || scope.config?.copy(
+                liveGuidance = null, liveGuidances = emptyList(), liveGuidanceArchive = emptyList()
+            ) != chat.config?.copy(liveGuidance = null, liveGuidances = emptyList(), liveGuidanceArchive = emptyList())
+        ) return "会话权限变化"
+        if (chat.effectiveWorkspaceCwds(assistant) != scope.cwd) return "工作目录变化"
+        val count = chatToolFactory.createTools(settings = scope.settings, assistant = assistant,
+            model = scope.model, workspaceCwds = scope.cwd, conversationId = chat.id,
+            isSubAgentConversation = chat.parentConversationId != null, backupRun = scope.backupRun
+        ).count { it.name == name }
+        if (count != (if (fallback) 0 else 1)) return "工具不可用或不唯一"
+        if (scope.workspaces.any { it == null } || workspaceState(assistant) != scope.workspaces) return "工作区权限变化"
+        return null
+    }
+
     /** 解析本轮的助手、模型、记忆和工具；MCP 服务名不合法时抛出 InvalidMcpServerNamesException */
     suspend fun createContext(settings: Settings, conversation: Conversation, backupRun: Uuid? = null): ChatTurnContext {
         // 模型、思考级别、搜索、工具等以会话上固定的配置为准；
         // 会话所在文件夹绑了工作区时，那一组盖在上面（工具、提醒、工作目录都跟着走）
-        val assistant = settings.getAssistantOf(conversation)
-            .withWorkspaceBinding(folderRepository.workspaceBindingOf(conversation))
+        val binding = folderRepository.workspaceBindingOf(conversation)
+        val assistant = settings.getAssistantOf(conversation).withWorkspaceBinding(binding)
         val model = settings.getChatModelOf(conversation)
             ?: throw IllegalStateException("No chat model selected")
         val provider = model.findProvider(settings.providers) ?: error("Provider not found")
         val workspaceCwds = conversation.effectiveWorkspaceCwds(assistant)
+        val scope = ToolScope(conversation.id, conversation.parentConversationId, conversation.subAgentTask,
+            conversation.customSystemPrompt, conversation.currentMessages.lastOrNull {
+                it.role == me.rerere.ai.core.MessageRole.USER
+            }?.id, settings, assistant, model, workspaceCwds.toMap(), conversation.folderId,
+            binding, workspaceState(assistant), conversation.config, backupRun)
         return ChatTurnContext(
+            scope = scope,
             settings = settings,
             assistant = assistant,
             model = model,

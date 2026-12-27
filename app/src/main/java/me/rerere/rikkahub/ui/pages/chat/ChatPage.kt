@@ -707,13 +707,17 @@ private fun ChatPageContent(
     var reviewId by remember(conversation.id) { mutableStateOf<Uuid?>(null) }
     reviews.firstOrNull { it.first.id == reviewId }?.let { (ticket, invited) ->
         androidx.compose.runtime.key(ticket.id) {
-            var valid by remember { mutableStateOf(vm.canReviewNative(ticket)) }
+            var failure by remember { mutableStateOf<String?>("正在核验") }
+            val valid = failure == null
             androidx.compose.runtime.LaunchedEffect(ticket) {
-                while (valid) { kotlinx.coroutines.delay(1000); valid = vm.canReviewNative(ticket) }
+                do {
+                    failure = vm.nativeReviewFailure(ticket)
+                    if (failure == null) kotlinx.coroutines.delay(1000)
+                } while (failure == null)
             }
             androidx.compose.material3.AlertDialog(
                 onDismissRequest = { reviewId = null },
-                title = { Text(if (valid) "Studio · 仅此一次" else "申请已失效或权限已变，请回执行会话拒绝后重新申请") },
+                title = { Text(if (valid) "Studio · 仅此一次" else if (failure == "正在核验") "正在核验" else "$failure · 需重新审批") },
                 text = {
                     Column(Modifier.verticalScroll(rememberScrollState())) {
                         if (reviews.size > 1) {

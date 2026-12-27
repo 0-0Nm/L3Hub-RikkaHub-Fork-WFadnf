@@ -120,8 +120,7 @@ class McpManager(
 
     fun getStatus(config: McpServerConfig): Flow<McpStatus> = sessionRegistry.getStatus(config.id)
 
-    fun getAllAvailableTools(assistant: Assistant): List<Triple<Uuid, String, McpTool>> {
-        val settings = settingsStore.settingsFlow.value
+    fun getAllAvailableTools(assistant: Assistant, settings: me.rerere.rikkahub.data.datastore.Settings): List<Triple<Uuid, String, McpTool>> {
         return settings.mcpServers
             .filter { it.commonOptions.enable && it.id in assistant.mcpServers }
             .flatMap { server ->
@@ -131,13 +130,13 @@ class McpManager(
             }
     }
 
-    suspend fun callTool(serverId: Uuid, toolName: String, args: JsonObject): List<UIMessagePart> {
+    suspend fun callTool(expected: McpServerConfig, toolName: String, args: JsonObject): List<UIMessagePart> {
         val result = try {
-            sessionRegistry.callTool(serverId, toolName, args)
+            sessionRegistry.callTool(expected, toolName, args)
         } catch (e: CancellationException) {
             throw e
         } catch (e: McpClientUnavailableException) {
-            return listOf(UIMessagePart.Text("Failed to execute MCP tool: ${e.message ?: e.javaClass.name}"))
+            throw me.rerere.ai.agent.ToolReviewRequired()
         }
         return result.content.map { content ->
             when (content) {
