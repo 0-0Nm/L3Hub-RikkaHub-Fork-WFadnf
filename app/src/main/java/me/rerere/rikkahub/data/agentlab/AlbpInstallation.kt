@@ -24,7 +24,15 @@ internal object AlbpInstallation {
         return Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
     }
 
-    fun confirm(context: Context, transcript: String): String {
+    fun confirm(context: Context, transcript: String) = sign(context, transcript, null)
+
+    fun hello(context: Context, transcript: String, challenge: String): String {
+        require(challenge.length == 43 && Base64.getUrlEncoder().withoutPadding()
+            .encodeToString(Base64.getUrlDecoder().decode(challenge)) == challenge)
+        return sign(context, transcript, challenge)
+    }
+
+    private fun sign(context: Context, transcript: String, challenge: String?): String {
         val fields = transcript.split('\n')
         require(fields.size == 9 && fields[0] == "ALBP/1" && fields[2] == "1")
         check(pairingKey(context, fields[3]) == fields[5])
@@ -32,6 +40,7 @@ internal object AlbpInstallation {
         val proof = Signature.getInstance("SHA256withECDSA").run {
             initSign(store.getKey(ALIAS, null) as PrivateKey)
             update("S\n$transcript".toByteArray())
+            if (challenge != null) update("\n$challenge".toByteArray())
             sign()
         }
         check(pairingKey(context, fields[3]) == fields[5])

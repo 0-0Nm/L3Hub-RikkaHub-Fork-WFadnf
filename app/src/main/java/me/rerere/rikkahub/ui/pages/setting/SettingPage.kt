@@ -127,19 +127,20 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
     var labResult by remember { mutableStateOf("点击只读检查，不配对、不授权") }
     var pairing by remember { mutableStateOf(false) }
     var prompt by remember { mutableStateOf<FirstPair.View?>(null) }
-    var pairLabel by remember { mutableStateOf("检查 ≠ 配对 ≠ 工程授权。仅手动发起或核对状态") }
+    var pairLabel by remember { mutableStateOf("首次配对须手动确认。已配对后可自动反向核验身份，业务保持关闭") }
     prompt?.let { page ->
         val digest = page.digest
         AnimatedAlertDialog(
             onDismissRequest = { prompt = null },
-            title = { Text("首次配对 · AgentLab") },
+            title = { Text("配对与身份核对 · AgentLab") },
             text = { Text("目标：lab.agent.local\n" + if (digest == null)
-                "无记录时发起配对，有记录时先查状态。仅核对实例，不授予工程权限，不启动模型。"
+                "无记录时发起配对，已配对时发起新挑战并核对代次。对端验签无回执，不视为双向通过。仅核对实例，不授予工程权限，不启动模型。"
                 else "${page.label}\n摘要：${digest.take(16)}\n请核对两端目标与摘要。先在 AgentLab 本机确认，完全一致才继续。配对不授予工程权限。") },
             confirmButton = {
                 TextButton(onClick = {
                     if (!checkingLab && !pairing && prompt === page) {
                         pairing = true
+                        pairLabel = "本次核对未完成，业务关闭"
                         prompt = null
                         scope.launch {
                             try {
@@ -441,7 +442,7 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
                     item(
                         onClick = { if (!checkingLab && !pairing) prompt = FirstPair.View("") },
                         leadingContent = { CardGroupIcon(HugeIcons.Link01, containerColor = containerColor, contentColor = contentColor) },
-                        headlineContent = { Text("AgentLab · 首次配对 / 状态核对") },
+                        headlineContent = { Text("AgentLab · 配对 / 签名身份核对") },
                         supportingContent = { Text(if (pairing) "正在核对…" else pairLabel) },
                     )
                     item(

@@ -6,6 +6,7 @@ import android.provider.Settings
 import android.util.AtomicFile
 import kotlinx.serialization.json.*
 import java.io.File
+import java.io.RandomAccessFile
 import java.security.*
 import java.security.interfaces.ECPublicKey
 import java.security.spec.X509EncodedKeySpec
@@ -44,6 +45,56 @@ internal object PairProof {
         return t
     }
 
+    private fun verifySignature(encoded: String, message: String, proof: String) {
+        valid(Signature.getInstance("SHA256withECDSA").run {
+            initVerify(key(encoded))
+            update(message.toByteArray())
+            verify(Base64.getUrlDecoder().decode(proof))
+        }, "PROOF_INVALID")
+    }
+
+    // Reconstruct both signed halves from the 431 record, never from a hello.
+    fun pinned(record: JsonObject, studio: String, own: String, allowPending: Boolean = false): String {
+        val begin = AlbpWire.request(AlbpJson.write(record.obj("begin")))
+        valid(begin.text("method") == "pairing.begin" && begin.text("source") == "STUDIO")
+        valid(begin.text("source_instance_id") == studio && begin.obj("params").text("studio_key") == own &&
+            begin.text("target_instance_id") != studio, "INSTANCE_CHANGED")
+        val pair = AlbpWire.response(begin, AlbpJson.write(record.obj("answer"))).obj("result")
+        val t = verify(begin, pair)
+        if (allowPending && "confirm" !in record && "paired" !in record) return t
+        valid("confirm" in record, "PAIRING_REQUIRED")
+        val confirm = AlbpWire.request(AlbpJson.write(record.obj("confirm")))
+        valid(confirm.text("method") == "pairing.confirm" && confirm["operation_id"] != begin["operation_id"] &&
+            listOf("source", "source_instance_id", "target_instance_id").all { confirm[it] == begin[it] } &&
+            listOf("pairing_id", "pairing_generation").all { confirm[it] == pair[it] }, "PAIRING_STALE")
+        verifySignature(own, "S\n$t", confirm.obj("params").text("proof"))
+        return t
+    }
+
+    fun match(t: String, q: JsonObject, incoming: Boolean) {
+        val fields = t.split('\n')
+        valid(q.text("source") == (if (incoming) "LAB" else "STUDIO") &&
+            q.text("source_instance_id") == fields[if (incoming) 4 else 3] &&
+            q.text("target_instance_id") == fields[if (incoming) 3 else 4], "INSTANCE_CHANGED")
+        valid(q.text("pairing_id") == fields[1] && q.text("pairing_generation") == fields[2], "PAIRING_STALE")
+    }
+
+    fun labHello(t: String, q: JsonObject, result: JsonObject) {
+        match(t, q, false)
+        val fields = t.split('\n')
+        valid(q.text("method") == "bridge.hello" && result.text("role") == "LAB" &&
+            result.text("instance_id") == fields[4], "INSTANCE_CHANGED")
+        val challenge = q.obj("params").text("challenge")
+        valid(challenge != fields[7] && challenge != fields[8], "PROOF_INVALID")
+        verifySignature(fields[6], "L\n$t\n$challenge", result.text("proof"))
+    }
+
+    fun active(record: JsonObject) {
+        if ("stop" in record) throw AlbpFault(if (record.text("stop") in setOf("PAIRING_REVOKED", "REVOKED"))
+            "PAIRING_REVOKED" else "PAIRING_STALE")
+        valid(record["paired"] == JsonPrimitive(true) && "waiting" !in record, "PAIRING_REQUIRED")
+    }
+
     fun digest(t: String) = MessageDigest.getInstance("SHA-256").digest(t.toByteArray())
         .joinToString("") { "%02x".format(it) }
 
@@ -63,8 +114,70 @@ internal object PairProof {
         boot >= 0 && boot == current && now >= start && now - start < 120_000L && expires - wall in 1L..120_000L
 }
 
-// Sole writer: AlbpProbe's serialized worker. A record is evidence, never a lease.
-internal class FirstPair(private val app: Context, private val approval: String?) {
+// AtomicFile has no cross-process exclusion. Never hold this lock across peer IPC.
+internal class FirstPair(private val app: Context, private val approval: String?, private val pairedOnly: Boolean = false) {
+    private companion object {
+        @Synchronized
+        fun <T> locked(dir: File, block: () -> T): T =
+            RandomAccessFile(File(dir, "albp.first.draft2.lock"), "rw").use { handle ->
+                handle.channel.lock().use { block() }
+            }
+    }
+
+    private fun readLocked(): JsonObject {
+        val path = file.baseFile.path
+        if (!file.baseFile.exists() && !File("$path.bak").exists()) {
+            check(!File("$path.new").exists())
+            return JsonObject(emptyMap())
+        }
+        return AlbpJson.read(file.readFully()).also { check("begin" in it) }
+    }
+
+    private fun pinned(allowPending: Boolean = false) =
+        PairProof.pinned(record, studio, AlbpInstallation.pairingKey(app, studio), allowPending)
+
+    fun initialInstance(): String = locked(app.noBackupFilesDir) {
+        val saved = readLocked()
+        if ("stop" in saved) PairProof.active(saved)
+        valid(saved.isEmpty(), "PAIRING_REQUIRED")
+        studio
+    }
+
+    fun incoming(q: JsonObject): JsonObject = locked(app.noBackupFilesDir) {
+        record = readLocked()
+        valid("answer" in record, "PAIRING_REQUIRED")
+        val method = q.text("method")
+        val t = pinned(allowPending = method == "pairing.revoke" || method == "pairing.status" || "stop" in record)
+        PairProof.match(t, q, true)
+        if (method == "pairing.revoke") {
+            valid(q["operation_id"] != record.obj("begin")["operation_id"] &&
+                q["operation_id"] != record["confirm"]?.jsonObject?.get("operation_id"), "IDEMPOTENCY_CONFLICT")
+            if ("stop" !in record) writeLocked("stop" to JsonPrimitive("REVOKED"), "revoke" to q)
+            valid(record.text("stop") in setOf("REVOKED", "PAIRING_REVOKED"), "PAIRING_STALE")
+            return@locked buildJsonObject { put("state", "REVOKED") }
+        }
+        if (method == "pairing.status") {
+            // A pairing generation is not a synchronization Ref version.
+            valid("if_ref_generation" !in q, "STALE_GENERATION")
+            val revoked = record["stop"]?.jsonPrimitive?.content in setOf("REVOKED", "PAIRING_REVOKED")
+            if (!revoked) PairProof.active(record)
+            return@locked buildJsonObject {
+                put("state", if (revoked) "REVOKED" else "PAIRED")
+                put("generation", q.number("pairing_generation"))
+            }
+        }
+        valid(method == "bridge.hello", "PAIRING_REQUIRED")
+        PairProof.active(record)
+        val challenge = q.obj("params").text("challenge")
+        valid(challenge !in t.lines().takeLast(2), "PROOF_INVALID")
+        val signature = AlbpInstallation.hello(app, t, challenge)
+        buildJsonObject {
+            put("instance_id", studio)
+            put("role", "STUDIO")
+            put("proof", signature)
+        }
+    }
+
     class View(val label: String, val digest: String? = null)
     var view = View("结果未知，请核对状态；不会自动重发")
         private set
@@ -75,8 +188,13 @@ internal class FirstPair(private val app: Context, private val approval: String?
     private fun nonce() = Base64.getUrlEncoder().withoutPadding().encodeToString(
         ByteArray(32).also { SecureRandom().nextBytes(it) })
 
-    private fun save(vararg values: Pair<String, JsonElement>) {
-        val next = JsonObject(record + values.toMap())
+    private fun save(vararg values: Pair<String, JsonElement>) = locked(app.noBackupFilesDir) {
+        check(readLocked() == record && "stop" !in record)
+        writeLocked(*values)
+    }
+
+    private fun writeLocked(vararg values: Pair<String, JsonElement>) {
+        val next = JsonObject((record - "waiting") + values.toMap())
         val bytes = AlbpJson.write(next)
         val out = file.startWrite()
         try {
@@ -114,20 +232,24 @@ internal class FirstPair(private val app: Context, private val approval: String?
 
     fun run(send: (ByteArray) -> ByteArray?) {
         view = try { advance(send) } catch (_: Exception) {
-            View("身份、存储、证明或通信未核实。请核对状态，不会自动重发")
+            View("身份、存储、证明或通信未核实。业务关闭，请核对状态，不会自动重发")
         }
     }
 
     private fun advance(send: (ByteArray) -> ByteArray?): View {
-        if (file.baseFile.exists() || File(file.baseFile.path + ".bak").exists()) {
-            record = AlbpJson.read(file.readFully())
-            check("begin" in record)
-        }
+        record = locked(app.noBackupFilesDir) { readLocked() }
+        if (pairedOnly) PairProof.active(record)
         if ("stop" in record) return View("配对已停用：${record.text("stop")}。不恢复旧信任")
         fun call(q: JsonObject): JsonObject {
             val bytes = AlbpWire.encodeRequest(q)
             check(AlbpInstallation.instance(app) == studio)
-            return AlbpWire.response(q, checkNotNull(send(bytes)))
+            fun current() = locked(app.noBackupFilesDir) {
+                check(readLocked() == record && AlbpInstallation.instance(app) == studio)
+            }
+            current()
+            val reply = checkNotNull(send(bytes))
+            current()
+            return AlbpWire.response(q, reply)
         }
         fun rejected(r: JsonObject): View {
             return when (val code = r.obj("error").text("code")) {
@@ -161,6 +283,25 @@ internal class FirstPair(private val app: Context, private val approval: String?
         val t = PairProof.verify(begin, pair)
         val digest = PairProof.digest(t)
         val lab = begin.text("target_instance_id")
+        check(lab != studio)
+        fun inspectPair(): View {
+            PairProof.active(record)
+            check(pinned() == t)
+            val q = request("bridge.hello", buildJsonObject { put("challenge", nonce()) }, lab, pair)
+            val answer = call(q)
+            if ("error" in answer) return rejected(answer)
+            PairProof.labHello(t, q, answer.obj("result"))
+            val latest = call(request("pairing.status", buildJsonObject {}, lab, pair))
+            if ("error" in latest) return rejected(latest)
+            val state = latest.obj("result").text("state")
+            if (state != "PAIRED") return terminal(state)
+            return locked(app.noBackupFilesDir) {
+                check(readLocked() == record && pinned() == t)
+                View("本次已验 AgentLab 签名及配对代次。对端验签无回执，双向未确认；业务关闭，无工程权限")
+            }
+        }
+        if ("paired" in record) return inspectPair()
+        if ("confirm" in record) check(pinned() == t)
         val status = call(request("pairing.status", buildJsonObject {}, lab, pair))
         if ("error" in status) return rejected(status)
         val state = status.obj("result").text("state")
@@ -172,7 +313,7 @@ internal class FirstPair(private val app: Context, private val approval: String?
             PairProof.Next.STOP -> return terminal(if (state == "PAIRED" || state == "PENDING") "状态冲突" else state)
             PairProof.Next.RECORDED -> {
                 save("paired" to JsonPrimitive(true))
-                return View("已核对配对记录。双向认证未完成，业务关闭，无工程权限")
+                return inspectPair()
             }
             PairProof.Next.STATUS_ONLY -> return View("结果未决或挑战不可用，仅核对状态，不重发")
             PairProof.Next.ASK -> return View("待双端确认 · 120 秒内有效", digest)
@@ -187,7 +328,6 @@ internal class FirstPair(private val app: Context, private val approval: String?
         }
         check(confirm.text("method") == "pairing.confirm" && confirm["operation_id"] != begin["operation_id"])
         AlbpWire.encodeRequest(confirm)
-        record = JsonObject(record - "waiting")
         save("confirm" to confirm)
         check(live())
         val reply = call(confirm)
@@ -196,6 +336,6 @@ internal class FirstPair(private val app: Context, private val approval: String?
             return rejected(reply)
         }
         save("paired" to JsonPrimitive(true))
-        return View("已配对。双向认证未完成，业务关闭，未授予工程权限")
+        return inspectPair()
     }
 }

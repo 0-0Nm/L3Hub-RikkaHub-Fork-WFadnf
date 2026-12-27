@@ -42,7 +42,8 @@ class FirstPairTest {
         val generator = KeyPairGenerator.getInstance("EC").apply { initialize(ECGenParameterSpec("secp256r1")) }
         val lab = generator.generateKeyPair()
         fun encode(bytes: ByteArray) = Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
-        val s = encode(generator.generateKeyPair().public.encoded)
+        val studio = generator.generateKeyPair()
+        val s = encode(studio.public.encoded)
         val l = encode(lab.public.encoded)
         val a = encode(ByteArray(32))
         val b = encode(ByteArray(32) { 1 })
@@ -61,8 +62,108 @@ class FirstPairTest {
         }
         assertEquals(t, PairProof.verify(begin, answer("L\n$t")))
         assertEquals(64, PairProof.digest(t).length)
+        val base = buildJsonObject {
+            put("protocol_version", "ALBP/1"); put("profile", "1-draft2"); put("source", "STUDIO")
+        }
+        val start = JsonObject(base + begin + buildJsonObject {
+            put("method", "pairing.begin"); put("rpc_id", "r1"); put("operation_id", "op1")
+        })
+        val pending = buildJsonObject {
+            put("begin", start)
+            put("answer", buildJsonObject {
+                put("protocol_version", "ALBP/1"); put("profile", "1-draft2"); put("rpc_id", "r1"); put("ok", true)
+                put("result", JsonObject(answer("L\n$t") + ("expires_at" to JsonPrimitive(120000))))
+            })
+        }
+        val confirm = JsonObject(base + buildJsonObject {
+            put("source_instance_id", "studio"); put("target_instance_id", "lab")
+            put("method", "pairing.confirm"); put("rpc_id", "r2"); put("operation_id", "op2")
+            put("pairing_id", "pair"); put("pairing_generation", 1)
+            put("params", buildJsonObject {
+                put("proof", encode(Signature.getInstance("SHA256withECDSA").run {
+                    initSign(studio.private); update("S\n$t".toByteArray()); sign()
+                }))
+            })
+        })
+        fun saved(c: JsonObject) = JsonObject(pending + ("confirm" to c))
+        assertEquals(t, PairProof.pinned(pending, "studio", s, allowPending = true))
+        assertTrue(runCatching { PairProof.pinned(pending, "studio", s) }.isFailure)
+        assertEquals(t, PairProof.pinned(saved(confirm), "studio", s))
+        assertTrue(runCatching { PairProof.pinned(saved(confirm), "other", s) }.isFailure)
+        assertTrue(runCatching { PairProof.pinned(saved(confirm), "studio", l) }.isFailure)
+        for ((field, value) in mapOf("pairing_generation" to JsonPrimitive(2), "operation_id" to JsonPrimitive("op1"),
+            "target_instance_id" to JsonPrimitive("other"), "params" to buildJsonObject { put("proof", a) })) {
+            assertTrue(runCatching { PairProof.pinned(saved(JsonObject(confirm + (field to value))), "studio", s) }.isFailure)
+        }
+        val challenge = encode(ByteArray(32) { 2 })
+        val q = buildJsonObject {
+            put("source", "STUDIO"); put("source_instance_id", "studio"); put("target_instance_id", "lab")
+            put("pairing_id", "pair"); put("pairing_generation", 1); put("method", "bridge.hello")
+            put("params", buildJsonObject { put("challenge", challenge) })
+        }
+        fun result(message: String) = buildJsonObject {
+            put("role", "LAB"); put("instance_id", "lab"); put("proof", answer(message).getValue("proof"))
+        }
+        PairProof.labHello(t, q, result("L\n$t\n$challenge"))
+        for (bad in listOf("L\n$t", "S\n$t\n$challenge", "L\n$t\n$a", "L\n$t\n$challenge\n")) {
+            assertTrue(runCatching { PairProof.labHello(t, q, result(bad)) }.isFailure)
+        }
+        val reverse = JsonObject(q + mapOf("source" to JsonPrimitive("LAB"),
+            "source_instance_id" to JsonPrimitive("lab"), "target_instance_id" to JsonPrimitive("studio")))
+        PairProof.match(t, reverse, true)
+        assertTrue(runCatching { PairProof.match(t, q, true) }.isFailure)
+        for (field in listOf("source_instance_id", "target_instance_id", "pairing_id", "pairing_generation")) {
+            val different = if (field == "pairing_generation") JsonPrimitive(2) else JsonPrimitive("other")
+            val changed = JsonObject(reverse + (field to different))
+            assertTrue(runCatching { PairProof.match(t, changed, true) }.isFailure)
+        }
         for (bad in listOf("S\n$t", "L\n$t\n", "L\n${t.replace("studio", "other")}", "L\n${t.replace("lab", "other")}")) {
             assertTrue(runCatching { PairProof.verify(begin, answer(bad)) }.isFailure)
         }
+    }
+
+    @Test fun revokeBypassesHelloCooldownAndRetryUsesCurrentRpc() {
+        val service = InitialHello()
+        var revoked = false
+        fun exchange(method: String, rpc: String, now: Long): JsonObject {
+            val q = buildJsonObject {
+                put("protocol_version", "ALBP/1"); put("profile", "1-draft2"); put("rpc_id", rpc)
+                put("source", "LAB"); put("source_instance_id", "lab"); put("target_instance_id", "studio")
+                put("pairing_id", "pair"); put("pairing_generation", 1); put("method", method)
+                if (method == "pairing.revoke") put("operation_id", "revoke")
+                put("params", buildJsonObject {
+                    if (method == "bridge.hello") put("challenge", "A".repeat(42) + if (revoked) "E" else "A")
+                })
+            }
+            val bytes = service.reply(AlbpWire.encodeRequest(q), now, paired = { req ->
+                when (req.text("method")) {
+                    "pairing.revoke" -> { revoked = true; buildJsonObject { put("state", "REVOKED") } }
+                    "bridge.hello" -> {
+                        if (revoked) throw AlbpFault("PAIRING_REVOKED")
+                        buildJsonObject { put("role", "STUDIO"); put("instance_id", "studio"); put("proof", "AA") }
+                    }
+                    else -> throw AssertionError()
+                }
+            }) { throw AssertionError() }
+            return AlbpWire.response(q, bytes)
+        }
+        assertTrue("result" in exchange("bridge.hello", "a", 0))
+        assertEquals("PROOF_INVALID", exchange("bridge.hello", "b", 500).obj("error").text("code"))
+        for (rpc in listOf("c", "d")) {
+            assertEquals("REVOKED", exchange("pairing.revoke", rpc, 501).obj("result").text("state"))
+        }
+        assertEquals("PAIRING_REVOKED", exchange("bridge.hello", "e", 1000).obj("error").text("code"))
+        assertEquals("PAIRING_REQUIRED", exchange("bridge.health", "f", 1001).obj("error").text("code"))
+    }
+
+    @Test fun stopAlwaysOverridesPairedMarker() {
+        val paired = buildJsonObject { put("paired", true) }
+        PairProof.active(paired)
+        for (code in listOf("REVOKED", "PAIRING_REVOKED", "EXPIRED", "INSTANCE_CHANGED", "PAIRING_STALE")) {
+            val stale = JsonObject(paired + ("stop" to JsonPrimitive(code)))
+            val fault = runCatching { PairProof.active(stale) }.exceptionOrNull() as AlbpFault
+            assertEquals(if (code.endsWith("REVOKED")) "PAIRING_REVOKED" else "PAIRING_STALE", fault.code)
+        }
+        assertTrue(runCatching { PairProof.active(buildJsonObject { put("paired", false) }) }.isFailure)
     }
 }

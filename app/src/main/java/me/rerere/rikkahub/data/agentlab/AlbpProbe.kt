@@ -36,6 +36,7 @@ internal object AlbpProbe {
         UNAVAILABLE("未提供可绑定的 ALBP 服务"),
         MISMATCH("身份不匹配，请核对安装来源和签名"),
         INCOMPATIBLE("协议不兼容或响应无效，需 ALBP/1 · 1-draft2"),
+        RECORD("已有配对记录或未决状态，请使用配对 / 签名身份核对"),
         CANDIDATE("初始 hello 通过。检查不建立配对或授权，未验证反向握手"),
         DENIED("对端拒绝检查，未验证信任"),
         LOST("连接中断，检查结果未知"),
@@ -124,11 +125,11 @@ internal object AlbpProbe {
         }
     }
 
-    suspend fun pair(app: Context, approval: String?): FirstPair.View = withContext(Dispatchers.Main.immediate) {
+    suspend fun pair(app: Context, approval: String?, pairedOnly: Boolean = false): FirstPair.View = withContext(Dispatchers.Main.immediate) {
         if (Build.VERSION.SDK_INT < 28 || app.packageName != AlbpClient.STUDIO_APPLICATION_ID) {
             return@withContext FirstPair.View("需要正式版 Studio 和 Android 9 或更高版本")
         }
-        val step = FirstPair(app, approval)
+        val step = FirstPair(app, approval, pairedOnly)
         val status = try {
             withTimeoutOrNull(5000L) { connect(app, step) } ?: Status.TIMEOUT
         } catch (e: CancellationException) {
@@ -170,10 +171,19 @@ internal object AlbpProbe {
                             else -> {
                                 val send: (ByteArray) -> ByteArray? = { bytes ->
                                     if (inspect(app, target) == null && binder.isBinderAlive && result.isActive)
-                                        IAlbpBridge.Stub.asInterface(binder).exchange(bytes) else null
+                                        IAlbpBridge.Stub.asInterface(binder).exchange(bytes)?.takeIf {
+                                            result.isActive && binder.isBinderAlive && inspect(app, target) == null
+                                        } else null
                                 }
-                                if (step == null) hello(AlbpInstallation.instance(app), send)
-                                else {
+                                if (step == null) {
+                                    val local = try {
+                                        FirstPair(app, null).initialInstance()
+                                    } catch (_: AlbpFault) {
+                                        result.complete(Status.RECORD)
+                                        return@execute
+                                    }
+                                    hello(local, send)
+                                } else {
                                     step.run(send)
                                     Status.CANDIDATE
                                 }

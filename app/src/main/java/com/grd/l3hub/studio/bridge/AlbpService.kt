@@ -6,11 +6,22 @@ import android.content.ComponentName
 import android.content.Intent
 import android.os.*
 import lab.agent.bridge.v1.IAlbpBridge
+import kotlinx.coroutines.*
 import me.rerere.rikkahub.data.agentlab.*
 
 class AlbpService : Service() {
     private companion object {
         val hello = InitialHello()
+        private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+        private var nextProbe = 0L
+
+        @Synchronized
+        fun schedule(app: Application) {
+            val now = SystemClock.elapsedRealtime()
+            if (now < nextProbe) return
+            nextProbe = now + 120_000L // Bound reciprocal probes; no cached trust.
+            scope.launch { AlbpProbe.pair(app, null, pairedOnly = true) }
+        }
     }
 
     override fun onBind(intent: Intent): IBinder? {
@@ -61,8 +72,12 @@ class AlbpService : Service() {
             authenticate()
             val token = Binder.clearCallingIdentity()
             return try {
-                hello.reply(request ?: byteArrayOf(), SystemClock.elapsedRealtime()) {
-                    AlbpInstallation.instance(this@AlbpService)
+                hello.reply(request ?: byteArrayOf(), SystemClock.elapsedRealtime(), paired = { q ->
+                    FirstPair(application, null).incoming(q).also { body ->
+                        if ("proof" in body) schedule(application)
+                    }
+                }) {
+                    FirstPair(application, null).initialInstance()
                 }
             } finally {
                 Binder.restoreCallingIdentity(token)
