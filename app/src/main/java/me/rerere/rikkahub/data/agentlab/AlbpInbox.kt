@@ -16,7 +16,7 @@ import java.util.UUID
 internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpenHelper(
     context.applicationContext,
     File(context.noBackupFilesDir, "albp-${databaseId ?: "studio"}.db").absolutePath,
-    null, 2,
+    null, 3,
 ) {
     override fun onConfigure(db: SQLiteDatabase) {
         db.setForeignKeyConstraintsEnabled(true)
@@ -42,10 +42,25 @@ internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpe
             signal TEXT NOT NULL, digest TEXT NOT NULL,
             PRIMARY KEY(source,gen,stream,seq), FOREIGN KEY(task,run) REFERENCES runs(task,run))""")
         createHints(db)
+        addReferences(db)
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        check(oldVersion == 1 && newVersion == 2)
+        check(oldVersion in 1..2 && newVersion == 3)
+        if (oldVersion == 1) migrateLegacy(db)
+        addReferences(db)
+    }
+
+    // Keep all v2 keys and foreign keys intact. Old eid values are bare UUIDs;
+    // new internal keys use ':' (outside the wire alphabet) to namespace by source.
+    private fun addReferences(db: SQLiteDatabase) {
+        db.execSQL("ALTER TABLE hints ADD COLUMN request_id TEXT")
+        db.execSQL("ALTER TABLE events ADD COLUMN wire_id TEXT")
+        db.execSQL("UPDATE events SET wire_id=eid")
+        db.execSQL("CREATE UNIQUE INDEX source_event ON events(source,wire_id)")
+    }
+
+    private fun migrateLegacy(db: SQLiteDatabase) {
         // Keep both legacy keys and the old high-water evidence. No v1 prefix is reliable.
         db.execSQL("ALTER TABLE marks RENAME TO legacy_marks")
         db.execSQL("""CREATE TABLE marks(source TEXT NOT NULL, gen INTEGER NOT NULL, stream TEXT NOT NULL,
@@ -83,7 +98,7 @@ internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpe
     private fun SQLiteDatabase.rows(sql: String, vararg args: Any): Cursor =
         rawQuery(sql, args.map { it.toString() }.toTypedArray())
 
-    private fun SQLiteDatabase.generation(source: UUID): Long =
+    private fun SQLiteDatabase.generation(source: String): Long =
         rows("SELECT gen FROM peers WHERE source=?", source).use { if (it.moveToFirst()) it.getLong(0) else 0L }
 
     fun installLocalGeneration(peer: Peer) = committed {
@@ -113,7 +128,8 @@ internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpe
         attempt.task, attempt.run, owner.conversation, owner.agent, owner.peer.instance, owner.peer.generation,
     ).use { if (it.moveToFirst()) it.getInt(0) == 1 else null }
 
-    fun rotate(owner: Owner, expected: Attempt, next: UUID) = committed {
+    fun rotate(owner: Owner, expected: Attempt, next: String) = committed {
+        Attempt(expected.task, next) // validate before writing
         require(current(owner, expected) == true)
         execSQL("INSERT INTO runs VALUES(?,?)", arrayOf(expected.task.toString(), next.toString()))
         execSQL("UPDATE tasks SET active_run=? WHERE task=?", arrayOf(next.toString(), expected.task.toString()))
@@ -124,22 +140,23 @@ internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpe
         execSQL("UPDATE tasks SET stopped=1 WHERE task=?", arrayOf(expected.task.toString()))
     }
 
-    private val projection = """SELECT e.task,e.run,e.stream,e.seq,e.eid,e.signal,e.digest,
+    private val projection = """SELECT e.task,e.run,e.stream,e.seq,e.wire_id,e.signal,e.digest,
         h.target,h.pairing,h.correlation,h.created,h.expires,h.operation,h.receipt,h.state,h.token,
-        t.conversation,t.agent,e.source,e.gen FROM events e JOIN tasks t ON t.task=e.task
+        t.conversation,t.agent,e.source,e.gen,h.request_id FROM events e JOIN tasks t ON t.task=e.task
         LEFT JOIN hints h ON h.eid=e.eid"""
 
     private fun Cursor.uuid(i: Int): UUID = UUID.fromString(getString(i))
 
     private fun Cursor.envelope() = Envelope(
-        Attempt(UUID.fromString(getString(0)), UUID.fromString(getString(1))),
-        UUID.fromString(getString(2)), getLong(3), UUID.fromString(getString(4)),
+        Attempt(getString(0), getString(1)),
+        getString(2), getLong(3), getString(4),
         Signal.valueOf(getString(5)), getString(6),
-        if (isNull(7)) null else OperationHint(uuid(7), uuid(8), uuid(9), getLong(10),
-            if (isNull(11)) null else getLong(11), uuid(12), if (isNull(13)) null else uuid(13)),
+        if (isNull(7)) null else OperationHint(getString(7), getString(8), getString(9), getLong(10),
+            if (isNull(11)) null else getLong(11),
+            getString(12).ifEmpty { null }, getString(13), getString(20)),
     )
 
-    private fun SQLiteDatabase.mark(peer: Peer, stream: UUID): Watermark = rows(
+    private fun SQLiteDatabase.mark(peer: Peer, stream: String): Watermark = rows(
         "SELECT frontier,highest FROM marks WHERE source=? AND gen=? AND stream=?",
         peer.instance, peer.generation, stream,
     ).use { if (it.moveToFirst()) Watermark(it.getLong(0), it.getLong(1)) else Watermark(0, 0) }
@@ -153,25 +170,28 @@ internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpe
         val gen = peer.generation
         val stream = event.stream.toString()
         val hits = rows(
-            """$projection WHERE e.eid=? OR (e.source=? AND e.gen=? AND e.stream=? AND e.seq=?)""",
-            event.eventId, source, gen, stream, event.sequence,
+            """$projection WHERE (e.source=? AND e.wire_id=?) OR (e.source=? AND e.gen=? AND e.stream=? AND e.seq=?)""",
+            source, event.eventId, source, gen, stream, event.sequence,
         ).use { cursor -> buildList { while (cursor.moveToNext()) add(cursor.envelope()) } }
         // Task identity is globally unique and fixes peer and generation immutably.
         val match = classify(event, hits)
         if (match == Match.COLLISION) return@committed Receipt.Conflict
         var mark = mark(peer, event.stream)
         if (match == Match.NEW) {
-            execSQL("INSERT INTO events VALUES(?,?,?,?,?,?,?,?,?)",
-                arrayOf<Any>(source, gen, stream, event.sequence, event.eventId.toString(),
-                    event.attempt.task.toString(), event.attempt.run.toString(), event.signal.name, event.digest))
+            val key = "$source:${event.eventId}"
+            execSQL("INSERT INTO events VALUES(?,?,?,?,?,?,?,?,?,?)",
+                arrayOf<Any>(source, gen, stream, event.sequence, key,
+                    event.attempt.task.toString(), event.attempt.run.toString(), event.signal.name, event.digest, event.eventId))
             val values = android.content.ContentValues().apply {
-                put("eid", event.eventId.toString())
+                put("eid", key)
                 put("target", hint.target.toString())
                 put("pairing", hint.pairing.toString())
                 put("correlation", hint.correlation.toString())
                 put("created", hint.createdAt)
                 hint.expiresAt?.let { put("expires", it) }
-                put("operation", hint.operation.toString())
+                // v2 operation is NOT NULL; empty is outside the ID alphabet.
+                put("operation", hint.operation.orEmpty())
+                hint.request?.let { put("request_id", it) }
                 hint.receipt?.let { put("receipt", it.toString()) }
             }
             check(insertOrThrow("hints", null, values) != -1L)
@@ -188,7 +208,7 @@ internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpe
             execSQL("INSERT OR REPLACE INTO marks VALUES(?,?,?,?,?)",
                 arrayOf<Any>(source, gen, stream, mark.through, mark.highest))
         }
-        val stored = requireNotNull(item(event.eventId))
+        val stored = requireNotNull(item(peer, event.eventId))
         check(stored.owner == owner && stored.event == event && mark(peer, event.stream) == mark)
         Receipt.Ack(peer, event.stream, event.eventId, match == Match.REPLAY,
             mark.through, mark.firstMissing, stored.delivery)
@@ -197,8 +217,10 @@ internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpe
     // Marks are peer/generation scoped, but do not encode pairing or target.
     // Check the durable rows, including consumed items and buffered successors.
     fun trustedPrefix(route: AlbpRoute): Long? = committed {
-        if (current(route.owner, route.attempt) != true) return@committed null
-        val peer = route.owner.peer
+        val peer = route.peer
+        if (route.tasks.none { (attempt, task) ->
+                task.owner.peer == peer && current(task.owner, attempt) == true
+            }) return@committed null
         val end = mark(peer, route.stream).through
         var seen = 0L
         rows("""$projection WHERE e.source=? AND e.gen=? AND e.stream=? ORDER BY e.seq""",
@@ -220,12 +242,12 @@ internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpe
     }
 
     // Recover the frontier after restart without relying on the last transport response.
-    fun watermark(owner: Owner, attempt: Attempt, stream: UUID): Watermark? = committed {
+    fun watermark(owner: Owner, attempt: Attempt, stream: String): Watermark? = committed {
         if (current(owner, attempt) == null) null else mark(owner.peer, stream)
     }
 
     // A snapshot, not an execution grant. Recheck lifecycle even for previously READY events.
-    fun inspect(owner: Owner, attempt: Attempt, stream: UUID, sequence: Long): Pair<Envelope, Delivery>? = committed {
+    fun inspect(owner: Owner, attempt: Attempt, stream: String, sequence: Long): Pair<Envelope, Delivery>? = committed {
         rows("""$projection WHERE e.source=? AND e.gen=? AND e.stream=? AND e.seq=? AND e.task=? AND e.run=?""",
             owner.peer.instance, owner.peer.generation, stream, sequence, attempt.task, attempt.run,
         ).use { cursor ->
@@ -236,7 +258,7 @@ internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpe
     }
 
     private fun SQLiteDatabase.readItem(c: Cursor): InboxItem {
-        val owner = Owner(c.uuid(16), c.uuid(17), Peer(c.uuid(18), c.getLong(19)))
+        val owner = Owner(c.uuid(16), c.uuid(17), Peer(c.getString(18), c.getLong(19)))
         val event = c.envelope()
         val state = if (c.isNull(14)) Handling.LEGACY else Handling.valueOf(c.getString(14))
         val eligible = state == Handling.PENDING && event.recoverable() &&
@@ -245,7 +267,8 @@ internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpe
         return InboxItem(owner, event, state, mark(owner.peer, event.stream).delivery(event.sequence, eligible))
     }
 
-    private fun SQLiteDatabase.item(id: UUID): InboxItem? = rows("$projection WHERE e.eid=?", id).use {
+    private fun SQLiteDatabase.item(peer: Peer, id: String): InboxItem? =
+        rows("$projection WHERE e.source=? AND e.wire_id=?", peer.instance, id).use {
         if (it.moveToFirst()) readItem(it) else null
     }
 
@@ -257,19 +280,19 @@ internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpe
         }
     }
 
-    fun claim(owner: Owner, id: UUID): InboxClaim? = committed {
-        val row = item(id) ?: return@committed null
+    fun claim(owner: Owner, id: String): InboxClaim? = committed {
+        val row = item(owner.peer, id) ?: return@committed null
         if (row.owner != owner || row.delivery != Delivery.READY) return@committed null
         val token = UUID.randomUUID()
-        execSQL("UPDATE hints SET state='CLAIMED',token=? WHERE eid=? AND state='PENDING'",
-            arrayOf(token.toString(), id.toString()))
+        execSQL("UPDATE hints SET state='CLAIMED',token=? WHERE eid=(SELECT eid FROM events WHERE source=? AND wire_id=?) AND state='PENDING'",
+            arrayOf(token.toString(), owner.peer.instance, id))
         InboxClaim(row.copy(handling = Handling.CLAIMED, delivery = Delivery.EVIDENCE_ONLY), token)
     }
 
     // Local bookkeeping only. Failure and uncertainty require reconciliation, never automatic replay.
     fun finish(claim: InboxClaim, consumed: Boolean): Boolean = committed {
         val id = claim.item.event.eventId
-        val row = item(id) ?: return@committed false
+        val row = item(claim.item.owner.peer, id) ?: return@committed false
         if (row != claim.item || row.handling != Handling.CLAIMED) return@committed false
         val state = when {
             current(row.owner, row.event.attempt) != true ||
@@ -277,10 +300,11 @@ internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpe
             consumed -> Handling.CONSUMED
             else -> Handling.FAILED
         }
-        compileStatement("UPDATE hints SET state=?,token=NULL WHERE eid=? AND state='CLAIMED' AND token=?").use {
+        compileStatement("UPDATE hints SET state=?,token=NULL WHERE eid=(SELECT eid FROM events WHERE source=? AND wire_id=?) AND state='CLAIMED' AND token=?").use {
             it.bindString(1, state.name)
-            it.bindString(2, id.toString())
-            it.bindString(3, claim.token.toString())
+            it.bindString(2, row.owner.peer.instance)
+            it.bindString(3, id)
+            it.bindString(4, claim.token.toString())
             it.executeUpdateDelete() == 1 && state != Handling.UNKNOWN
         }
     }

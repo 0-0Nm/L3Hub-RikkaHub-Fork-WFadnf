@@ -3,43 +3,51 @@ package me.rerere.rikkahub.data.agentlab
 import java.util.UUID
 
 // ALBP/1 local projection only. No deserializer, credentials, body, model text or transport status.
-internal data class Peer(val instance: UUID, val generation: Long) {
-    init { require(generation > 0) }
+private val externalId = Regex("[A-Za-z0-9_-]{1,96}")
+internal data class Peer(val instance: String, val generation: Long) {
+    init { require(externalId.matches(instance) && generation > 0) }
 }
 
 // Supplied by the native owner, never derived from an event or from conversation content.
 internal data class Owner(val conversation: UUID, val agent: UUID, val peer: Peer)
-internal data class Attempt(val task: UUID, val run: UUID)
-internal enum class Signal { PROGRESS, RESULT_OFFERED, FAILURE_REPORTED }
-// Local operation-status hints only, not a wire codec or a promise of other event mappings.
+internal data class Attempt(val task: String, val run: String) {
+    init { require(externalId.matches(task) && externalId.matches(run)) }
+}
+internal enum class Signal { PROGRESS, RESULT_OFFERED, FAILURE_REPORTED, WORKSPACE_REQUESTED }
+// Local event references only, not a wire codec or a promise of other event mappings.
 internal data class OperationHint(
-    val target: UUID,
-    val pairing: UUID,
-    val correlation: UUID,
+    val target: String,
+    val pairing: String,
+    val correlation: String,
     val createdAt: Long,
     val expiresAt: Long?,
-    val operation: UUID,
-    val receipt: UUID?,
+    val operation: String?,
+    val receipt: String?,
+    val request: String? = null,
 ) {
-    fun validFor(signal: Signal): Boolean = createdAt in 0L..9007199254740991L &&
+    fun validFor(signal: Signal): Boolean =
+        listOfNotNull(target, pairing, correlation, operation, receipt, request).all { externalId.matches(it) } &&
+        createdAt in 0L..9007199254740991L &&
         (expiresAt == null || expiresAt in createdAt..9007199254740991L) && when (signal) {
-            Signal.RESULT_OFFERED -> receipt != null // operation.committed
-            Signal.FAILURE_REPORTED -> receipt == null // operation.failed
+            Signal.RESULT_OFFERED -> operation != null && receipt != null // operation.committed
+            Signal.FAILURE_REPORTED -> operation != null && receipt == null // operation.failed
+            Signal.WORKSPACE_REQUESTED -> request != null
             Signal.PROGRESS -> false
         }
 }
 
 internal data class Envelope(
     val attempt: Attempt,
-    val stream: UUID,
+    val stream: String,
     val sequence: Long,
-    val eventId: UUID,
+    val eventId: String,
     val signal: Signal,
     // Adapter fingerprint remains part of collision detection, never a substitute for the hint.
     val digest: String,
     val hint: OperationHint? = null, // null only for v1 evidence or rejected input
 ) {
     init {
+        require(externalId.matches(stream) && externalId.matches(eventId))
         require(sequence in 1 until Long.MAX_VALUE)
         require(digest.length == 64 && digest.all { it in '0'..'9' || it in 'a'..'f' })
     }
@@ -52,8 +60,8 @@ internal sealed interface Receipt {
     data object Conflict : Receipt
     data class Ack(
         val source: Peer,
-        val stream: UUID,
-        val eventId: UUID,
+        val stream: String,
+        val eventId: String,
         val duplicate: Boolean,
         val contiguousThrough: Long,
         val firstMissing: Long?,

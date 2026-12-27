@@ -6,7 +6,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class AlbpPolicyTest {
-    private fun id() = UUID.randomUUID()
+    private fun id() = UUID.randomUUID().toString()
     private val event = Envelope(Attempt(id(), id()), id(), 1, id(), Signal.PROGRESS, "a".repeat(64))
 
     @Test fun onlyExactReplayIsIdempotent() {

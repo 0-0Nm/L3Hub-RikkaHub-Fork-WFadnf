@@ -11,10 +11,10 @@ import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class AlbpInboxTest {
-    private fun id() = UUID.randomUUID()
+    private fun id() = UUID.randomUUID().toString()
     private val context = InstrumentationRegistry.getInstrumentation().targetContext
-    private val databaseId = id()
-    private val owner = Owner(id(), id(), Peer(id(), 1))
+    private val databaseId = UUID.randomUUID()
+    private val owner = Owner(UUID.randomUUID(), UUID.randomUUID(), Peer(id(), 1))
     private val attempt = Attempt(id(), id())
     private val first = Envelope(attempt, id(), 1, id(), Signal.RESULT_OFFERED, "a".repeat(64),
         OperationHint(id(), id(), id(), 1, null, id(), id()))
@@ -46,7 +46,7 @@ class AlbpInboxTest {
     }
 
     @Test fun scopedLifecycleNeverResurrects() {
-        for (wrong in listOf(owner.copy(agent = id()), owner.copy(conversation = id()),
+        for (wrong in listOf(owner.copy(agent = UUID.randomUUID()), owner.copy(conversation = UUID.randomUUID()),
             owner.copy(peer = Peer(id(), 1)), owner.copy(peer = owner.peer.copy(generation = 2)))) {
             assertEquals(Receipt.Unbound, inbox.receive(wrong, first))
         }
@@ -104,7 +104,7 @@ class AlbpInboxTest {
         assertEquals(owner, row.owner)
         val claim = requireNotNull(inbox.claim(row.owner, row.event.eventId))
         assertNull(inbox.claim(row.owner, row.event.eventId))
-        assertFalse(inbox.finish(claim.copy(token = id()), true))
+        assertFalse(inbox.finish(claim.copy(token = UUID.randomUUID()), true))
         assertTrue(inbox.finish(claim, true))
         assertFalse(inbox.finish(claim, true))
         reopen()
@@ -139,13 +139,44 @@ class AlbpInboxTest {
         assertEquals(Watermark(0, 0), inbox.watermark(owner, attempt, first.stream))
     }
 
-    @Test fun oldSummariesAreEvidenceNotReliablePrefix() {
-        inbox.receive(owner, first)
+    private fun historicalSchema(versionNumber: Int) {
         inbox.writableDatabase.apply {
-            execSQL("DROP TABLE hints") // recreate the exact v1 schema
-            version = 1
+            execSQL("DROP TABLE hints")
+            execSQL("ALTER TABLE events RENAME TO fixture_events")
+            execSQL("""CREATE TABLE events(source TEXT NOT NULL, gen INTEGER NOT NULL, stream TEXT NOT NULL,
+                seq INTEGER NOT NULL, eid TEXT NOT NULL UNIQUE, task TEXT NOT NULL, run TEXT NOT NULL,
+                signal TEXT NOT NULL, digest TEXT NOT NULL, PRIMARY KEY(source,gen,stream,seq),
+                FOREIGN KEY(task,run) REFERENCES runs(task,run))""")
+            execSQL("INSERT INTO events SELECT source,gen,stream,seq,wire_id,task,run,signal,digest FROM fixture_events")
+            execSQL("DROP TABLE fixture_events")
+            if (versionNumber == 2) {
+                execSQL("""CREATE TABLE hints(eid TEXT PRIMARY KEY NOT NULL REFERENCES events(eid), target TEXT NOT NULL,
+                    pairing TEXT NOT NULL, correlation TEXT NOT NULL, created INTEGER NOT NULL, expires INTEGER,
+                    operation TEXT NOT NULL, receipt TEXT, state TEXT NOT NULL DEFAULT 'PENDING', token TEXT)""")
+                val h = requireNotNull(first.hint)
+                execSQL("INSERT INTO hints VALUES(?,?,?,?,1,NULL,?,?,'PENDING',NULL)",
+                    arrayOf(first.eventId, h.target, h.pairing, h.correlation, h.operation, h.receipt))
+            }
+            version = versionNumber
         }
         reopen()
+    }
+
+    @Test fun v2OperationAndFrontierSurviveUpgrade() {
+        inbox.receive(owner, first)
+        historicalSchema(2)
+        assertEquals(first, inbox.outstanding().single().event)
+        assertTrue((inbox.receive(owner, first) as Receipt.Ack).duplicate)
+        val request = second.copy(signal = Signal.WORKSPACE_REQUESTED,
+            hint = second.hint!!.copy(operation = null, receipt = null, request = "Req_2"))
+        assertEquals(2L, (inbox.receive(owner, request) as Receipt.Ack).contiguousThrough)
+        reopen()
+        assertEquals(listOf(first, request), inbox.outstanding().map { it.event })
+    }
+
+    @Test fun oldSummariesAreEvidenceNotReliablePrefix() {
+        inbox.receive(owner, first)
+        historicalSchema(1)
         assertEquals(Handling.LEGACY, inbox.outstanding().single().handling)
         assertEquals(Receipt.Conflict, inbox.receive(owner, first))
         assertEquals(0L, (inbox.receive(owner, second) as Receipt.Ack).contiguousThrough)
