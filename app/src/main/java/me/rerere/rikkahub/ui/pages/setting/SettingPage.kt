@@ -123,6 +123,7 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
     val probeContext = LocalContext.current.applicationContext
+    var capabilityLabel by remember { mutableStateOf("仅检查已有配对，不授权、不发票、不启动模型") }
     var checkingLab by remember { mutableStateOf(false) }
     var labResult by remember { mutableStateOf("点击只读检查，不配对、不授权") }
     var pairing by remember { mutableStateOf(false) }
@@ -444,6 +445,24 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
                         leadingContent = { CardGroupIcon(HugeIcons.Link01, containerColor = containerColor, contentColor = contentColor) },
                         headlineContent = { Text("AgentLab · 配对 / 签名身份核对") },
                         supportingContent = { Text(if (pairing) "正在核对…" else pairLabel) },
+                    )
+                    item(
+                        onClick = {
+                            if (!checkingLab && !pairing && prompt == null) {
+                                checkingLab = true
+                                capabilityLabel = "检查未完成，业务关闭"
+                                scope.launch {
+                                    try {
+                                        capabilityLabel = AlbpProbe.capabilities(probeContext).label
+                                    } finally {
+                                        checkingLab = false
+                                    }
+                                }
+                            }
+                        },
+                        leadingContent = { CardGroupIcon(HugeIcons.Link01, containerColor = containerColor, contentColor = contentColor) },
+                        headlineContent = { Text("AgentLab · 只读能力检查") },
+                        supportingContent = { Text(capabilityLabel) },
                     )
                     item(
                         onClick = { relayOptions = true },

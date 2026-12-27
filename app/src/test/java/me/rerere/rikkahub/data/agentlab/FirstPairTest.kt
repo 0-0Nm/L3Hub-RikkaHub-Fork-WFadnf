@@ -104,7 +104,23 @@ class FirstPairTest {
         fun result(message: String) = buildJsonObject {
             put("role", "LAB"); put("instance_id", "lab"); put("proof", answer(message).getValue("proof"))
         }
-        PairProof.labHello(t, q, result("L\n$t\n$challenge"))
+        val signed = result("L\n$t\n$challenge")
+        PairProof.labHello(t, q, signed)
+        val paired = buildJsonObject { put("state", "PAIRED"); put("generation", 1) }
+        var calls = 0
+        fun attempt(check: OnlineCheck, status: JsonObject = paired, current: () -> Boolean = { true }) =
+            check.discover(t, q, signed, status, current) { calls++; buildJsonObject {} }
+        val one = OnlineCheck { true }
+        assertTrue(attempt(one).contains("未查询能力"))
+        assertTrue(runCatching { attempt(one) }.isFailure)
+        assertTrue(runCatching { attempt(OnlineCheck { false }) }.isFailure)
+        assertTrue(runCatching { attempt(OnlineCheck { true }.also { it.close() }) }.isFailure)
+        for (changed in listOf("generation" to JsonPrimitive(2), "state" to JsonPrimitive("REVOKED"))) {
+            assertTrue(runCatching { attempt(OnlineCheck { true }, JsonObject(paired + changed)) }.isFailure)
+        }
+        var reads = 0
+        assertTrue(runCatching { attempt(OnlineCheck { true }) { ++reads == 1 } }.isFailure)
+        assertEquals(0, calls)
         for (bad in listOf("L\n$t", "S\n$t\n$challenge", "L\n$t\n$a", "L\n$t\n$challenge\n")) {
             assertTrue(runCatching { PairProof.labHello(t, q, result(bad)) }.isFailure)
         }
@@ -154,6 +170,27 @@ class FirstPairTest {
         }
         assertEquals("PAIRING_REVOKED", exchange("bridge.hello", "e", 1000).obj("error").text("code"))
         assertEquals("PAIRING_REQUIRED", exchange("bridge.health", "f", 1001).obj("error").text("code"))
+    }
+
+    @Test fun loopbackDeclarationIsNotBusinessScope() {
+        val body = buildJsonObject {
+            putJsonArray("methods") { add(JsonPrimitive("bridge.capabilities")); add(JsonPrimitive("call.issue")) }
+            putJsonArray("tools") { add(JsonPrimitive("untrusted")) }
+            putJsonArray("capabilities") {}; putJsonArray("event_types") {}
+            put("mcp_port", 65535); put("mcp_path", "/albp/v1/mcp")
+        }
+        val summary = OnlineCheck.summarize(body)
+        assertTrue(summary.contains("127.0.0.1:65535/albp/v1/mcp"))
+        assertTrue(summary.contains("bridge.capabilities"))
+        assertFalse(summary.contains("call.issue") || summary.contains("untrusted"))
+        for (bad in listOf("mcp_port" to JsonPrimitive(0), "mcp_port" to JsonPrimitive(65536),
+            "mcp_path" to JsonPrimitive("//host/albp/v1/mcp"), "mcp_path" to JsonPrimitive("/albp/v1/mcp?x"),
+            "mcp_host" to JsonPrimitive("localhost"))) {
+            assertTrue(runCatching { OnlineCheck.summarize(JsonObject(body + bad)) }.isFailure)
+        }
+        for (key in listOf("mcp_port", "mcp_path")) {
+            assertTrue(runCatching { OnlineCheck.summarize(JsonObject(body - key)) }.isFailure)
+        }
     }
 
     @Test fun stopAlwaysOverridesPairedMarker() {
