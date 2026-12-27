@@ -24,7 +24,7 @@ import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
-// No pairing tuple, credential or business lease. One initial hello only.
+// Check remains initial hello only. Pairing shares the bounded worker, never a lease.
 internal object AlbpProbe {
     private const val PIN = "3b2864442355767f3d1e99ee5bbfd7289ddc798b5660e92430ec2d22fa52c29c"
     private const val LAB = AlbpClient.LAB_APPLICATION_ID
@@ -36,7 +36,7 @@ internal object AlbpProbe {
         UNAVAILABLE("未提供可绑定的 ALBP 服务"),
         MISMATCH("身份不匹配，请核对安装来源和签名"),
         INCOMPATIBLE("协议不兼容或响应无效，需 ALBP/1 · 1-draft2"),
-        CANDIDATE("出站初始 hello 通过，未配对、未授权。反向握手和能力清单未验证"),
+        CANDIDATE("初始 hello 通过。检查不建立配对或授权，未验证反向握手"),
         DENIED("对端拒绝检查，未验证信任"),
         LOST("连接中断，检查结果未知"),
         TIMEOUT("检查超时，结果未知"),
@@ -124,7 +124,22 @@ internal object AlbpProbe {
         }
     }
 
-    private suspend fun connect(app: Context): Status {
+    suspend fun pair(app: Context, approval: String?): FirstPair.View = withContext(Dispatchers.Main.immediate) {
+        if (Build.VERSION.SDK_INT < 28 || app.packageName != AlbpClient.STUDIO_APPLICATION_ID) {
+            return@withContext FirstPair.View("需要正式版 Studio 和 Android 9 或更高版本")
+        }
+        val step = FirstPair(app, approval)
+        val status = try {
+            withTimeoutOrNull(5000L) { connect(app, step) } ?: Status.TIMEOUT
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            Status.LOST
+        }
+        if (status == Status.CANDIDATE) step.view else FirstPair.View("${status.label}。配对未核实，请重新核对状态")
+    }
+
+    private suspend fun connect(app: Context, step: FirstPair? = null): Status {
         if (occupied.get()) return Status.BUSY
         val target = ComponentName(LAB, AlbpClient.LAB_SERVICE)
         withContext(Dispatchers.IO) { inspect(app, target) }?.let { return it }
@@ -152,9 +167,16 @@ internal object AlbpProbe {
                             !result.isActive || !binder.isBinderAlive -> Status.LOST
                             binder.interfaceDescriptor != AlbpClient.DESCRIPTOR -> Status.INCOMPATIBLE
                             !result.isActive -> Status.LOST
-                            else -> hello(AlbpInstallation.instance(app)) { bytes ->
-                                if (result.isActive && binder.isBinderAlive) IAlbpBridge.Stub.asInterface(binder).exchange(bytes)
-                                else null
+                            else -> {
+                                val send: (ByteArray) -> ByteArray? = { bytes ->
+                                    if (inspect(app, target) == null && binder.isBinderAlive && result.isActive)
+                                        IAlbpBridge.Stub.asInterface(binder).exchange(bytes) else null
+                                }
+                                if (step == null) hello(AlbpInstallation.instance(app), send)
+                                else {
+                                    step.run(send)
+                                    Status.CANDIDATE
+                                }
                             }
                         }
                         result.complete(if (binder.isBinderAlive) status else Status.LOST)

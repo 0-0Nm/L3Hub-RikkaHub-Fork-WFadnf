@@ -13,7 +13,30 @@ import java.util.UUID
 
 internal object AlbpInstallation {
     private const val STORE = "AndroidKeyStore"
-    fun instance(context: Context) = load(context.noBackupFilesDir, "albp.studio.p256.v1")
+    private const val ALIAS = "albp.studio.p256.v1"
+    fun instance(context: Context) = load(context.noBackupFilesDir, ALIAS)
+
+    fun pairingKey(context: Context, expected: String): String {
+        check(instance(context) == expected)
+        val store = KeyStore.getInstance(STORE).apply { load(null) }
+        val bytes = store.getCertificate(ALIAS).publicKey.encoded
+        check(instance(context) == expected)
+        return Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
+    }
+
+    fun confirm(context: Context, transcript: String): String {
+        val fields = transcript.split('\n')
+        require(fields.size == 9 && fields[0] == "ALBP/1" && fields[2] == "1")
+        check(pairingKey(context, fields[3]) == fields[5])
+        val store = KeyStore.getInstance(STORE).apply { load(null) }
+        val proof = Signature.getInstance("SHA256withECDSA").run {
+            initSign(store.getKey(ALIAS, null) as PrivateKey)
+            update("S\n$transcript".toByteArray())
+            sign()
+        }
+        check(pairingKey(context, fields[3]) == fields[5])
+        return Base64.getUrlEncoder().withoutPadding().encodeToString(proof)
+    }
 
     // One writer across both threads and processes. Never adopt 429's unsigned ID.
     @Synchronized

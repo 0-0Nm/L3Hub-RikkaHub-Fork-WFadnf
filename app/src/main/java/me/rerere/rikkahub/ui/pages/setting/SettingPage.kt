@@ -50,6 +50,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.launch
 import me.rerere.rikkahub.data.agentlab.AlbpProbe
+import me.rerere.rikkahub.data.agentlab.FirstPair
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.AiMagic
 import me.rerere.hugeicons.stroke.Alert01
@@ -124,6 +125,37 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
     val probeContext = LocalContext.current.applicationContext
     var checkingLab by remember { mutableStateOf(false) }
     var labResult by remember { mutableStateOf("点击只读检查，不配对、不授权") }
+    var pairing by remember { mutableStateOf(false) }
+    var prompt by remember { mutableStateOf<FirstPair.View?>(null) }
+    var pairLabel by remember { mutableStateOf("检查 ≠ 配对 ≠ 工程授权。仅手动发起或核对状态") }
+    prompt?.let { page ->
+        val digest = page.digest
+        AnimatedAlertDialog(
+            onDismissRequest = { prompt = null },
+            title = { Text("首次配对 · AgentLab") },
+            text = { Text("目标：lab.agent.local\n" + if (digest == null)
+                "无记录时发起配对，有记录时先查状态。仅核对实例，不授予工程权限，不启动模型。"
+                else "${page.label}\n摘要：${digest.take(16)}\n请核对两端目标与摘要。先在 AgentLab 本机确认，完全一致才继续。配对不授予工程权限。") },
+            confirmButton = {
+                TextButton(onClick = {
+                    if (!checkingLab && !pairing && prompt === page) {
+                        pairing = true
+                        prompt = null
+                        scope.launch {
+                            try {
+                                val result = AlbpProbe.pair(probeContext, digest)
+                                pairLabel = result.label
+                                prompt = result.takeIf { it.digest != null }
+                            } finally {
+                                pairing = false
+                            }
+                        }
+                    }
+                }) { Text(if (digest == null) "发起或核对" else "已核对，确认配对") }
+            },
+            dismissButton = { TextButton(onClick = { prompt = null }) { Text("取消") } },
+        )
+    }
     var relayOptions by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(false) }
     if (relayOptions) me.rerere.rikkahub.ui.pages.chat.RelayOptions { relayOptions = false }
     val showProviderWarning = settings.isNotConfigured()
@@ -389,7 +421,7 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
                 ) {
                     item(
                         onClick = {
-                            if (!checkingLab) {
+                            if (!checkingLab && !pairing) {
                                 checkingLab = true
                                 scope.launch {
                                     try {
@@ -405,6 +437,12 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
                         supportingContent = {
                             Text(if (checkingLab) "正在检查签名、服务与协议…" else labResult)
                         },
+                    )
+                    item(
+                        onClick = { if (!checkingLab && !pairing) prompt = FirstPair.View("") },
+                        leadingContent = { CardGroupIcon(HugeIcons.Link01, containerColor = containerColor, contentColor = contentColor) },
+                        headlineContent = { Text("AgentLab · 首次配对 / 状态核对") },
+                        supportingContent = { Text(if (pairing) "正在核对…" else pairLabel) },
                     )
                     item(
                         onClick = { relayOptions = true },
