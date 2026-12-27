@@ -145,4 +145,44 @@ class AlbpWireTest {
         assertSame(AlbpClient.Outcome.Unknown, send())
         assertEquals(3, calls)
     }
+    private fun uid() = java.util.UUID.randomUUID()
+    private val peer = Peer(uid(), 3)
+    private val op = uid()
+    private val other = uid()
+    private val receipt = uid()
+    private val route = AlbpRoute(uid(), uid(), uid(), Owner(uid(), uid(), peer), Attempt(uid(), uid()), setOf(op, other))
+    private val requestBytes = """{"protocol_version":"ALBP/1","profile":"1-draft1","rpc_id":"rpc-1",
+        "source":"STUDIO","source_instance_id":"${route.studio}","target_instance_id":"${peer.instance}",
+        "pairing_id":"${route.pairing}","pairing_generation":3,"method":"events.pull",
+        "params":{"stream_id":"${route.stream}","after_sequence":0,"limit":10}}""".toByteArray()
+    private fun event(n: Int) = """{"protocol_version":"ALBP/1","event_id":"${uid()}","source":"LAB",
+        "source_instance_id":"${peer.instance}","target_instance_id":"${route.studio}","pairing_id":"${route.pairing}",
+        "pairing_generation":3,"stream_id":"${route.stream}","sequence":$n,"created_at":10,"correlation_id":"${uid()}",
+        "task_id":"${route.attempt.task}","run_id":"${route.attempt.run}","payload":{},""" +
+        if (n == 1) """"operation_id":"$op","event_type":"operation.committed","receipt_id":"$receipt"}"""
+        else """"operation_id":"$other","event_type":"operation.failed"}"""
+    private fun pageBytes(vararg rows: String) = """{"protocol_version":"ALBP/1","profile":"1-draft1",
+        "rpc_id":"rpc-1","ok":true,"result":{"events":[${rows.joinToString(",")}],"high_water":2,"has_more":false}}""".toByteArray()
+    @Test fun correlatedOperationBytesRequireNativeIdentity() {
+        val row = event(1)
+        fun read(bytes: ByteArray, local: AlbpRoute = route) =
+            OperationPage.decode(local, requestBytes, bytes).entries().single()
+        val bytes = pageBytes(row)
+        val item = read(bytes)
+        assertEquals(receipt, item.hint?.receipt)
+        assertEquals(item, read(pageBytes(JsonObject(AlbpJson.read(row.toByteArray()).toSortedMap()).toString())))
+        bad { read(String(bytes).replace("rpc-1", "rpc-2").toByteArray()) }
+        bad("SCOPE_DENIED") { read(bytes, route.copy(pairing = uid())) }
+        bad("SCOPE_DENIED") { read(bytes, route.copy(operations = emptySet())) }
+        for (id in listOf(peer.instance, route.studio, route.pairing, route.stream)) {
+            bad { read(pageBytes(row.replace(id.toString(), uid().toString()))) }
+        }
+        for (id in listOf(route.attempt.task, route.attempt.run, op)) {
+            bad("SCOPE_DENIED") { read(pageBytes(row.replace(id.toString(), uid().toString()))) }
+        }
+        bad { read(pageBytes(row.replace("generation\":3", "generation\":4"))) }
+        bad { read(pageBytes(row.replace("operation.committed", "operation.failed"))) }
+        bad("UNSUPPORTED_CAPABILITY") { read(pageBytes(row.replace("operation.committed", "operation.future"))) }
+        bad { read(pageBytes(row.replace(receipt.toString(), "1-1-1-1-1"))) }
+    }
 }

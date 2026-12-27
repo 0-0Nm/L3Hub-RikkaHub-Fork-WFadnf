@@ -194,6 +194,31 @@ internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpe
             mark.through, mark.firstMissing, stored.delivery)
     }
 
+    // Marks are peer/generation scoped, but do not encode pairing or target.
+    // Check the durable rows, including consumed items and buffered successors.
+    fun trustedPrefix(route: AlbpRoute): Long? = committed {
+        if (current(route.owner, route.attempt) != true) return@committed null
+        val peer = route.owner.peer
+        val end = mark(peer, route.stream).through
+        var seen = 0L
+        rows("""$projection WHERE e.source=? AND e.gen=? AND e.stream=? ORDER BY e.seq""",
+            peer.instance, peer.generation, route.stream,
+        ).use { c ->
+            while (c.moveToNext()) {
+                val event = c.envelope()
+                val hint = event.hint ?: return@committed null
+                if (!event.recoverable() || hint.target != route.studio || hint.pairing != route.pairing) {
+                    return@committed null
+                }
+                if (event.sequence <= end) {
+                    seen++
+                    if (event.sequence != seen) return@committed null
+                }
+            }
+        }
+        end.takeIf { it == seen }
+    }
+
     // Recover the frontier after restart without relying on the last transport response.
     fun watermark(owner: Owner, attempt: Attempt, stream: UUID): Watermark? = committed {
         if (current(owner, attempt) == null) null else mark(owner.peer, stream)
