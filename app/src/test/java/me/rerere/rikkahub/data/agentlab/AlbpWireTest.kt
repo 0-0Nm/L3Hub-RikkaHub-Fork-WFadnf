@@ -242,7 +242,8 @@ class AlbpWireTest {
         JsonObject(sample(3).obj("request") + mapOf("method" to JsonPrimitive(name),
             "source" to JsonPrimitive(source), "params" to AlbpJson.read(params.toByteArray())))
     private fun answer(q: JsonObject, body: String) {
-        val r = JsonObject(sample(3).obj("response") + ("result" to AlbpJson.read(body.toByteArray())))
+        val r = JsonObject(sample(3).obj("response") + mapOf(
+            "rpc_id" to q.getValue("rpc_id"), "result" to AlbpJson.read(body.toByteArray())))
         AlbpWire.encodeResponse(q, r)
     }
     @Test fun newDirectionsAndTickets() {
