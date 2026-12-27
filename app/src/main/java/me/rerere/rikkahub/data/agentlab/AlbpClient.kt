@@ -28,6 +28,57 @@ internal object AlbpClient {
         fun authorizedBridge(method: String, params: JsonObject, operation: String?): IAlbpBridge?
     }
 
+    // Only a native trust owner may supply this narrower lease. Policy covers the
+    // entire immutable resource, capability set and exact tools (no fallback).
+    interface ReviewLease : VerifiedLease {
+        fun online(): Boolean
+        fun permits(run: StudioRun, record: JsonObject): Boolean
+    }
+
+    suspend fun decide(ledger: AlbpInbox, submission: LocalReview.Submission,
+                       fresh: suspend () -> Boolean): Outcome {
+        val denied = Outcome.Rejected("SCOPE_DENIED")
+        val offer = submission.offer
+        val approve = submission.approve
+        val row = offer.target.row
+        val run = row.run ?: return denied
+        val route = offer.target.route ?: return denied
+        val lease = offer.lease
+        val record = offer.record
+        val until = offer.until
+        val intent = record.obj("intent")
+        fun live(): Boolean {
+            val now = System.currentTimeMillis()
+            return offer.live() &&
+                record.text("request_id") == row.request && record.text("state") == "PENDING" &&
+                record.number("expires_at") > now && (!approve || (until > now &&
+                until <= record.number("expires_at") && until - now <= intent.number("duration_ms")))
+        }
+        if (!fresh() || !live()) return denied
+        val args = buildJsonObject {
+            put("request_id", record.getValue("request_id")); put("request_version", record.getValue("request_version"))
+            put("beneficiary", record.obj("beneficiary")); put("authority", "USER")
+            put("decision", if (approve) "APPROVE" else "REJECT")
+            put("allowed_operations", if (approve) intent.getValue("requested_operations") else buildJsonArray {})
+            put("valid_until", if (approve) until else 0L); put("allow_rebind", false)
+        }
+        val digest = PairProof.digest(buildJsonArray { add(record); add(args) }.toString())
+        val prepared = ledger.reserveDecision(run, row, route, digest) ?: return denied
+        val op = ledger.takeOnce(run, prepared.revision) ?: return denied
+        val params = buildJsonObject { put("decision_id", requireNotNull(op.decision)); args.forEach { (k,v) -> put(k,v) } }
+        if (!fresh() || !ledger.decisionCurrent(run, row, route, op) || !live()) return Outcome.Unknown
+        val reply = send(lease, "approval.decide", params, op.id) {
+            ledger.decisionCurrent(run, row, route, op) && live()
+        } as? Outcome.Reply ?: return Outcome.Unknown
+        val result = reply.body["result"] as? JsonObject ?: return Outcome.Unknown
+        val states = if (approve) setOf("APPROVED", "PROVISIONING", "PROVISIONING_FAILED", "READY") else setOf("REJECTED")
+        if (!lease.online() || !route.accepts(lease) || result["decision_id"] != params["decision_id"] ||
+            result.text("state") !in states || (record - "state").any { (k,v) -> result[k] != v } ||
+            result["effective_beneficiary"] != record["effective_beneficiary"]) return Outcome.Unknown
+        // Even a matching Request is not a receipt. Leave UNKNOWN for receipt reconciliation.
+        return reply
+    }
+
     fun exchange(lease: VerifiedLease, method: String, params: JsonObject, operation: String? = null): Outcome {
         if (operation != null) return Outcome.Rejected("UNSUPPORTED_CAPABILITY")
         // A raw call cannot opt itself into E1 or bypass the trusted pull window.
@@ -77,7 +128,8 @@ internal object AlbpClient {
         Outcome.Rejected(e.code)
     }
 
-    private fun send(lease: VerifiedLease, method: String, params: JsonObject, operation: String? = null): Outcome {
+    private fun send(lease: VerifiedLease, method: String, params: JsonObject, operation: String? = null,
+                     beforeExchange: () -> Boolean = { true }): Outcome {
         // Initial hello lives in AlbpProbe; the exchange path always needs a paired lease.
         if (lease.profile != AlbpSchema.PROFILE) return Outcome.Rejected("UNSUPPORTED_PROFILE")
         // New pairing and ticket contracts are codec-only; no challenge or ticket lifecycle yet.
@@ -101,9 +153,11 @@ internal object AlbpClient {
             return Outcome.Rejected(e.code)
         }
         val request = AlbpWire.request(bytes)
+        if (lease is ReviewLease && !lease.online()) return Outcome.Rejected("SCOPE_DENIED")
         val bridge = lease.authorizedBridge(method, request.obj("params"), operation)
             ?: return Outcome.Rejected("SCOPE_DENIED")
         return try {
+            if (!beforeExchange() || (lease is ReviewLease && !lease.online())) return Outcome.Unknown
             val reply = bridge.exchange(bytes) ?: return Outcome.Unknown
             Outcome.Reply(AlbpWire.response(request, reply))
         } catch (e: java.util.concurrent.CancellationException) {

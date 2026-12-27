@@ -57,7 +57,11 @@ class AlbpInboxTest {
         assertTrue(inbox.review().first.all { LocalReview.describe(it, null, null, 2).contains("已停止") })
     }
 
-    @Test fun manualRequestChecksOnlySelfAndNeverConsumes() {
+    @Test fun manualRequestChecksOnlySelfAndNeverConsumes() = exerciseReview(null)
+    @Test fun explicitApprovalLostResponseIsNeverReplayed() = exerciseReview(true)
+    @Test fun explicitRejectionHasNoRights() = exerciseReview(false)
+
+    private fun exerciseReview(approve: Boolean?) {
         val run = inbox.register(scope)
         val route = PairRoute(owner.peer, id(), id())
         val requestId = id()
@@ -75,14 +79,36 @@ class AlbpInboxTest {
                 val q = AlbpWire.request(request)
                 val method = q.text("method")
                 calls.add(method)
+                if (method == "approval.decide") {
+                    val op = inbox.operations(run).single()
+                    val p = q.obj("params")
+                    check(op.phase == AlbpInbox.Phase.UNKNOWN && op.id == q.text("operation_id"))
+                    check(op.decision == p.text("decision_id") && op.id != op.decision && op.request == requestId)
+                    check(p.text("authority") == "USER" && p.obj("beneficiary") == ctx(1) && p.number("request_version") == 1L)
+                    check(p["allow_rebind"] == JsonPrimitive(false))
+                    if (approve == true) {
+                        check(p.text("decision") == "APPROVE" && p.number("valid_until") in 1L..(System.currentTimeMillis() + 60000L))
+                        check(p["allowed_operations"] == buildJsonArray { add("lab_read") })
+                    } else {
+                        check(p.text("decision") == "REJECT" && p.number("valid_until") == 0L)
+                        check(p.getValue("allowed_operations").jsonArray.isEmpty())
+                    }
+                    calls.add("verified")
+                    return byteArrayOf()
+                }
                 check("operation_id" !in q)
                 if (mode == "lost") return byteArrayOf()
                 return AlbpWire.encodeResponse(q, buildJsonObject {
                     put("protocol_version", "ALBP/1"); put("profile", AlbpSchema.PROFILE)
                     put("rpc_id", q.text("rpc_id")); put("ok", true)
                     putJsonObject("result") {
-                        if (method == "request.status") {
-                            put("request_id", requestId); put("request_version", 1)
+                        if (method == "bridge.capabilities") {
+                            putJsonArray("methods") { add("approval.decide") }
+                            putJsonArray("capabilities") { add("source.read") }
+                            putJsonArray("tools") { if (mode != "unsupported") add("lab_read") }
+                            putJsonArray("event_types") {}
+                        } else if (method == "request.status") {
+                            put("request_id", requestId); put("request_version", if (mode == "changed") 2 else 1)
                             put("requester", ctx(1)); put("beneficiary", ctx(if (mode == "other") 2 else 1))
                             if (mode == "moved") put("effective_beneficiary", ctx(2))
                             put("state", "PENDING"); put("expires_at", if (mode == "expired") 1L else 9007199254740991L)
@@ -90,7 +116,7 @@ class AlbpInboxTest {
                                 put("workspace_type", "TEXT"); put("reason", "private")
                                 putJsonArray("requested_capabilities") { add("source.read") }
                                 putJsonArray("requested_operations") { add("lab_read") }
-                                put("duration_ms", 1000); put("allow_rebind", false)
+                                put("duration_ms", 60000); put("allow_rebind", false)
                             }
                         } else {
                             check(method == "context.status")
@@ -109,7 +135,9 @@ class AlbpInboxTest {
                 })
             }
         }
-        val lease = object : AlbpClient.VerifiedLease {
+        val lease = object : AlbpClient.ReviewLease {
+            override fun online() = mode != "offline"
+            override fun permits(run: StudioRun, record: JsonObject) = mode != "denied"
             override val profile = AlbpSchema.PROFILE
             override val studio = route.studio
             override val lab = route.peer.instance
@@ -118,6 +146,34 @@ class AlbpInboxTest {
             override fun authorizedBridge(method: String, params: JsonObject, operation: String?) = bridge
         }
         kotlinx.coroutines.runBlocking {
+            if (approve != null) {
+                suspend fun inspect(): LocalReview.Offer? {
+                    var offer: LocalReview.Offer? = null
+                    LocalReview.verify(inbox, target, lease, onOffer = { offer = it }) { true }
+                    return offer
+                }
+                for (case in listOf("offline", "denied", "other", "moved", "task", "missing", "unsupported")) {
+                    mode = case
+                    assertNull(inspect())
+                    if (case == "offline") assertTrue(calls.isEmpty())
+                }
+                mode = "ok"
+                val offer = requireNotNull(inspect())
+                for (case in listOf("changed", "unsupported", "offline", "denied", "moved", "task")) {
+                    mode = case
+                    LocalReview.commit(inbox, target, lease, offer, approve) { true }
+                }
+                assertTrue(inbox.operations(run).isEmpty())
+                mode = "ok"
+                repeat(2) { LocalReview.commit(inbox, target, lease, offer, approve) { true } }
+                assertEquals(1, calls.count { it == "approval.decide" })
+                assertEquals(1, calls.count { it == "verified" })
+                assertNull(inspect())
+                val op = inbox.operations(run).single()
+                reopen()
+                assertEquals(op, inbox.operations(requireNotNull(inbox.lookup(run.attempt.task))).single())
+                return@runBlocking
+            }
             assertTrue(LocalReview.verify(inbox, target.copy(row = row.copy(expires = 1L)), lease) { true }.contains("过期"))
             assertTrue(calls.isEmpty())
             for (case in listOf("lost", "expired", "other", "moved", "chat", "task", "generation", "missing", "ok")) {

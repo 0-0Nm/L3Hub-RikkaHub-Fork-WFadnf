@@ -258,14 +258,50 @@ internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpe
     }
 
     fun prepareOperation(run: StudioRun, revision: Revision): Operation = committed {
+        reserve(run, revision, null)
+    }
+
+    // Only this exact, contiguous, unclaimed hint can be excluded from the task fence.
+    private fun SQLiteDatabase.eligible(run: StudioRun, row: Evidence, route: PairRoute): Boolean {
+        if (!matches(run) || row.run != run || row.stale || row.stopped || row.state != "PENDING" ||
+            row.kind != "WORKSPACE_REQUESTED" || row.request == null || route.peer != run.scope.owner.peer ||
+            row.target != route.studio || row.pairing != route.pairing ||
+            (row.expires ?: Long.MAX_VALUE) <= System.currentTimeMillis()) return false
+        return rows("""SELECT 1 FROM events e JOIN hints h USING(eid) JOIN marks m
+            ON m.source=e.source AND m.gen=e.gen AND m.stream=e.stream
+            WHERE e.eid=? AND e.task=? AND e.run=? AND e.signal=? AND h.state='PENDING'
+            AND h.target=? AND h.pairing=? AND h.request_id=? AND e.seq<=m.frontier
+            AND (h.expires IS NULL OR h.expires>?)""", row.key, run.attempt.task, run.attempt.run,
+            row.kind, route.studio, route.pairing, row.request, System.currentTimeMillis()).use { it.moveToFirst() }
+    }
+
+    private fun SQLiteDatabase.undecided(run: StudioRun, row: Evidence, route: PairRoute) =
+        eligible(run, row, route) && !pending(run.attempt.task, row.key) &&
+            !rows("""SELECT 1 FROM operations o JOIN runs r USING(run) JOIN tasks t USING(task)
+                WHERE t.source=? AND t.gen=? AND o.method='approval.decide' AND o.request_id=?""",
+                route.peer.instance, route.peer.generation, requireNotNull(row.request)).use { it.moveToFirst() }
+
+    fun canDecide(run: StudioRun, row: Evidence, route: PairRoute) = committed { undecided(run, row, route) }
+
+    fun reserveDecision(run: StudioRun, row: Evidence, route: PairRoute, digest: String): Operation? = committed {
+        if (!undecided(run, row, route)) return@committed null
+        reserve(run, Revision(UUID.randomUUID(), Change.DECIDE, digest, row.request), row.key)
+    }
+
+    fun decisionCurrent(run: StudioRun, row: Evidence, route: PairRoute, op: Operation) = committed {
+        eligible(run, row, route) && op.phase == Phase.UNKNOWN && op.request == row.request &&
+            op.decision != null && op in inventory(run) && !pending(run.attempt.task, row.key, op.id)
+    }
+
+    private fun SQLiteDatabase.reserve(run: StudioRun, revision: Revision, except: String?): Operation {
         require(matches(run))
         inventory(run).singleOrNull { it.revision.ref == revision.ref }?.let {
             valid(it.revision == revision, "IDEMPOTENCY_CONFLICT")
-            return@committed it
+            return it
         }
         valid(!rows("SELECT 1 FROM operations WHERE local_ref=?", revision.ref).use { it.moveToFirst() },
             "IDEMPOTENCY_CONFLICT")
-        valid(!pending(run.attempt.task), "OPERATION_PENDING")
+        valid(!pending(run.attempt.task, except), "OPERATION_PENDING")
         fun fresh() = UUID.randomUUID().toString()
         val id = fresh()
         val request = if (revision.change == Change.REQUEST) fresh() else revision.forRequest
@@ -275,11 +311,11 @@ internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpe
         check(!rows("SELECT 1 FROM unresolved WHERE operation=?", id).use { it.moveToFirst() })
         execSQL("INSERT INTO operations VALUES(?,?,?,?,?,?,?,'PREPARED',NULL)", arrayOf(
             id, run.attempt.run, revision.ref.toString(), revision.change.wire, revision.digest, request, decision))
-        Operation(id, revision, request, decision, Phase.PREPARED, null)
+        return Operation(id, revision, request, decision, Phase.PREPARED, null)
     }
 
     // Consume before returning the sole local permit. Even a crash before transport is
-    // uncertain. No transition back to PREPARED and no business transport in this release.
+    // uncertain. No transition back to PREPARED even on transport failure.
     fun takeOnce(run: StudioRun, revision: Revision): Operation? = committed {
         if (!matches(run)) return@committed null
         val op = inventory(run).singleOrNull { it.revision.ref == revision.ref } ?: return@committed null
@@ -308,11 +344,11 @@ internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpe
         }
     }
 
-    private fun SQLiteDatabase.pending(task: String): Boolean = rows(
+    private fun SQLiteDatabase.pending(task: String, except: String? = null, ownOp: String? = null): Boolean = rows(
         """SELECT 1 FROM unresolved JOIN runs USING(run) WHERE task=? UNION ALL
-           SELECT 1 FROM operations JOIN runs USING(run) WHERE task=? AND phase NOT IN ('COMMITTED','FAILED') UNION ALL
-           SELECT 1 FROM events LEFT JOIN hints USING(eid) WHERE task=? AND
-           (state IS NULL OR state!='CONSUMED') LIMIT 1""", task, task, task,
+           SELECT 1 FROM operations JOIN runs USING(run) WHERE task=? AND operation!=? AND phase NOT IN ('COMMITTED','FAILED') UNION ALL
+           SELECT 1 FROM events LEFT JOIN hints USING(eid) WHERE task=? AND events.eid!=? AND
+           (state IS NULL OR state!='CONSUMED') LIMIT 1""", task, task, ownOp.orEmpty(), task, except.orEmpty(),
     ).use { it.moveToFirst() }
 
     private fun SQLiteDatabase.activeIdentity(expected: StudioRun): Boolean =

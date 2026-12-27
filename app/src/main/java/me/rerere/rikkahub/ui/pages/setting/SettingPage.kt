@@ -138,9 +138,23 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
                 Column(Modifier.heightIn(max = 380.dp).verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(review.summary)
-                    Text("本机记录可能重复。仅手动核对单条快照，不审批、不恢复、不重试。当前无双向认证租约，不会向对端发送。")
+                    Text("逐条核对。无双向认证租约不发送。仅核实本人申请后可明确决定；批准不代表就绪。未知只查回执，不重发。")
                     review.result?.let { Text(it) }
                     val displayed = review
+                    if (displayed.details != null && !inspection) {
+                        val visible by androidx.compose.runtime.produceState(false, displayed) {
+                            while (LocalReview.visible(displayed)) {
+                                value = true
+                                kotlinx.coroutines.delay(250L)
+                            }
+                            value = false
+                        }
+                        if (visible && LocalReview.visible(displayed)) {
+                            Text(displayed.details)
+                            TextButton(onClick = { LocalReview.choose(displayed, true) }) { Text("确认按上述限制批准") }
+                            TextButton(onClick = { LocalReview.choose(displayed, false) }) { Text("明确拒绝此申请") }
+                        }
+                    }
                     displayed.lines.forEachIndexed { index, line ->
                         Text("${index + 1}. 本机 · $line")
                         TextButton(onClick = { if (!inspection) LocalReview.checkPeer(displayed, index) }) {
@@ -478,7 +492,7 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
                             }
                         },
                         leadingContent = { CardGroupIcon(HugeIcons.Link01, containerColor = containerColor, contentColor = contentColor) },
-                        headlineContent = { Text("AgentLab · 恢复待办（只读）") },
+                        headlineContent = { Text("AgentLab · 恢复待办与工作区审批") },
                         supportingContent = { Text(review.summary) },
                     )
                     item(

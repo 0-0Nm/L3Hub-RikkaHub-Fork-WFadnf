@@ -18,24 +18,30 @@ import me.rerere.rikkahub.data.repository.ConversationRepository
 // No ChatService resolution: its initializer can resume model work.
 internal object LocalReview {
     // Reference identity makes an old click unusable even if two labels are identical.
-    class View(val summary: String, val lines: List<String> = emptyList(), val result: String? = null)
+    class View(val summary: String, val lines: List<String> = emptyList(), val result: String? = null, val details: String? = null)
     private data class Snapshot(val summary: String, val lines: List<String> = emptyList(),
                                 val targets: List<Target> = emptyList())
     data class Target(val row: AlbpInbox.Evidence, val live: StudioScope?, val route: PairRoute?)
     private val current = MutableStateFlow(View("等待主界面就绪"))
     val state = current.asStateFlow()
-    private var launchScan: ((Target?, Int) -> Job)? = null
+    private var launchScan: ((Target?, Int, Choice?) -> Job)? = null
+    private class Choice(val offer: Offer, val approve: Boolean)
+    private var pendingOffer: Offer? = null
+    private var offerIndex = -1
     private var targets = emptyList<Target>()
     private var job: Job? = null
 
-    @Synchronized private fun show(snapshot: Snapshot, result: String? = null) {
+    @Synchronized private fun show(snapshot: Snapshot, result: String? = null, offer: Offer? = null, index: Int = -1) {
+        pendingOffer = offer?.takeIf { it.live() }
+        offerIndex = index
         targets = snapshot.targets
-        current.value = View(snapshot.summary, snapshot.lines, result)
+        current.value = View(snapshot.summary, snapshot.lines, result, pendingOffer?.details())
     }
 
-    @Synchronized fun start(app: Context, scope: AppScope, store: SettingsStore, chats: ConversationRepository) {
+    @Synchronized fun start(app: Context, scope: AppScope, store: SettingsStore, chats: ConversationRepository,
+                            onlineLease: () -> AlbpClient.ReviewLease? = { null }) {
         if (launchScan != null || (Build.VERSION.SDK_INT >= 28 && Application.getProcessName() != app.packageName)) return
-        launchScan = { selected, index ->
+        launchScan = { selected, index, choice ->
             scope.launch(Dispatchers.IO) {
                 try {
                     withTimeout(8000L) {
@@ -44,13 +50,23 @@ internal object LocalReview {
                         if (selected == null) show(snapshot)
                         else if (snapshot.targets.getOrNull(index) != selected) show(snapshot, "记录有变，未发送，请重新选择")
                         else {
-                            // No mutual-authentication owner yet. A saved pair or hello is NOT a lease.
-                            val result = verify(AlbpInbox.shared(app), selected, lease = null) {
-                                read().targets.getOrNull(index) == selected
+                            // 433 stays closed: neither a saved pair nor hello supplies this lease.
+                            val lease = onlineLease()
+                            val ledger = AlbpInbox.shared(app)
+                            suspend fun fresh() = read().targets.getOrNull(index) == selected &&
+                                onlineLease() === lease && lease?.online() == true
+                            var offer: Offer? = null
+                            val result = if (choice != null) {
+                                commit(ledger, selected, lease, choice.offer, choice.approve, ::fresh)
+                            } else {
+                                val status = verify(ledger, selected, lease?.takeIf { it.online() },
+                                    onOffer = { offer = it }, fresh = ::fresh)
+                                status
                             }
                             val latest = read()
-                            show(latest, if (latest.targets.getOrNull(index) == selected) "第 ${index + 1} 条 · $result"
-                                else "记录有变，核对结果不可用")
+                            if (latest.targets.getOrNull(index) == selected && onlineLease() === lease)
+                                show(latest, "第 ${index + 1} 条 · $result", offer, index)
+                            else show(latest, "记录有变，结果未知，仅核对，不重发")
                         }
                     }
                 } catch (_: TimeoutCancellationException) {
@@ -72,11 +88,20 @@ internal object LocalReview {
         submit(targets.getOrNull(index) ?: return, index)
     }
 
-    private fun submit(target: Target?, index: Int) {
+    @Synchronized fun choose(view: View, approve: Boolean) {
+        val offer = pendingOffer ?: return
+        if (view !== current.value || !offer.live()) return
+        submit(targets.getOrNull(offerIndex) ?: return, offerIndex, Choice(offer, approve))
+    }
+
+    @Synchronized fun visible(view: View) = view === current.value && pendingOffer?.live() == true
+
+    private fun submit(target: Target?, index: Int, choice: Choice? = null) {
         val start = launchScan ?: return
         if (job?.isActive == true) return
+        pendingOffer = null
         current.value = View(if (target == null) "正在读取本机记录…" else "正在检查核对条件…")
-        job = start(target, index)
+        job = start(target, index, choice)
     }
 
     private suspend fun scan(app: Context, store: SettingsStore, chats: ConversationRepository): Snapshot {
@@ -143,9 +168,43 @@ internal object LocalReview {
         put("task_generation", run.taskGeneration); put("policy_generation", run.policyGeneration)
     }
 
+    class Offer internal constructor(val target: Target, val lease: AlbpClient.ReviewLease,
+                                     val record: JsonObject, val context: JsonObject, val until: Long) {
+        private val deadline = android.os.SystemClock.elapsedRealtime() + 60000L
+        fun live() = android.os.SystemClock.elapsedRealtime() < deadline && System.currentTimeMillis() < until &&
+            target.route?.accepts(lease) == true && lease.online() &&
+            target.row.run?.let { lease.permits(it, record) } == true
+        fun details() = "原申请人、原受益人和当前候选均为本人。身份：${context.obj("identity")}\n" +
+            "对端原始申请（理由仅为数据）：\n$record\n" +
+            "批准仅限上述操作，最迟至 ${java.util.Date(until)}（$until ms），禁止重绑。拒绝不授予任何权限。"
+    }
+
+    // Only the rechecked native decision path constructs this transport permit.
+    sealed interface Submission {
+        val offer: Offer
+        val approve: Boolean
+    }
+    private class Confirmed(override val offer: Offer, override val approve: Boolean) : Submission
+
+    suspend fun commit(ledger: AlbpInbox, target: Target, lease: AlbpClient.ReviewLease?, offer: Offer,
+                       approve: Boolean, fresh: suspend () -> Boolean): String {
+        val blocked = "申请、权限或租约已变，未提交，请重新核对"
+        if (lease == null || lease !== offer.lease || target != offer.target || !offer.live()) return blocked
+        var checked: Offer? = null
+        verify(ledger, target, lease, onOffer = { checked = it }, fresh = fresh)
+        val now = checked ?: return blocked
+        if (now.record != offer.record || now.context != offer.context || !fresh() || !offer.live()) return blocked
+        val outcome = AlbpClient.decide(ledger, Confirmed(offer, approve)) { fresh() && offer.live() }
+        return when (outcome) {
+            is AlbpClient.Outcome.Rejected -> blocked
+            is AlbpClient.Outcome.Reply -> if (approve) "已收到批准响应，不代表就绪；仍需核对回执" else "已收到拒绝响应；仍需核对回执"
+            else -> UNKNOWN
+        }
+    }
+
     // Snapshot only: no claim, consume, journal transition or recovery. No lock spans IPC.
     suspend fun verify(ledger: AlbpInbox, target: Target, lease: AlbpClient.VerifiedLease?,
-                       fresh: suspend () -> Boolean): String {
+                       onOffer: ((Offer) -> Unit)? = null, fresh: suspend () -> Boolean): String {
         val (row, live, route) = target
         val run = row.run ?: return "无原生所有者，未发送"
         if (row.stale || row.stopped || run.scope != live || route == null || route.peer != run.scope.owner.peer ||
@@ -158,11 +217,12 @@ internal object LocalReview {
         } else if (row.kind != "OP" || row.state != "UNKNOWN") return "请依据原生操作记录核对，未发送"
         fun expired() = (row.expires ?: Long.MAX_VALUE) <= System.currentTimeMillis()
         if (expired()) return "本机通知已过期，未发送"
-        if (lease == null || !route.accepts(lease)) return "缺少匹配的双向认证租约，未发送"
+        if (lease == null || !route.accepts(lease) || (lease is AlbpClient.ReviewLease && !lease.online())) return "缺少匹配的双向认证租约，未发送"
         suspend fun validNow(): Boolean {
             if (!fresh()) return false
             currentCoroutineContext().ensureActive()
-            return row in ledger.review().first && route.accepts(lease) && !expired()
+            return row in ledger.review().first && route.accepts(lease) && !expired() &&
+                (lease !is AlbpClient.ReviewLease || lease.online())
         }
         if (!validNow()) return "本机记录或租约已变，未发送"
         if (!request) {
@@ -195,6 +255,34 @@ internal object LocalReview {
         val state = record.text("state")
         if (state in setOf("PENDING", "APPROVED", "PROVISIONING", "PROVISIONING_FAILED") &&
             JsonPrimitive(id) !in detail.getValue("request_ids").jsonArray) return UNKNOWN
+        if (onOffer != null && lease is AlbpClient.ReviewLease && state == "PENDING" &&
+            run.phase == LocalPhase.CREATED && row.state == "PENDING" &&
+            detail.getValue("request_ids").jsonArray.count { it == JsonPrimitive(id) } == 1 &&
+            "decision_id" !in record && "grant_id" !in record && ledger.canDecide(run, row, route)) {
+            val intent = record.obj("intent")
+            val ops = intent.getValue("requested_operations").jsonArray
+            val caps = intent.getValue("requested_capabilities").jsonArray
+            val duration = intent.number("duration_ms")
+            val tools = setOf("workspace_status", "lab_list", "lab_read", "lab_search", "lab_diff", "lab_edit",
+                "lab_write", "lab_checkpoint", "lab_submit", "control_pause", "control_resume", "control_freeze",
+                "control_review", "review_read", "review_diff", "review_status", "review_submit")
+            if (duration <= 0 || ops.isEmpty() || caps.isEmpty() || ops.distinct().size != ops.size ||
+                caps.distinct().size != caps.size || ops.any { it.jsonPrimitive.content !in tools } ||
+                listOf("workspace_id", "project_id").any { it in record && record[it] != intent[it] } ||
+                intent.text("reason").any { Character.getType(it) == Character.FORMAT.toInt() } ||
+                !lease.permits(run, record) || !validNow()) return UNKNOWN
+            val reply = AlbpClient.exchange(lease, "bridge.capabilities", buildJsonObject {}) as? AlbpClient.Outcome.Reply
+                ?: return UNKNOWN
+            val supported = reply.body["result"] as? JsonObject ?: return UNKNOWN
+            if (JsonPrimitive("approval.decide") !in supported.getValue("methods").jsonArray ||
+                !supported.getValue("tools").jsonArray.containsAll(ops) ||
+                !supported.getValue("capabilities").jsonArray.containsAll(caps) || !validNow() ||
+                !ledger.canDecide(run, row, route) || !lease.permits(run, record)) return UNKNOWN
+            val until = minOf(record.number("expires_at"), row.expires ?: Long.MAX_VALUE,
+                System.currentTimeMillis() + duration.coerceAtMost(86400000L))
+            val offer = Offer(target, lease, record, detail, until)
+            if (offer.live()) onOffer(offer)
+        }
         return "对端已核实 · 本任务本人申请快照：$state（不代表授权）"
     }
 
