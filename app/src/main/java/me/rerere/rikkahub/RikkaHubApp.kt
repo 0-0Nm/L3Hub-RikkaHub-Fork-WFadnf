@@ -65,12 +65,17 @@ const val MEMORY_DREAM_NOTIFICATION_CHANNEL_ID = "memory_dream"
 const val HEARTBEAT_NOTIFICATION_CHANNEL_ID = "heartbeat"
 
 class RikkaHubApp : Application() {
+    // A cold bridge must not initialize Koin, resume jobs or start heartbeat.
+    private val bridgeProcess: Boolean
+        get() = Build.VERSION.SDK_INT >= 28 && Application.getProcessName().endsWith(":albp")
+
     override fun attachBaseContext(base: android.content.Context) {
-        super.attachBaseContext(AppLanguage.wrap(base))
+        super.attachBaseContext(if (bridgeProcess) base else AppLanguage.wrap(base))
     }
 
     override fun onCreate() {
         super.onCreate()
+        if (bridgeProcess) return
         // 请求日志的开关和上限存在本地偏好里，网络层只认 Logging 里的内存值，起任何服务之前先灌进去
         applyRequestLogPreferences()
 
@@ -350,6 +355,7 @@ class RikkaHubApp : Application() {
 
     override fun onTerminate() {
         super.onTerminate()
+        if (bridgeProcess) return
         get<AppScope>().cancel()
         stopService(Intent(this, WebServerService::class.java))
     }

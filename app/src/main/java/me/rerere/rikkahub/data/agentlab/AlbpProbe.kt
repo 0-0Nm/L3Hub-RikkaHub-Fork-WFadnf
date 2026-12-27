@@ -24,7 +24,7 @@ import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
-// No pairing tuple, credential, reverse service or business lease. One initial hello only.
+// No pairing tuple, credential or business lease. One initial hello only.
 internal object AlbpProbe {
     private const val PIN = "3b2864442355767f3d1e99ee5bbfd7289ddc798b5660e92430ec2d22fa52c29c"
     private const val LAB = AlbpClient.LAB_APPLICATION_ID
@@ -36,7 +36,7 @@ internal object AlbpProbe {
         UNAVAILABLE("未提供可绑定的 ALBP 服务"),
         MISMATCH("身份不匹配，请核对安装来源和签名"),
         INCOMPATIBLE("协议不兼容或响应无效，需 ALBP/1 · 1-draft2"),
-        CANDIDATE("单向 hello 通过，可配对但未信任。双向 hello 和能力清单未验证"),
+        CANDIDATE("出站初始 hello 通过，未配对、未授权。反向握手和能力清单未验证"),
         DENIED("对端拒绝检查，未验证信任"),
         LOST("连接中断，检查结果未知"),
         TIMEOUT("检查超时，结果未知"),
@@ -46,8 +46,14 @@ internal object AlbpProbe {
     internal fun matches(pkg: String, owners: List<String>?, signers: List<String>?) =
         pkg == LAB && owners == listOf(LAB) && signers == listOf(PIN)
 
+    internal fun acceptsUid(caller: Int, installed: Int, own: Int) =
+        caller >= 0 && caller == installed && caller != own
+
+    internal fun trustedCaller(context: Context, caller: Int): Boolean =
+        Build.VERSION.SDK_INT >= 28 && inspect(context, null, caller) == null
+
     @Suppress("DEPRECATION")
-    private fun inspect(context: Context, component: ComponentName): Status? {
+    private fun inspect(context: Context, component: ComponentName?, caller: Int? = null): Status? {
         val pm = context.packageManager
         val flags = if (Build.VERSION.SDK_INT >= 28) PackageManager.GET_SIGNING_CERTIFICATES
             else PackageManager.GET_SIGNATURES
@@ -57,6 +63,7 @@ internal object AlbpProbe {
             return Status.ABSENT
         }
         val app = pkg.applicationInfo ?: return Status.MISMATCH
+        if (caller != null && !acceptsUid(caller, app.uid, android.os.Process.myUid())) return Status.MISMATCH
         val current = if (Build.VERSION.SDK_INT >= 28) pkg.signingInfo?.apkContentsSigners else pkg.signatures
         val hashes = current?.map { signer ->
             MessageDigest.getInstance("SHA-256").digest(signer.toByteArray()).joinToString("") { "%02x".format(it) }
@@ -65,6 +72,7 @@ internal object AlbpProbe {
             UserHandle.getUserHandleForUid(app.uid) != android.os.Process.myUserHandle() ||
             !matches(pkg.packageName, pm.getPackagesForUid(app.uid)?.toList(), hashes)
         ) return Status.MISMATCH
+        if (component == null) return if (caller != null && app.enabled) null else Status.MISMATCH
         val info = pm.resolveService(Intent().setComponent(component), 0)?.serviceInfo ?: return Status.UNAVAILABLE
         val serviceApp = info.applicationInfo ?: return Status.MISMATCH
         if (info.packageName != LAB || info.name != AlbpClient.LAB_SERVICE || serviceApp.packageName != LAB ||
@@ -102,13 +110,6 @@ internal object AlbpProbe {
         // a real pairing tuple for bridge.capabilities, including E1 method discovery.
         val result = reply.obj("result")
         return if ("proof" in result || result.text("instance_id") == instance) Status.MISMATCH else Status.CANDIDATE
-    }
-
-    // Install-local public ID, not a pairing key. Never persist a probe result.
-    private fun instance(context: Context): String {
-        val file = context.noBackupFilesDir.resolve("albp-studio-instance")
-        if (!file.exists()) file.writeText(UUID.randomUUID().toString())
-        return file.readText().also { require(UUID.fromString(it).toString() == it) }
     }
 
     suspend fun check(context: Context): Status = withContext(Dispatchers.Main.immediate) {
@@ -151,7 +152,7 @@ internal object AlbpProbe {
                             !result.isActive || !binder.isBinderAlive -> Status.LOST
                             binder.interfaceDescriptor != AlbpClient.DESCRIPTOR -> Status.INCOMPATIBLE
                             !result.isActive -> Status.LOST
-                            else -> hello(instance(app)) { bytes ->
+                            else -> hello(AlbpInstallation.instance(app)) { bytes ->
                                 if (result.isActive && binder.isBinderAlive) IAlbpBridge.Stub.asInterface(binder).exchange(bytes)
                                 else null
                             }
