@@ -6,14 +6,17 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class AlbpWireTest {
-    // Six minimal wire vectors, independent of the production schema.
+    // Nine minimal wire vectors, independent of the production schema.
     private val vectors = listOf(
-        """{"request":{"protocol_version":"ALBP/1","profile":"1-draft1","rpc_id":"rpc-1","pairing_id":"pair-1","pairing_generation":1,"source":"STUDIO","source_instance_id":"s1","target_instance_id":"l1","method":"context.register","params":{"assistant_id":"a1","conversation_id":"c2","parent_conversation_id":"c1","task_id":"task-1","run_id":"run-1","principal_type":"WORKER","task_generation":1,"policy_generation":1},"operation_id":"op-reg"},"response":{"protocol_version":"ALBP/1","profile":"1-draft1","rpc_id":"rpc-1","ok":true,"result":{"context_id":"ctx-1","context_generation":1}}}""",
-        """{"request":{"protocol_version":"ALBP/1","profile":"1-draft1","rpc_id":"rpc-2","pairing_id":"pair-1","pairing_generation":1,"source":"STUDIO","source_instance_id":"s1","target_instance_id":"l1","method":"events.pull","params":{"stream_id":"lab-1","after_sequence":0,"limit":10}},"response":{"protocol_version":"ALBP/1","profile":"1-draft1","rpc_id":"rpc-2","ok":true,"result":{"events":[{"pairing_id":"pair-1","pairing_generation":1,"protocol_version":"ALBP/1","event_id":"evt-1","event_type":"workspace.requested","source":"LAB","source_instance_id":"l1","target_instance_id":"s1","stream_id":"lab-1","sequence":1,"created_at":1798416000000,"correlation_id":"flow-1","task_id":"task-1","run_id":"run-1","operation_id":"op-req","request_id":"req-1","payload":{}}],"high_water":1,"has_more":false}}}""",
-        """{"request":{"protocol_version":"ALBP/1","profile":"1-draft1","rpc_id":"rpc-3","pairing_id":"pair-1","pairing_generation":1,"source":"STUDIO","source_instance_id":"s1","target_instance_id":"l1","method":"events.ack","params":{"stream_id":"lab-1","through_sequence":1}},"response":{"protocol_version":"ALBP/1","profile":"1-draft1","rpc_id":"rpc-3","ok":true,"result":{"acked_through":1}}}""",
-        """{"request":{"protocol_version":"ALBP/1","profile":"1-draft1","rpc_id":"rpc-4","pairing_id":"pair-1","pairing_generation":1,"source":"STUDIO","source_instance_id":"s1","target_instance_id":"l1","method":"operation.status","params":{"operation_id":"op-req"}},"response":{"protocol_version":"ALBP/1","profile":"1-draft1","rpc_id":"rpc-4","ok":true,"result":{"state":"COMMITTED","receipt_id":"rc-1"}}}""",
-        """{"request":{"protocol_version":"ALBP/1","profile":"1-draft1","rpc_id":"rpc-5","pairing_id":"pair-1","pairing_generation":1,"source":"STUDIO","source_instance_id":"s1","target_instance_id":"l1","method":"receipt.get","params":{"receipt_id":"rc-1"}},"response":{"protocol_version":"ALBP/1","profile":"1-draft1","rpc_id":"rpc-5","ok":true,"result":{"receipt_id":"rc-1","operation_id":"op-req","request_id":"req-1","committed_at":1798416000000}}}""",
-        """{"request":{"protocol_version":"ALBP/1","profile":"1-draft1","rpc_id":"rpc-6","pairing_id":"pair-1","pairing_generation":1,"source":"STUDIO","source_instance_id":"s1","target_instance_id":"l1","method":"context.rebind","params":{"previous":{"context_id":"ctx-1","context_generation":1},"next":{"context_id":"ctx-2","context_generation":1},"grant_id":"grant-1","expected_grant_generation":1,"expected_revision":4},"operation_id":"op-bind"},"response":{"protocol_version":"ALBP/1","profile":"1-draft1","rpc_id":"rpc-6","ok":false,"error":{"code":"STALE_GENERATION","action":"REFRESH","current_generation":2}}}""",
+        """{"request":{"protocol_version":"ALBP/1","profile":"1-draft2","rpc_id":"rpc-1","pairing_id":"pair-1","pairing_generation":1,"source":"STUDIO","source_instance_id":"s1","target_instance_id":"l1","method":"context.register","params":{"assistant_id":"a1","conversation_id":"c2","parent_conversation_id":"c1","task_id":"task-1","run_id":"run-1","principal_type":"WORKER","task_generation":1,"policy_generation":1},"operation_id":"op-reg"},"response":{"protocol_version":"ALBP/1","profile":"1-draft2","rpc_id":"rpc-1","ok":true,"result":{"context_id":"ctx-1","context_generation":1}}}""",
+        """{"request":{"protocol_version":"ALBP/1","profile":"1-draft2","rpc_id":"rpc-2","pairing_id":"pair-1","pairing_generation":1,"source":"STUDIO","source_instance_id":"s1","target_instance_id":"l1","method":"events.pull","params":{"stream_id":"lab-1","after_sequence":0,"limit":10}},"response":{"protocol_version":"ALBP/1","profile":"1-draft2","rpc_id":"rpc-2","ok":true,"result":{"events":[{"pairing_id":"pair-1","pairing_generation":1,"protocol_version":"ALBP/1","event_id":"evt-1","event_type":"workspace.requested","source":"LAB","source_instance_id":"l1","target_instance_id":"s1","stream_id":"lab-1","sequence":1,"created_at":1798416000000,"correlation_id":"flow-1","task_id":"task-1","run_id":"run-1","operation_id":"op-req","request_id":"req-1","payload":{}}],"high_water":1,"has_more":false}}}""",
+        """{"request":{"protocol_version":"ALBP/1","profile":"1-draft2","rpc_id":"rpc-3","pairing_id":"pair-1","pairing_generation":1,"source":"STUDIO","source_instance_id":"s1","target_instance_id":"l1","method":"events.ack","params":{"stream_id":"lab-1","through_sequence":1}},"response":{"protocol_version":"ALBP/1","profile":"1-draft2","rpc_id":"rpc-3","ok":true,"result":{"acked_through":1}}}""",
+        """{"request":{"protocol_version":"ALBP/1","profile":"1-draft2","rpc_id":"rpc-4","pairing_id":"pair-1","pairing_generation":1,"source":"STUDIO","source_instance_id":"s1","target_instance_id":"l1","method":"operation.status","params":{"operation_id":"op-req"}},"response":{"protocol_version":"ALBP/1","profile":"1-draft2","rpc_id":"rpc-4","ok":true,"result":{"state":"COMMITTED","receipt_id":"rc-1"}}}""",
+        """{"request":{"protocol_version":"ALBP/1","profile":"1-draft2","rpc_id":"rpc-5","pairing_id":"pair-1","pairing_generation":1,"source":"STUDIO","source_instance_id":"s1","target_instance_id":"l1","method":"receipt.get","params":{"receipt_id":"rc-1"}},"response":{"protocol_version":"ALBP/1","profile":"1-draft2","rpc_id":"rpc-5","ok":true,"result":{"receipt_id":"rc-1","operation_id":"op-req","request_id":"req-1","committed_at":1798416000000}}}""",
+        """{"request":{"protocol_version":"ALBP/1","profile":"1-draft2","rpc_id":"rpc-6","pairing_id":"pair-1","pairing_generation":1,"source":"STUDIO","source_instance_id":"s1","target_instance_id":"l1","method":"context.rebind","params":{"previous":{"context_id":"ctx-1","context_generation":1},"next":{"context_id":"ctx-2","context_generation":1},"grants":[{"grant_id":"grant-1","expected_grant_generation":1,"expected_revision":4}],"pending":[]},"operation_id":"op-bind"},"response":{"protocol_version":"ALBP/1","profile":"1-draft2","rpc_id":"rpc-6","ok":false,"error":{"code":"STALE_GENERATION","action":"REFRESH","current_generation":2}}}""",
+        """{"request":{"protocol_version":"ALBP/1","profile":"1-draft2","rpc_id":"rpc-7","pairing_id":"pair-1","pairing_generation":1,"source":"STUDIO","source_instance_id":"s1","target_instance_id":"l1","method":"context.rebind","params":{"previous":{"context_id":"ctx-1","context_generation":1},"next":{"context_id":"ctx-2","context_generation":1},"grants":[{"grant_id":"grant-1","expected_grant_generation":1,"expected_revision":4},{"grant_id":"grant-2","expected_grant_generation":3,"expected_revision":9}],"pending":[]},"operation_id":"bind-7"},"response":{"protocol_version":"ALBP/1","profile":"1-draft2","rpc_id":"rpc-7","ok":true,"result":{"previous":{"context_id":"ctx-1","context_generation":2},"next":{"context_id":"ctx-2","context_generation":2},"grants":[{"grant_id":"grant-1","grant_generation":2},{"grant_id":"grant-2","grant_generation":4}],"request_ids":[]}}}""",
+        """{"request":{"protocol_version":"ALBP/1","profile":"1-draft2","rpc_id":"rpc-8","pairing_id":"pair-1","pairing_generation":1,"source":"STUDIO","source_instance_id":"s1","target_instance_id":"l1","method":"context.rebind","params":{"previous":{"context_id":"ctx-1","context_generation":1},"next":{"context_id":"ctx-2","context_generation":1},"grants":[],"pending":[{"request_id":"req-1","request_version":1}]},"operation_id":"bind-8"},"response":{"protocol_version":"ALBP/1","profile":"1-draft2","rpc_id":"rpc-8","ok":true,"result":{"previous":{"context_id":"ctx-1","context_generation":2},"next":{"context_id":"ctx-2","context_generation":2},"grants":[],"request_ids":["req-1"]}}}""",
+        """{"request":{"protocol_version":"ALBP/1","profile":"1-draft2","rpc_id":"rpc-9","pairing_id":"pair-1","pairing_generation":1,"source":"STUDIO","source_instance_id":"s1","target_instance_id":"l1","method":"context.rebind","params":{"previous":{"context_id":"ctx-1","context_generation":1},"next":{"context_id":"ctx-2","context_generation":1},"grants":[{"grant_id":"grant-1","expected_grant_generation":1,"expected_revision":4},{"grant_id":"grant-2","expected_grant_generation":3,"expected_revision":9}],"pending":[]},"operation_id":"bind-9"},"response":{"protocol_version":"ALBP/1","profile":"1-draft2","rpc_id":"rpc-9","ok":false,"error":{"code":"REBIND_SET_CHANGED","action":"REFRESH"}}}""",
     )
     private fun sample(i: Int) = AlbpJson.read(vectors[i].toByteArray())
     private fun bad(code: String = "INVALID_ARGUMENT", block: () -> Unit) {
@@ -62,7 +65,7 @@ class AlbpWireTest {
         val q = sample(0).obj("request")
         val r = sample(0).obj("response")
         fun change(o: JsonObject, a: String, b: String) = o.toString().replace(a, b).toByteArray()
-        for ((from, code) in listOf("ALBP/1" to "UNSUPPORTED_VERSION", "1-draft1" to "UNSUPPORTED_PROFILE")) {
+        for ((from, code) in listOf("ALBP/1" to "UNSUPPORTED_VERSION", "1-draft2" to "UNSUPPORTED_PROFILE")) {
             bad(code) { AlbpWire.request(change(q, from, "other")) }
             bad(code) { AlbpWire.response(q, change(r, from, "other")) }
         }
@@ -130,6 +133,7 @@ class AlbpWireTest {
             }
         }
         val lease = object : AlbpClient.VerifiedLease {
+            override val profile = "1-draft2"
             override val studio = "s1"
             override val lab = "l1"
             override val pairing = "pair-1"
@@ -150,8 +154,8 @@ class AlbpWireTest {
     private val op = uid()
     private val other = uid()
     private val receipt = uid()
-    private val route = AlbpRoute(uid(), uid(), uid(), Owner(uid(), uid(), peer), Attempt(uid(), uid()), setOf(op, other))
-    private val requestBytes = """{"protocol_version":"ALBP/1","profile":"1-draft1","rpc_id":"rpc-1",
+    private val route = AlbpRoute("1-draft2", uid(), uid(), uid(), Owner(uid(), uid(), peer), Attempt(uid(), uid()), setOf(op, other))
+    private val requestBytes = """{"protocol_version":"ALBP/1","profile":"1-draft2","rpc_id":"rpc-1",
         "source":"STUDIO","source_instance_id":"${route.studio}","target_instance_id":"${peer.instance}",
         "pairing_id":"${route.pairing}","pairing_generation":3,"method":"events.pull",
         "params":{"stream_id":"${route.stream}","after_sequence":0,"limit":10}}""".toByteArray()
@@ -161,8 +165,8 @@ class AlbpWireTest {
         "task_id":"${route.attempt.task}","run_id":"${route.attempt.run}","payload":{},""" +
         if (n == 1) """"operation_id":"$op","event_type":"operation.committed","receipt_id":"$receipt"}"""
         else """"operation_id":"$other","event_type":"operation.failed"}"""
-    private fun pageBytes(vararg rows: String) = """{"protocol_version":"ALBP/1","profile":"1-draft1",
-        "rpc_id":"rpc-1","ok":true,"result":{"events":[${rows.joinToString(",")}],"high_water":2,"has_more":false}}""".toByteArray()
+    private fun pageBytes(vararg rows: String) = """{"protocol_version":"ALBP/1","profile":"1-draft2",
+        "rpc_id":"rpc-1","ok":true,"result":{"events":[${rows.joinToString(",")}],"high_water":${rows.size},"has_more":false}}""".toByteArray()
     @Test fun correlatedOperationBytesRequireNativeIdentity() {
         val row = event(1)
         fun read(bytes: ByteArray, local: AlbpRoute = route) =
@@ -184,5 +188,106 @@ class AlbpWireTest {
         bad { read(pageBytes(row.replace("operation.committed", "operation.failed"))) }
         bad("UNSUPPORTED_CAPABILITY") { read(pageBytes(row.replace("operation.committed", "operation.future"))) }
         bad { read(pageBytes(row.replace(receipt.toString(), "1-1-1-1-1"))) }
+    }
+
+    @Test fun streamAndSnapshot() {
+        val health = query("bridge.health", "{}")
+        val streams = """{"state":"READY","streams":[{"stream_id":"s","state":"SEALED","high_water":4,
+            "oldest_available":5,"acked_through":4,"event_types":["task.completed"]}]}"""
+        answer(health, streams)
+        bad { answer(health, streams.replace("SEALED", "closed")) }
+        val reconcile = query("state.reconcile", """{"stream_id":"s","limit":2}""")
+        val last = """{"watermark":4,"items":[{"kind":"TASK","id":"t","generation":3,"state":"REMOVED"}],
+            "reconcile_token":"proof"}"""
+        answer(reconcile, last)
+        bad { answer(reconcile, last.replace("REMOVED", "RUNNING")) }
+        bad { answer(reconcile, last.replace("{\"watermark", "{\"next_cursor\":\"c\",\"watermark")) }
+        val ack = query("events.ack", """{"stream_id":"s","through_sequence":4,"reconcile_token":"proof"}""")
+        answer(ack, """{"acked_through":5}""")
+        bad { answer(ack, """{"acked_through":3}""") }
+    }
+
+    @Test fun cumulativeAck() {
+        val p = AlbpAck.Prefix(3, 4, 9)
+        val none = AlbpAck.Proof.Absent
+        val stale = AlbpAck.Proof.Invalid
+        assertSame(p, AlbpAck.decide(p, 2, none, true))
+        assertSame(p, AlbpAck.decide(p, 3, stale, true))
+        assertEquals(p.copy(ack = 4), AlbpAck.decide(p, 4, none, true))
+        bad("ACK_OUT_OF_RANGE") { AlbpAck.decide(p, 5, none, true) }
+        assertEquals(AlbpAck.Prefix(8, 8, 9), AlbpAck.decide(p, 8, AlbpAck.Proof.Verified(8), true))
+        bad("CURSOR_EXPIRED") { AlbpAck.decide(p, 8, AlbpAck.Proof.Verified(7), true) }
+        bad("ACK_OUT_OF_RANGE") { AlbpAck.decide(p, 10, AlbpAck.Proof.Verified(10), true) }
+        bad("NOT_FOUND") { AlbpAck.decide(p, 2, none, false) }
+        bad { AlbpAck.decide(p, -1, none, false) }
+    }
+
+    @Test fun groupedMoves() {
+        val pair = sample(6)
+        val q = pair.obj("request")
+        val p = q.obj("params")
+        val moves = p.getValue("grants").jsonArray
+        for (items in listOf(emptyList<JsonElement>(), moves.reversed(), listOf(moves[0], moves[0]))) {
+            val changed = JsonObject(p + ("grants" to JsonArray(items)))
+            bad { AlbpWire.encodeRequest(JsonObject(q + ("params" to changed))) }
+        }
+        bad { AlbpWire.response(q, pair.obj("response").toString().replace("grant-2", "wrong").toByteArray()) }
+        val pending = sample(7)
+        bad { AlbpWire.response(pending.obj("request"), pending.obj("response").toString()
+            .replace("req-1", "wrong").toByteArray()) }
+        bad("UNSUPPORTED_PROFILE") { AlbpWire.request(q.toString().replace("1-draft2", "1-draft1").toByteArray()) }
+    }
+
+    private fun query(name: String, params: String, source: String = "STUDIO") =
+        JsonObject(sample(3).obj("request") + mapOf("method" to JsonPrimitive(name),
+            "source" to JsonPrimitive(source), "params" to AlbpJson.read(params.toByteArray())))
+    private fun answer(q: JsonObject, body: String) {
+        val r = JsonObject(sample(3).obj("response") + ("result" to AlbpJson.read(body.toByteArray())))
+        AlbpWire.encodeResponse(q, r)
+    }
+    @Test fun newDirectionsAndTickets() {
+        val task = query("task.status", """{"task_id":"t"}""", "LAB")
+        answer(JsonObject(task + ("if_ref_generation" to JsonPrimitive(3))),
+            """{"task_id":"t","run_id":"r","stopped":true,"task_generation":2,"state":"CANCELLED"}""")
+        bad { AlbpWire.encodeRequest(JsonObject(task + ("source" to JsonPrimitive("STUDIO")))) }
+        val opField = "operation_id" to JsonPrimitive("new-op")
+        val begin = JsonObject(query("pairing.begin", """{"studio_key":"YQ","studio_nonce":"Yg"}""") + opField)
+        bad { AlbpWire.encodeRequest(begin) }
+        val unpaired = JsonObject(begin - "pairing_id" - "pairing_generation")
+        answer(unpaired, """{"pairing_id":"p","pairing_generation":1,"lab_key":"YQ","lab_nonce":"Yg","proof":"Yw","expires_at":1}""")
+        bad { AlbpWire.encodeRequest(JsonObject(unpaired - "operation_id")) }
+        answer(JsonObject(query("pairing.confirm", """{"proof":"YQ"}""") + opField), """{"state":"PAIRED"}""")
+        answer(query("pairing.status", "{}"), """{"state":"EXPIRED","generation":1}""")
+        val params = """{"ctx":{"context_id":"ctx-1","context_generation":1},"tool":"workspace_request","body_sha256":"824c5854833d3d386b483931aadb829f68b1cd45b74a68021ea2fd1ebf5a5dc4","business_operation_id":"op-req"}"""
+        val issue = query("call.issue", params)
+        val ticket = """{"ticket":"${"A".repeat(43)}","ttl_ms":30000}"""
+        answer(issue, ticket)
+        bad { answer(issue, ticket.replace("30000", "30001")) }
+        bad { AlbpWire.encodeRequest(JsonObject(issue + opField)) }
+        bad { AlbpWire.encodeRequest(query("call.issue", params.replace("workspace_request", "lab_write"))) }
+        bad { AlbpWire.encodeRequest(query("call.issue", params.replace("workspace_request", "initialize"))) }
+        val setup = JsonObject(issue.obj("params") - "business_operation_id" + ("tool" to JsonPrimitive("initialize")))
+        answer(query("call.issue", setup.toString()), ticket)
+    }
+
+    @Test fun eventConditions() {
+        val q = sample(1).obj("request")
+        val e = sample(1).obj("response").obj("result").getValue("events").jsonArray.single().jsonObject
+        fun page(row: JsonObject, request: JsonObject = q) = answer(request,
+            """{"events":[$row],"high_water":1,"has_more":false}""")
+        bad { page(JsonObject(e + ("sequence" to JsonPrimitive(0)))) }
+        bad { page(JsonObject(e - "run_id")) }
+        bad { page(JsonObject(e + ("source" to JsonPrimitive("L")))) }
+        val project = JsonObject(e - "task_id" - "run_id" - "request_id" - "operation_id" + mapOf(
+            "event_type" to JsonPrimitive("project.changed"), "project_id" to JsonPrimitive("p"),
+            "revision_id" to JsonPrimitive("rev")))
+        bad { page(project) }
+        page(JsonObject(project + ("payload" to buildJsonObject { put("local", true) })))
+        val task = JsonObject(e - "request_id" + mapOf("event_type" to JsonPrimitive("task.completed"),
+            "payload" to buildJsonObject { put("task_generation", 1) }))
+        bad { page(task) }
+        page(JsonObject(task + ("source" to JsonPrimitive("STUDIO"))), JsonObject(q + ("source" to JsonPrimitive("LAB"))))
+        bad("STREAM_GAP") { OperationPage.decode(route, requestBytes, pageBytes(event(2), event(1))) }
+        bad("UNSUPPORTED_PROFILE") { OperationPage.decode(route.copy(profile = "1-draft1"), requestBytes, pageBytes(event(1))) }
     }
 }

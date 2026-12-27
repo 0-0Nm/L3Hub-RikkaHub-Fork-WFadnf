@@ -10,6 +10,10 @@ import me.rerere.rikkahub.data.agentlab.AlbpSchema.one
 internal object AlbpWire {
     private val actions = buildMap<String, String> {
         fun group(action: String, codes: String) = codes.split(' ').forEach { put(it, action) }
+        group("RECONCILE", "ACK_OUT_OF_RANGE")
+        group("REFRESH", "REBIND_SET_CHANGED TICKET_INVALID")
+        group("REPAIR", "CHALLENGE_EXPIRED")
+        group("STOP", "PAIRING_ALREADY_CONFIRMED")
         group("CORRECT", "INVALID_ARGUMENT INVALID_ENCODING PAYLOAD_TOO_LARGE")
         group("STOP", "UNSUPPORTED_VERSION UNSUPPORTED_PROFILE UNKNOWN_METHOD UNSUPPORTED_CAPABILITY CALLER_UNTRUSTED PROOF_INVALID")
         group("REPAIR", "PAIRING_REQUIRED INSTANCE_CHANGED PAIRING_REVOKED PAIRING_STALE")
@@ -24,7 +28,8 @@ internal object AlbpWire {
 
     private val requestShape = fields(
         "protocol_version" to AlbpSchema.version, "profile" to AlbpSchema.profile, "rpc_id" to id,
-        "method" to string, "source" to one("STUDIO"), "source_instance_id" to id, "target_instance_id?" to id,
+        "method" to string, "source" to one("STUDIO LAB"), "source_instance_id" to id, "target_instance_id?" to id,
+        "if_ref_generation?" to generation,
         "pairing_id?" to id, "pairing_generation?" to generation, "operation_id?" to id, "params" to AlbpSchema.objectOnly,
     )
     private val replyShape = fields(
@@ -40,14 +45,19 @@ internal object AlbpWire {
         requestShape(q)
         val initialHello = q.text("method") == "bridge.hello" && "pairing_id" !in q
         valid(("pairing_id" in q) == ("pairing_generation" in q))
-        if (!initialHello) valid("target_instance_id" in q && "pairing_id" in q)
+        if (!initialHello) {
+            valid("target_instance_id" in q)
+            valid(("pairing_id" in q) == (q.text("method") != "pairing.begin"))
+        }
         val method = AlbpSchema.method(q.text("method"))
+        AlbpSchema.direction(q.text("method"), q.text("source"), "if_ref_generation" in q)
         valid(("operation_id" in q) == method.mutation)
         method.params(q.obj("params"))
     }
     fun encodeRequest(q: JsonObject) = AlbpJson.write(q).also { request(it) }
 
     fun response(request: JsonObject, bytes: ByteArray): JsonObject {
+        encodeRequest(request) // Do not correlate an unchecked or old-profile request.
         val r = AlbpJson.read(bytes)
         replyShape(r)
         valid(r["rpc_id"] == request["rpc_id"])
@@ -71,16 +81,27 @@ internal object AlbpWire {
             when (name) {
                 "receipt.get" -> valid(result["receipt_id"] == request.obj("params")["receipt_id"])
                 "bridge.hello" -> {
+                    valid(result["role"] != request["source"])
                     if ("pairing_id" in request) valid("proof" in result)
                     if ("target_instance_id" in request) valid(result["instance_id"] == request["target_instance_id"])
                 }
-                "state.reconcile" -> valid(result.getValue("items").jsonArray.size.toLong() <= request.obj("params").number("limit"))
+                "state.reconcile" -> {
+                    val items = result.getValue("items").jsonArray
+                    valid(items.size.toLong() <= request.obj("params").number("limit"))
+                    valid(items.distinctBy { it.jsonObject["kind"] to it.jsonObject["id"] }.size == items.size)
+                    valid(("next_cursor" in result) != ("reconcile_token" in result))
+                }
+                "pairing.begin" -> valid(result.number("pairing_generation") == 1L)
+                "pairing.status" -> valid(result["generation"] == request["pairing_generation"])
+                "context.status" -> valid(result.obj("ctx")["context_id"] == request.obj("params")["context_id"])
+                "context.rebind" -> AlbpSchema.checkMove(request.obj("params"), result)
+                "events.ack" -> valid(result.number("acked_through") >= request.obj("params").number("through_sequence"))
                 "request.status", "approval.decide" -> valid(result["request_id"] == request.obj("params")["request_id"])
-                "project.status", "snapshot.status", "delivery.status", "review.status" -> {
+                "task.status", "project.status", "snapshot.status", "delivery.status", "review.status" -> {
                     val key = name.substringBefore('.') + "_id"
                     valid(result[key] == request.obj("params")[key])
                 }
-                "grant.change", "grant.status", "context.rebind" -> valid(result["grant_id"] == request.obj("params")["grant_id"])
+                "grant.change", "grant.status" -> valid(result["grant_id"] == request.obj("params")["grant_id"])
                 "events.pull" -> AlbpSchema.page(request, result)
             }
         }
@@ -90,5 +111,27 @@ internal object AlbpWire {
         val bytes = AlbpJson.write(reply)
         valid(response(request, bytes) == reply)
         return bytes
+    }
+}
+
+// Pure 05 decision table, not a sender, credential verifier or durable ACK.
+// Caller supplies trusted A/D/H and a separately verified final-page watermark.
+internal object AlbpAck {
+    data class Prefix(val ack: Long, val delivered: Long, val high: Long) {
+        init { require(ack in 0L..delivered && delivered <= high && high <= AlbpSchema.LAST_SEQUENCE) }
+    }
+    sealed interface Proof {
+        object Absent : Proof
+        object Invalid : Proof
+        data class Verified(val watermark: Long) : Proof
+    }
+    fun decide(p: Prefix, x: Long, proof: Proof, belongs: Boolean): Prefix {
+        valid(x in 0L..9007199254740991L)
+        valid(belongs, "NOT_FOUND")
+        if (x <= p.ack) return p
+        valid(x <= p.high, "ACK_OUT_OF_RANGE")
+        if (proof == Proof.Absent) valid(x <= p.delivered, "ACK_OUT_OF_RANGE")
+        else valid(proof is Proof.Verified && proof.watermark == x, "CURSOR_EXPIRED")
+        return p.copy(ack = x, delivered = maxOf(x, p.delivered))
     }
 }

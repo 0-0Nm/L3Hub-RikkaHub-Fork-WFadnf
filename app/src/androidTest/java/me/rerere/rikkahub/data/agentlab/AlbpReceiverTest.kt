@@ -15,8 +15,8 @@ class AlbpReceiverTest {
     private val op = uid()
     private val other = uid()
     private val receipt = uid()
-    private val route = AlbpRoute(uid(), uid(), uid(), Owner(uid(), uid(), peer), Attempt(uid(), uid()), setOf(op, other))
-    private val requestBytes = """{"protocol_version":"ALBP/1","profile":"1-draft1","rpc_id":"rpc-1",
+    private val route = AlbpRoute("1-draft2", uid(), uid(), uid(), Owner(uid(), uid(), peer), Attempt(uid(), uid()), setOf(op, other))
+    private val requestBytes = """{"protocol_version":"ALBP/1","profile":"1-draft2","rpc_id":"rpc-1",
         "source":"STUDIO","source_instance_id":"${route.studio}","target_instance_id":"${peer.instance}",
         "pairing_id":"${route.pairing}","pairing_generation":3,"method":"events.pull",
         "params":{"stream_id":"${route.stream}","after_sequence":0,"limit":10}}""".toByteArray()
@@ -26,7 +26,7 @@ class AlbpReceiverTest {
         "task_id":"${route.attempt.task}","run_id":"${route.attempt.run}","payload":{},""" +
         if (n == 1) """"operation_id":"$op","event_type":"operation.committed","receipt_id":"$receipt"}"""
         else """"operation_id":"$other","event_type":"operation.failed"}"""
-    private fun pageBytes(vararg rows: String) = """{"protocol_version":"ALBP/1","profile":"1-draft1",
+    private fun pageBytes(vararg rows: String) = """{"protocol_version":"ALBP/1","profile":"1-draft2",
         "rpc_id":"rpc-1","ok":true,"result":{"events":[${rows.joinToString(",")}],"high_water":2,"has_more":false}}""".toByteArray()
     private val context = InstrumentationRegistry.getInstrumentation().targetContext
     private val dbId = uid()

@@ -20,6 +20,7 @@ internal object AlbpClient {
     // No binding or implementation in this release. Only a future native trust owner
     // may supply a live, mutually authenticated, authorized lease on a worker thread.
     interface VerifiedLease {
+        val profile: String
         val studio: String
         val lab: String
         val pairing: String
@@ -29,11 +30,14 @@ internal object AlbpClient {
 
     fun exchange(lease: VerifiedLease, method: String, params: JsonObject, operation: String? = null): Outcome {
         // Initial hello is codec-only; the exchange path always needs a paired lease.
+        if (lease.profile != AlbpSchema.PROFILE) return Outcome.Rejected("UNSUPPORTED_PROFILE")
+        // New pairing and ticket contracts are codec-only; no challenge or ticket lifecycle yet.
+        if (method in setOf("pairing.begin", "pairing.confirm", "call.issue")) return Outcome.Rejected("UNSUPPORTED_CAPABILITY")
         if (lease.generation < 1) return Outcome.Rejected("PAIRING_REQUIRED")
         val bytes = try {
             AlbpWire.encodeRequest(buildJsonObject {
                 put("protocol_version", "ALBP/1")
-                put("profile", "1-draft1")
+                put("profile", AlbpSchema.PROFILE)
                 put("source", "STUDIO")
                 put("source_instance_id", lease.studio)
                 put("target_instance_id", lease.lab)

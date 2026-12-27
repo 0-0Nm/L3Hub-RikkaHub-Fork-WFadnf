@@ -35,7 +35,8 @@ internal object AlbpSchema {
         valid(seen == data.size)
     }
     val version: Rule = { valid(it == JsonPrimitive("ALBP/1"), "UNSUPPORTED_VERSION") }
-    val profile: Rule = { valid(it == JsonPrimitive("1-draft1"), "UNSUPPORTED_PROFILE") }
+    const val PROFILE = "1-draft2"
+    val profile: Rule = { valid(it == JsonPrimitive(PROFILE), "UNSUPPORTED_PROFILE") }
     val objectOnly: Rule = { valid(it is JsonObject) }
     val ctx = fields("context_id" to id, "context_generation" to generation)
     val identity = fields(
@@ -57,9 +58,23 @@ internal object AlbpSchema {
     private val ref: Rule = {
         val base = arrayOf("kind" to one("REQUEST GRANT PROJECT DELIVERY REVIEW TASK OPERATION CONTEXT PAIRING"),
             "id" to id, "generation" to generation, "state" to string)
-        if (it is JsonObject && it["kind"] == JsonPrimitive("TASK")) {
+        valid(it is JsonObject)
+        val row = it.jsonObject
+        if (row["kind"] == JsonPrimitive("TASK") && row["state"] != JsonPrimitive("REMOVED")) {
             fields(*base, "task_generation" to generation, "run_id" to id, "stopped" to bool)(it)
         } else fields(*base)(it)
+        val states = when (row.text("kind")) {
+            "REQUEST" -> "PENDING APPROVED PROVISIONING PROVISIONING_FAILED READY REJECTED EXPIRED CANCELLED"
+            "GRANT" -> "ACTIVE SUSPENDED EXPIRED REVOKED"
+            "PROJECT" -> "ACTIVE PAUSED FROZEN"
+            "DELIVERY" -> "SUBMITTED WITHDRAWN"
+            "REVIEW" -> "PENDING SUBMITTED CANCELLED"
+            "OPERATION" -> "PENDING COMMITTED FAILED UNKNOWN"
+            "CONTEXT" -> "REGISTERED BOUND INVALIDATED"
+            "PAIRING" -> "PENDING PAIRED EXPIRED REVOKED"
+            else -> null // task.status uses free text
+        }
+        if (states != null) one("$states REMOVED")(row.getValue("state"))
     }
     private val project = fields("workspace_id" to id, "project_id" to id, "revision_id" to id,
         "revision" to generation, "state_generation" to generation, "state" to one("ACTIVE PAUSED FROZEN"))
@@ -86,7 +101,7 @@ internal object AlbpSchema {
         "requested_operations" to list(tool), "reason" to string, "duration_ms" to n, "allow_rebind" to bool,
     )
     private val record = fields(
-        "request_id" to id, "request_version" to generation, "requester" to ctx, "beneficiary" to ctx, "intent" to intent,
+        "request_id" to id, "request_version" to generation, "requester" to ctx, "beneficiary" to ctx, "effective_beneficiary?" to ctx, "intent" to intent,
         "state" to one("PENDING APPROVED PROVISIONING PROVISIONING_FAILED READY REJECTED EXPIRED CANCELLED"),
         "expires_at" to n, "workspace_id?" to id, "project_id?" to id, "grant_id?" to id, "decision_id?" to id,
     )
@@ -110,15 +125,25 @@ internal object AlbpSchema {
         "revision_id?" to id, "revision?" to generation, "snapshot_id?" to id, "delivery_id?" to id,
         "review_id?" to id, "request_id?" to id, "grant_id?" to id, "context_id?" to id, "decision_id?" to id,
     )
-    private val stream = fields("stream_id" to id, "high_water" to n, "oldest_available" to n)
+    const val LAST_SEQUENCE = 9007199254740990L
+    private val water: Rule = { n(it); valid(it.jsonPrimitive.long <= LAST_SEQUENCE) }
+    private val stream: Rule = {
+        fields("stream_id" to id, "high_water" to water, "oldest_available" to n,
+            "state" to one("OPEN SEALED"), "event_types" to list(string), "acked_through" to water)(it)
+        val row = it.jsonObject
+        val high = row.number("high_water")
+        valid(row.number("acked_through") <= high)
+        valid(high < LAST_SEQUENCE || row.text("state") == "SEALED")
+        // Retention/pull boundary and health overflow policy are not inferred here.
+    }
     private val operation: Rule = {
         fields("state" to one("PENDING COMMITTED FAILED UNKNOWN"), "receipt_id?" to id, "error_code?" to string)(it)
         if (it.jsonObject.text("state") == "COMMITTED") valid("receipt_id" in it.jsonObject)
     }
     private val event = fields(
-        "protocol_version" to version, "event_id" to id, "event_type" to string, "source" to one("LAB"),
+        "protocol_version" to version, "event_id" to id, "event_type" to string, "source" to one("STUDIO LAB"),
         "source_instance_id" to id, "target_instance_id" to id, "pairing_id" to id,
-        "pairing_generation" to generation, "stream_id" to id, "sequence" to n, "created_at" to n,
+        "pairing_generation" to generation, "stream_id" to id, "sequence" to generation, "created_at" to n,
         "expires_at?" to n, "correlation_id" to id, "causation_id?" to id, "task_id?" to id,
         "run_id?" to id, "operation_id?" to id, "request_id?" to id, "workspace_id?" to id,
         "project_id?" to id, "revision_id?" to id, "grant_id?" to id, "grant_generation?" to generation,
@@ -138,36 +163,118 @@ internal object AlbpSchema {
         group("operation.committed", "operation_id", "receipt_id")
         group("operation.failed", "operation_id")
         group("context.invalidated pairing.revoked reconcile.required")
+        group("task.interrupted task.cancelled task.completed", "task_id", "run_id")
     }
+    private val system = setOf("pairing.revoked", "reconcile.required")
+    private val local = setOf("project.changed", "project.paused", "project.resumed", "project.frozen", "snapshot.created")
+    // Whether an operation caused a non-operation event needs authoritative business context.
     // Unknown types fail closed for reconciliation; decoding never advances a frontier.
     fun page(request: JsonObject, result: JsonObject) {
         val params = request.obj("params")
         val events = result.getValue("events").jsonArray
         valid(events.size.toLong() <= params.number("limit"))
+        var cursor = params.number("after_sequence")
+        val high = result.number("high_water")
+        valid(cursor <= high, "STREAM_GAP")
+        val ids = mutableSetOf<String>()
         for (entry in events) {
             val e = entry.jsonObject
             val type = e.text("event_type")
             val required = eventFields[type] ?: throw AlbpFault("UNSUPPORTED_CAPABILITY")
             valid(e.keys.containsAll(required))
-            if (type == "context.invalidated") fields("context_id" to id)(e.obj("payload"))
-            else fields()(e.obj("payload"))
-            if (!type.startsWith("project.") && type !in setOf("pairing.revoked", "reconcile.required", "snapshot.created")) {
-                valid("task_id" in e && "run_id" in e)
+            val source = e.text("source")
+            valid(source != request.text("source"))
+            valid(type in system || (source == "STUDIO") == type.startsWith("task."))
+            valid(("task_id" in e) == ("run_id" in e))
+            val payload = e.obj("payload")
+            when {
+                type.startsWith("task.") -> fields("task_generation" to generation)(payload)
+                type == "context.invalidated" -> fields("context_id" to id)(payload)
+                type in local -> {
+                    fields("local?" to bool)(payload)
+                    if ("task_id" !in e) valid(payload["local"] == JsonPrimitive(true))
+                }
+                else -> fields()(payload)
             }
+            if (type !in system && type !in local) valid("task_id" in e)
+            valid(ids.add(e.text("event_id")), "EVENT_CONFLICT")
+            valid(e.number("sequence") == cursor + 1, "STREAM_GAP")
+            cursor++
             valid(e["source_instance_id"] == request["target_instance_id"] && e["target_instance_id"] == request["source_instance_id"])
             valid(e["pairing_id"] == request["pairing_id"] && e["pairing_generation"] == request["pairing_generation"])
             valid(e["stream_id"] == params["stream_id"] && e.number("sequence") <= result.number("high_water"))
         }
+        val more = result.getValue("has_more").jsonPrimitive.boolean
+        valid(more == (cursor < high) && (!more || events.isNotEmpty()), "STREAM_GAP")
     }
 
-    // Studio-origin codec subset only. No pairing state machine, ticket issuance or automatic ACK.
+    private fun rows(o: JsonObject, key: String) = o.getValue(key).jsonArray.map { it.jsonObject }
+    private val rebind: Rule = {
+        fields("previous" to ctx, "next" to ctx,
+            "grants" to list(fields("grant_id" to id, "expected_grant_generation" to generation,
+                "expected_revision?" to generation)),
+            "pending" to list(fields("request_id" to id, "request_version" to generation)))(it)
+        val p = it.jsonObject
+        valid(p.obj("previous")["context_id"] != p.obj("next")["context_id"])
+        val grants = rows(p, "grants").map { row -> row.text("grant_id") }
+        val pending = rows(p, "pending").map { row -> row.text("request_id") }
+        valid(grants.isNotEmpty() || pending.isNotEmpty())
+        for (ids in listOf(grants, pending)) valid(ids == ids.distinct().sorted())
+        // Completeness and which grants require expected_revision depend on Lab's records.
+    }
+    fun checkMove(p: JsonObject, result: JsonObject) {
+        for (key in listOf("previous", "next")) {
+            val before = p.obj(key)
+            val after = result.obj(key)
+            valid(after["context_id"] == before["context_id"] &&
+                after.number("context_generation") == before.number("context_generation") + 1)
+        }
+        val expected = rows(p, "grants").associate { it.text("grant_id") to it.number("expected_grant_generation") + 1 }
+        val actual = rows(result, "grants")
+        valid(actual.size == expected.size && actual.associate { it.text("grant_id") to it.number("grant_generation") } == expected)
+        valid(rows(p, "pending").map { it.text("request_id") }.toSet() ==
+            result.getValue("request_ids").jsonArray.map { it.jsonPrimitive.content }.toSet())
+    }
+    private val setup = setOf("initialize", "notifications/initialized", "tools/list")
+    private val writes = setOf("workspace_request", "lab_write", "lab_edit", "lab_checkpoint", "lab_submit",
+        "control_pause", "control_resume", "control_freeze", "control_review", "review_submit")
+    private val reads = setOf("workspace_request_status", "workspace_list", "workspace_status", "lab_list",
+        "lab_read", "lab_diff", "lab_search", "review_read", "review_diff", "review_status")
+    private val ttl: Rule = { generation(it); valid(it.jsonPrimitive.long <= 30000L) }
+    private val issue: Rule = {
+        fields("ctx" to ctx, "tool" to tool, "body_sha256" to string, "grant_id?" to id,
+            "grant_generation?" to generation, "business_operation_id?" to id)(it)
+        val p = it.jsonObject
+        val name = p.text("tool")
+        valid(name in setup || name in reads || name in writes, "UNSUPPORTED_CAPABILITY")
+        valid(Regex("[0-9a-f]{64}").matches(p.text("body_sha256")))
+        val resource = name !in setup && name != "workspace_request" && name != "workspace_request_status"
+        valid(("grant_id" in p) == resource && ("grant_generation" in p) == resource)
+        valid(("business_operation_id" in p) == (name in writes))
+    }
+    // Wire vocabulary, not an advertisement of executable handlers.
+    private val shared = setOf("bridge.hello", "bridge.health", "bridge.capabilities", "pairing.status",
+        "pairing.revoke", "events.pull", "events.ack", "state.reconcile")
+    private val details = setOf("request.status", "grant.status", "project.status", "delivery.status",
+        "review.status", "context.status", "operation.status", "task.status", "pairing.status")
+    fun direction(name: String, source: String, conditional: Boolean) {
+        valid(name in shared || (source == "LAB") == (name == "task.status"))
+        valid(!conditional || name in details)
+    }
     class Method(val params: Rule, val result: Rule, val mutation: Boolean = false)
     private val methods = mapOf(
-        "bridge.hello" to Method(fields("challenge" to challenge), fields("instance_id" to id, "role" to one("LAB"), "proof?" to binary)),
-        "pairing.status" to Method(fields(), fields("state" to one("PENDING PAIRED REVOKED"), "generation" to generation)),
+        "bridge.hello" to Method(fields("challenge" to challenge), fields("instance_id" to id, "role" to one("STUDIO LAB"), "proof?" to binary)),
+        "pairing.begin" to Method(fields("studio_key" to binary, "studio_nonce" to binary),
+            fields("pairing_id" to id, "pairing_generation" to generation, "lab_key" to binary,
+                "lab_nonce" to binary, "proof" to binary, "expires_at" to n), true),
+        "pairing.confirm" to Method(fields("proof" to binary), fields("state" to one("PAIRED")), true),
+        "task.status" to Method(fields("task_id" to id), fields("task_id" to id, "task_generation" to generation,
+            "run_id" to id, "stopped" to bool, "state" to string)),
+        "call.issue" to Method(issue, fields("ticket" to challenge, "ttl_ms" to ttl)),
+        "pairing.status" to Method(fields(), fields("state" to one("PENDING PAIRED EXPIRED REVOKED"), "generation" to generation)),
         "pairing.revoke" to Method(fields(), fields("state" to one("REVOKED")), true),
         "state.reconcile" to Method(fields("stream_id" to id, "cursor?" to id, "limit" to limit),
-            fields("watermark" to n, "items" to list(ref, 32), "next_cursor?" to id)),
+            fields("watermark" to water, "items" to list(ref, 32), "next_cursor?" to id, "reconcile_token?" to id)),
         "request.status" to Method(fields("request_id" to id), record),
         "approval.decide" to Method(decision, record, true),
         "grant.change" to Method(fields("grant_id" to id, "expected_grant_generation" to generation,
@@ -182,16 +289,18 @@ internal object AlbpSchema {
             "event_types" to list(string), "mcp_port?" to n, "mcp_path?" to string,
         )),
         "context.register" to Method(identity, ctx, true),
-        "context.status" to Method(ctx, fields("identity" to identity, "state" to one("REGISTERED BOUND INVALIDATED"), "grant_ids" to list(id))),
+        "context.status" to Method(fields("context_id" to id), fields("ctx" to ctx,
+            "request_ids" to list(id), "identity" to identity, "state" to one("REGISTERED BOUND INVALIDATED"), "grant_ids" to list(id))),
         "context.invalidate" to Method(fields("ctx" to ctx, "task_generation" to generation), fields("state" to one("INVALIDATED")), true),
-        "context.rebind" to Method(fields("previous" to ctx, "next" to ctx, "grant_id" to id,
-            "expected_grant_generation" to generation, "expected_revision?" to generation), grant, true),
+        "context.rebind" to Method(rebind, fields("previous" to ctx, "next" to ctx,
+            "grants" to list(fields("grant_id" to id, "grant_generation" to generation)), "request_ids" to list(id)), true),
         "grant.status" to Method(fields("grant_id" to id), grant),
         "operation.status" to Method(fields("operation_id" to id), operation),
         "receipt.get" to Method(fields("receipt_id" to id), receipt),
         "events.pull" to Method(fields("stream_id" to id, "after_sequence" to n, "limit" to limit),
-            fields("events" to list(event, 32), "high_water" to n, "has_more" to bool)),
-        "events.ack" to Method(fields("stream_id" to id, "through_sequence" to n), fields("acked_through" to n)),
+            fields("events" to list(event, 32), "high_water" to water, "has_more" to bool)),
+        "events.ack" to Method(fields("stream_id" to id, "through_sequence" to n, "reconcile_token?" to id),
+            fields("acked_through" to water)),
     )
     fun method(name: String) = methods[name] ?: throw AlbpFault("UNKNOWN_METHOD")
 }

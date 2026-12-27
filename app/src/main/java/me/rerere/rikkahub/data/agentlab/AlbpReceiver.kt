@@ -10,7 +10,7 @@ import java.util.UUID
  * Only canonical UUIDs can be projected into the 424 ledger. No lossy aliases.
  */
 internal data class AlbpRoute(
-    val studio: UUID, val pairing: UUID, val stream: UUID,
+    val profile: String, val studio: UUID, val pairing: UUID, val stream: UUID,
     val owner: Owner, val attempt: Attempt, val operations: Set<UUID>,
 )
 
@@ -63,14 +63,16 @@ internal class OperationPage private constructor(
 ) {
     companion object {
         fun decode(route: AlbpRoute, request: ByteArray, reply: ByteArray): OperationPage {
+            valid(route.profile == AlbpSchema.PROFILE, "UNSUPPORTED_PROFILE")
             val q = AlbpWire.request(request)
             val params = q.obj("params")
             val peer = route.owner.peer
-            valid(q.text("method") == "events.pull" && q.text("source_instance_id") == route.studio.toString() &&
+            valid(q.text("method") == "events.pull" && q.text("source") == "STUDIO" &&
+                q.text("source_instance_id") == route.studio.toString() &&
                 q.text("target_instance_id") == peer.instance.toString() && q.text("pairing_id") == route.pairing.toString() &&
                 q.number("pairing_generation") == peer.generation && params.text("stream_id") == route.stream.toString(),
                 "SCOPE_DENIED")
-            // 425 checks RPC, frame, limit, and every event's direction, endpoints,
+            // Wire checks RPC, frame, limit, and every event's direction, endpoints,
             // generation, pairing, stream, required keys and upper sequence bound.
             val r = AlbpWire.response(q, reply)
             if ("error" in r) throw AlbpFault("PULL_REJECTED")
