@@ -15,8 +15,13 @@ class BindingRecoveryTest {
         override var prior: BindingRecovery.Intent? = null
         override var claim = "claim"
         override var connection = "c1"
+        override var methods = AlbpSchema.recoveryMethods + setOf("context.register", "context.status", "context.rebind",
+            "grant.status", "receipt.get", "operation.status")
+        override var expires = Long.MAX_VALUE
         var stop = false
         var disconnectAfterRegistration = false
+        var allowed = true
+        var pendingStatus = false
         var lost = false
         var outcome = "COMMITTED"
         val log = mutableListOf<String>()
@@ -83,6 +88,12 @@ class BindingRecoveryTest {
                 "context.binding_status" -> if (disconnectAfterRegistration && run.taskGeneration == 2L && prior == null) {
                     disconnectAfterRegistration = false; return null
                 } else binding()
+                "grant.status" -> buildJsonObject {
+                    put("grant_id", "g"); put("grant_generation", 3 + transfers); put("binding", ctx(active))
+                    put("allow_rebind", allowed); put("state", "SUSPENDED"); put("valid_until", 9007199254740991L)
+                    put("request_id", "req"); put("decision_id", "dec"); put("resource_type", "WORKSPACE")
+                    put("resource_id", "w"); putJsonArray("allowed_operations") { add(JsonPrimitive("lab_read")) }
+                }
                 "context.register" -> { identities.add(p); ctx(identities.size) }
                 "context.resume_binding", "context.rebind" -> {
                     moves.add(requireNotNull(prior)); assertEquals(ctx(active), p["previous"])
@@ -98,7 +109,7 @@ class BindingRecoveryTest {
                 }
                 "operation.status" -> buildJsonObject {
                     if (p.text("operation_id") == last) { put("state", "COMMITTED"); put("receipt_id", "rc$last") }
-                    else put("state", "UNKNOWN")
+                    else put("state", if (pendingStatus) "PENDING" else "UNKNOWN")
                 }
                 "receipt.get" -> buildJsonObject {
                     put("receipt_id", "rc$last"); put("operation_id", requireNotNull(last)); put("committed_at", 1)
@@ -124,6 +135,20 @@ class BindingRecoveryTest {
         }
     }
 
+    @Test fun incompleteNegotiationReadsButCannotRegister() = with(Sim()) {
+        methods = methods - "context.resume_binding"
+        assertNull(resume()); assertEquals("context.binding_status", log.first())
+        assertNull(prior); assertFalse("context.register" in log); assertEquals(LocalPhase.CHECKING, run.phase)
+    }
+    @Test fun noGrantNoRegistration() = with(Sim()) {
+        allowed = false; assertNull(resume()); assertTrue("grant.status" in log)
+        assertNull(prior); assertFalse("context.register" in log); assertEquals(LocalPhase.CHECKING, run.phase)
+    }
+    @Test fun noResolveWhilePending() = with(Sim()) {
+        lost = true; outcome = "PENDING"; assertNull(resume()); log.clear(); pendingStatus = true
+        assertNull(resume()); assertEquals(listOf("context.binding_status", "operation.status"), log)
+        assertEquals(LocalPhase.CHECKING, run.phase)
+    }
     @Test fun emptyAttempt() = with(Sim()) {
         disconnectAfterRegistration = true; assertNull(resume()); assertEquals(2L, run.taskGeneration)
         assertNotNull(resume()); val move = moves.single()
@@ -134,7 +159,7 @@ class BindingRecoveryTest {
     }
     @Test fun committedLoss() = with(Sim()) {
         lost = true; assertNull(resume()); log.clear(); assertNotNull(resume())
-        assertEquals(listOf("operation.status", "receipt.get"), log.take(2))
+        assertEquals(listOf("context.binding_status", "operation.status", "receipt.get"), log.take(3))
         assertEquals(2, moves.size); assertEquals("context.rebind", moves.last().method)
         assertEquals("ctx2", moves.last().params.obj("previous").text("context_id"))
     }

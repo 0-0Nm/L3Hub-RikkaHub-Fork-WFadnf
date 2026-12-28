@@ -132,7 +132,22 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
     val review by LocalReview.state.collectAsStateWithLifecycle()
     var reviewing by remember { mutableStateOf(false) }
     val inspection = androidx.compose.ui.platform.LocalInspectionMode.current
-    if (reviewing) {
+    var recovery by remember(review, connection, reviewing) { mutableStateOf<Pair<Int, LocalReview.Consent>?>(null) }
+    val ask = recovery
+    if (reviewing && ask != null) {
+        val (index, consent) = ask
+        val run = consent.target.row.run
+        AnimatedAlertDialog(
+            onDismissRequest = { recovery = null },
+            title = { Text("确认手动恢复绑定？") },
+            text = { Text("任务 ${run?.attempt?.task}\n会话 ${run?.scope?.owner?.conversation}\n第 ${run?.taskGeneration} 代。仅本次连接核对原事务；可能封口未提交操作、登记新尝试并转移全部允许恢复的授权与申请，旧绑定将失效。不审批、不启动模型。") },
+            confirmButton = { TextButton(onClick = {
+                recovery = null
+                if (!inspection) LocalReview.confirm(review, index, consent)
+            }) { Text("确认核对并恢复一次") } },
+            dismissButton = { TextButton(onClick = { recovery = null }) { Text("取消") } },
+        )
+    } else if (reviewing) {
         AnimatedAlertDialog(
             onDismissRequest = { reviewing = false },
             title = { Text("AgentLab · 本机恢复记录") },
@@ -140,12 +155,16 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
                 Column(Modifier.heightIn(max = 380.dp).verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(review.summary)
-                    Text("逐条核对。无双向认证租约不发送。本人申请核实后可能转为本机等待，不审批、不恢复执行。未知只查回执，不重发。")
+                    Text("逐条核对。无双向认证租约不发送。本人申请核实后可能转为本机等待，不审批、不恢复执行。手动恢复另需确认；未知不重发。")
                     review.result?.let { Text(it) }
                     val displayed = review
                     displayed.lines.forEachIndexed { index, line ->
                         Text("${index + 1}. 本机 · $line")
-                        TextButton(onClick = { if (!inspection) LocalReview.checkPeer(displayed, index) }) {
+                        if (index in displayed.recovery) {
+                            TextButton(enabled = connection.active, onClick = {
+                                if (!inspection) recovery = LocalReview.Consent.issue(displayed, index)?.let { index to it }
+                            }) { Text(if (connection.active) "手动恢复核对" else "请先开启在线连接") }
+                        } else if (!line.startsWith("绑定 ·")) TextButton(onClick = { if (!inspection) LocalReview.checkPeer(displayed, index) }) {
                             Text("只读核对第 ${index + 1} 条")
                         }
                     }
@@ -480,7 +499,7 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
                             }
                         },
                         leadingContent = { CardGroupIcon(HugeIcons.Link01, containerColor = containerColor, contentColor = contentColor) },
-                        headlineContent = { Text("AgentLab · 本机待办与只读核对") },
+                        headlineContent = { Text("AgentLab · 本机待办与手动恢复核对") },
                         supportingContent = { Text(review.summary) },
                     )
                     item(
@@ -513,7 +532,7 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
                                 ReadOwner.toggle(probeContext, connection)
                         },
                         leadingContent = { CardGroupIcon(HugeIcons.Link01, containerColor = containerColor, contentColor = contentColor) },
-                        headlineContent = { Text(if (connection.active) "AgentLab · 断开只读连接" else "AgentLab · 开启只读连接") },
+                        headlineContent = { Text(if (connection.active) "AgentLab · 断开在线连接" else "AgentLab · 开启在线连接") },
                         supportingContent = { Text(connection.label) },
                     )
                     item(

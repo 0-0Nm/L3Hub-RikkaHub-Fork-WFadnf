@@ -48,7 +48,7 @@ internal object ReadOwner {
         mutable.value = View(false, "未连接 · 请确认配对及双方支持 E2.1；点按重新验证，不自动重连")
     }
     @Synchronized private fun publish(a: Attempt) {
-        if (a.open()) mutable.value = View(true, "只读在线 · 约 10 秒检查活性，失联即关闭，不审批或执行")
+        if (a.open()) mutable.value = View(true, "默认只读 · 约 10 秒检查活性，失联即关闭；恢复绑定需另行确认")
     }
     class Attempt {
         private val started = SystemClock.elapsedRealtime()
@@ -80,7 +80,7 @@ internal object ReadOwner {
     }
 }
 
-// Serialized reads only. No raw peer, approvals, tickets, recovery or event delivery.
+// Serialized transport. Selection remains read-only; only a confirmed native action creates a private recovery lease.
 internal class OnlineReview(
     transcript: String, private val connection: String, private val methods: Set<String>,
     private val clock: () -> Long, private val alive: () -> Boolean, private val attest: () -> Unit,
@@ -105,20 +105,22 @@ internal class OnlineReview(
         check(validNow()); true
     } catch (_: Exception) { closed.set(true); false }
 
-    private fun rpc(method: String, params: JsonObject): JsonObject {
+    private fun rpc(method: String, params: JsonObject, operation: String? = null,
+                    fence: (() -> Boolean)? = null): JsonObject {
         check(method in methods)
         val q = buildJsonObject {
             put("protocol_version", "ALBP/1"); put("profile", AlbpSchema.PROFILE)
             put("rpc_id", UUID.randomUUID().toString()); put("source", "STUDIO")
             put("source_instance_id", route.studio); put("target_instance_id", route.peer.instance)
             put("pairing_id", route.pairing); put("pairing_generation", route.peer.generation)
+            operation?.let { put("operation_id", it) }
             put("connection_id", connection); put("method", method); put("params", params)
         }
         val bytes = AlbpWire.encodeRequest(q)
-        check(validNow())
+        check(fence?.invoke() != false && validNow())
         val sent = clock()
         val r = AlbpWire.response(q, checkNotNull(send(bytes)))
-        check(r["ok"] == JsonPrimitive(true) && validNow())
+        check((fence != null || r["ok"] == JsonPrimitive(true)) && validNow())
         attest()
         check(clock() - sent in 0L until 5000L && validNow())
         return r
@@ -137,10 +139,59 @@ internal class OnlineReview(
         ready = true
     }
 
+    fun manual(ledger: AlbpInbox, consent: LocalReview.Consent, current: () -> Boolean,
+               refreshScope: () -> Boolean): StudioRun? {
+        val target = consent.target
+        val run = target.row.run ?: return null
+        if (!consent.take(this) || !current() || target.row.kind != "RECOVERY" || target.row.stopped ||
+            target.row.stale || target.route != route || target.transcriptDigest != digest || run.scope != target.live ||
+            !instant() || !refreshScope() || !health()) return null
+        return AlbpClient.recover(ledger, run, RecoverySource.MANUAL, route, Manual(run, current, refreshScope), current)
+    }
+
+    // Never returned to callers; parameters come only from the CAS winner's journal.
+    private inner class Manual(val expected: StudioRun, val current: () -> Boolean,
+                               val refreshScope: () -> Boolean) : AlbpClient.RecoveryLease {
+        override val profile = AlbpSchema.PROFILE
+        override val studio = route.studio
+        override val lab = route.peer.instance
+        override val pairing = route.pairing
+        override val generation = route.peer.generation
+        override val connection = this@OnlineReview.connection
+        override val methods = this@OnlineReview.methods
+        override fun authorizedBridge(method: String, params: JsonObject, operation: String?) = null
+        override fun online() = instant() && current()
+        override fun authorized(run: StudioRun, source: RecoverySource) =
+            source == RecoverySource.MANUAL && run == expected && online()
+        // E2.1 verification_start excludes any other live K for the same pinned pairing.
+        // Only journaled connections are queried, after a correlated binding read.
+        private var bindingSeen = false
+        override fun closed(previousConnection: String) = bindingSeen && online() &&
+            previousConnection.isNotBlank() && previousConnection != connection
+        override fun publish(write: () -> Boolean) = synchronized(this@OnlineReview) {
+            online() && refreshScope() && guarded {} && pin(route, digest) { online() && write() }
+        }
+        override fun exchangeRecovery(method: String, params: JsonObject, operation: String?, guard: () -> Boolean): JsonObject? =
+            synchronized(this@OnlineReview) {
+                val write = method in setOf("context.register", "context.rebind", "context.resume_binding", "context.resolve_rebind")
+                if (write != (operation != null) || method !in methods || !online() || !guard()) return@synchronized null
+                if (!write && method !in setOf("context.binding_status", "context.status", "grant.status", "request.status",
+                        "operation.status", "receipt.get")) return@synchronized null
+                if (write && (!bindingSeen || !refreshScope())) return@synchronized null
+                var reply: JsonObject? = null
+                val ok = guarded {
+                    reply = rpc(method, params, operation) { online() && guard() }
+                }
+                if (!ok || !online() || !guard() || (write && !refreshScope())) return@synchronized null
+                if (method == "context.binding_status" && reply?.get("ok") == JsonPrimitive(true)) bindingSeen = true
+                reply
+            }
+    }
+
     fun select(target: LocalReview.Target, checking: () -> Boolean): Selection? {
         val run = target.row.run ?: return null
         if (!instant() || target.route != route || run.scope != target.live || run.scope.owner.peer != route.peer ||
-            run.scope.pairingDigest != digest || target.row.stale || target.row.stopped) return null
+            target.transcriptDigest != digest || target.row.stale || target.row.stopped) return null
         val row = target.row
         if (run.phase !in setOf(LocalPhase.CREATED, LocalPhase.INTERRUPTED, LocalPhase.WAITING_WORKSPACE)) return null
         when (row.kind) {
@@ -166,7 +217,7 @@ internal class OnlineReview(
             else -> null
         }
         fun matches(other: LocalReview.Target) = other == target && target.route == route &&
-            target.live?.pairingDigest == digest && target.live == row.run?.scope && !row.stale && !row.stopped
+            target.transcriptDigest == digest && target.live == row.run?.scope && !row.stale && !row.stopped
         fun instant() = checking() && this@OnlineReview.instant() && (row.expires ?: Long.MAX_VALUE) > System.currentTimeMillis()
         fun online() = synchronized(this@OnlineReview) { instant() && guarded {} && instant() }
         fun withPair(write: () -> Boolean): Boolean {

@@ -3393,9 +3393,9 @@ class ChatService(
 
     private val taskLedger by lazy { AlbpInbox.shared(context) }
     private val taskLock = kotlinx.coroutines.sync.Mutex()
-    private val stopEpoch = java.util.concurrent.atomic.AtomicLong()
+    private val stopEpoch = AlbpInbox.stopEpoch
 
-    private val stoppingTasks = java.util.concurrent.atomic.AtomicInteger()
+    private val stoppingTasks = AlbpInbox.stopping
 
     internal suspend fun registerStudioTask(id: Uuid): StudioRun? = taskTransition(id)
 

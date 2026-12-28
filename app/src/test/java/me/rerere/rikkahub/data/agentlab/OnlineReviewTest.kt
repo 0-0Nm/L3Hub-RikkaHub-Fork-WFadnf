@@ -21,6 +21,17 @@ class OnlineReviewTest {
     private fun ok(q: JsonObject) = E2.envelope(q.text("rpc_id"), buildJsonObject {
         put("state", "READY"); putJsonArray("streams") {}
     })
+    @Test fun recoveryIsNotASelection() {
+        val session = reader(); assertTrue(session.health())
+        val t = target(); val run = checkNotNull(t.row.run).copy(phase = LocalPhase.INTERRUPTED)
+        assertNull(session.select(t.copy(row = t.row.copy(run = run, kind = "RECOVERY"))) { true })
+        val read = checkNotNull(session.select(t) { true })
+        for (name in AlbpSchema.recoveryMethods + setOf("grant.status", "context.register", "context.rebind")) {
+            assertNull(read.authorizedBridge(name, buildJsonObject {}, null))
+            assertTrue(read.read(name, buildJsonObject {}) is AlbpClient.Outcome.Rejected)
+        }
+        assertEquals(1, calls.size)
+    }
     @Test fun hardDeadlineAndNewRpc() {
         val lease = reader()
         assertFalse(lease.instant()); assertTrue(lease.health())

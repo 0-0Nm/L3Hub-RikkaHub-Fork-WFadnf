@@ -22,6 +22,8 @@ internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpe
 ) {
     companion object {
         private var ledger: AlbpInbox? = null
+        val stopEpoch = java.util.concurrent.atomic.AtomicLong()
+        val stopping = java.util.concurrent.atomic.AtomicInteger()
 
         // Shared by background memory scans and compression. No new database for ordinary chats.
         fun localRun(context: Context, conversation: UUID): StudioRun? {
@@ -427,20 +429,25 @@ internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpe
 
     // A short SQLite CAS, never a database transaction spanning Binder. Old phases cannot win again.
     fun controlled(expected: StudioRun, source: RecoverySource, connection: String,
-                   authorized: () -> Boolean, closed: (String) -> Boolean, rpc: RecoveryRpc): StudioRun? {
+                   authorized: () -> Boolean, closed: (String) -> Boolean,
+                   publish: (() -> Boolean) -> Boolean, methods: Set<String>, rpc: RecoveryRpc): StudioRun? {
         val task = expected.attempt.task
         val token = UUID.randomUUID().toString()
         val won = committed {
             val candidate = BindingRecovery.claim(expected, snapshot(task), !activeIdentity(expected) || !authorized())
                 ?: return@committed null
             execSQL("INSERT OR IGNORE INTO recovery(task) VALUES(?)", arrayOf(task))
-            val prior = rows("SELECT prior FROM recovery WHERE task=?", task).use { it.moveToFirst(); it.getString(0) }
+            val prior = rows("SELECT prior,token FROM recovery WHERE task=?", task).use {
+                check(it.moveToFirst())
+                if (!it.isNull(1)) return@committed null
+                it.getString(0)
+            }
             if (pending(task, ownOp = prior)) return@committed null
             execSQL("UPDATE recovery SET token=? WHERE task=?", arrayOf(token, task))
             execSQL("UPDATE native_tasks SET phase=? WHERE task=?", arrayOf(candidate.phase.name, task))
             candidate
         } ?: return null
-        val journal = RecoveryJournal(won, source, token, connection, authorized, closed)
+        val journal = RecoveryJournal(won, source, token, connection, authorized, closed, publish, methods)
         return try {
             BindingRecovery(journal, rpc).execute()
         } finally {
@@ -451,12 +458,14 @@ internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpe
     private inner class RecoveryJournal(
         override var run: StudioRun, val source: RecoverySource, override val claim: String,
         override val connection: String, val authorized: () -> Boolean, val isClosed: (String) -> Boolean,
+        val publish: (() -> Boolean) -> Boolean, override val methods: Set<String>,
+        override var expires: Long = Long.MAX_VALUE,
     ) : BindingRecovery.Store {
         private val task = run.attempt.task
         private fun SQLiteDatabase.owns() = activeIdentity(run) &&
             rows("SELECT 1 FROM recovery WHERE task=? AND token=?", task, claim).use { it.moveToFirst() }
         private fun SQLiteDatabase.safe(): Boolean {
-            if (!owns() || !authorized()) return false
+            if (!owns() || !authorized() || System.currentTimeMillis() >= expires) return false
             val op = rows("SELECT prior FROM recovery WHERE task=?", task).use { it.moveToFirst(); it.getString(0) }
             return !pending(task, ownOp = op)
         }
@@ -548,7 +557,13 @@ internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpe
             }
             run = next
         }
-        override fun finish(phase: LocalPhase): StudioRun? = committed {
+        override fun finish(phase: LocalPhase): StudioRun? {
+            if (phase != LocalPhase.CREATED) return complete(phase)
+            var result: StudioRun? = null
+            if (!publish { result = complete(phase); result != null }) return null
+            return result
+        }
+        private fun complete(phase: LocalPhase): StudioRun? = committed {
             if (!owns()) return@committed null
             if (phase == LocalPhase.CREATED) {
                 if (!safe()) return@committed null
@@ -556,7 +571,10 @@ internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpe
                     .use { it.moveToFirst() })
             }
             execSQL("UPDATE native_tasks SET phase=? WHERE task=?", arrayOf(phase.name, task))
-            if (phase == LocalPhase.CREATED) snapshot(task) else null
+            if (phase == LocalPhase.CREATED) {
+                check(authorized() && System.currentTimeMillis() < expires)
+                snapshot(task)
+            } else null
         }
         fun release() = committed {
             if (owns()) execSQL("UPDATE native_tasks SET phase='CHECKING' WHERE task=?", arrayOf(task))
@@ -749,7 +767,7 @@ internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpe
     )
 
     // Independent budgets prevent a large event backlog from hiding journal blockers.
-    fun review(limit: Int = 24): Pair<List<Evidence>, Boolean> = committed {
+    fun review(limit: Int = 24, includeRecovery: Boolean = false): Pair<List<Evidence>, Boolean> = committed {
         require(limit in 1..64)
         val result = mutableListOf<Evidence>()
         var more = false
@@ -779,6 +797,10 @@ internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpe
             ORDER BY o.rowid DESC LIMIT ${limit + 1}""")
         collect("""SELECT r.task AS task,u.run,'OLD','UNKNOWN',NULL,NULL,NULL,NULL,NULL,u.operation,NULL,NULL
             FROM unresolved u JOIN runs r USING(run) ORDER BY u.rowid DESC LIMIT ${limit + 1}""")
+        if (includeRecovery) collect("""SELECT t.task AS task,t.active_run,'RECOVERY',n.phase,NULL,NULL,NULL,NULL,NULL,
+            t.task,r.prior,NULL FROM native_tasks n JOIN tasks t USING(task) LEFT JOIN recovery r USING(task)
+            WHERE t.stopped=0 AND n.phase IN ('INTERRUPTED','READY_TO_RESUME','CHECKING','BLOCKED')
+            ORDER BY n.rowid DESC LIMIT ${limit + 1}""")
         result.toList() to more
     }
 

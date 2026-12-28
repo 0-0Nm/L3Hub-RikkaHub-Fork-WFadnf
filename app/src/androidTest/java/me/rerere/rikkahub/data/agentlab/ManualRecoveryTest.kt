@@ -1,0 +1,118 @@
+package me.rerere.rikkahub.data.agentlab
+
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import java.util.UUID
+import kotlinx.serialization.json.*
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import org.junit.Assert.*
+import org.junit.Test
+import org.junit.runner.RunWith
+
+@RunWith(AndroidJUnit4::class)
+class ManualRecoveryTest {
+    private val methods = AlbpSchema.recoveryMethods + setOf("context.register", "context.status", "context.rebind",
+        "grant.status", "receipt.get", "operation.status")
+
+    @Test fun lostTransferThenFinalUnknownSurvivesReopen() {
+        val app = InstrumentationRegistry.getInstrumentation().targetContext
+        val db = UUID.randomUUID()
+        val owner = Owner(UUID.randomUUID(), UUID.randomUUID(), Peer("lab", 1))
+        var ledger = AlbpInbox(app, db)
+        try {
+            val first = ledger.register(StudioScope(owner, emptyList(), "digest", "policy"))
+            assertTrue(ledger.interrupt(first))
+            val task = first.attempt.task
+            fun current() = checkNotNull(ledger.lookup(task))
+            fun ctx(i: Int) = buildJsonObject { put("context_id", "ctx$i"); put("context_generation", 1) }
+            var candidate: JsonObject? = null
+            var prior: String? = null
+            var resolves = 0
+            fun binding() = buildJsonObject {
+                put("task_id", task); put("owner", ctx(1)); put("binding_generation", 1)
+                val n = if (candidate == null) 1 else 2
+                put("latest", ctx(n)); put("latest_task_generation", n); put("state", if (n == 1) "BOUND" else "RECOVERING")
+                putJsonArray("unbound_attempts") { if (n == 2) add(ctx(2)) }
+                putJsonArray("grants") { add(buildJsonObject { put("grant_id", "g"); put("expected_grant_generation", 1) }) }
+                putJsonArray("pending") {}
+            }
+            val rpc: RecoveryRpc = { method, p, op, live ->
+                assertTrue(live())
+                when (method) {
+                    "context.binding_status" -> binding()
+                    "context.status" -> buildJsonObject {
+                        val original = p.text("context_id") == "ctx1"
+                        put("ctx", ctx(if (original) 1 else 2)); put("state", if (original) "BOUND" else "REGISTERED")
+                        putJsonArray("grant_ids") { if (original) add(JsonPrimitive("g")) }; putJsonArray("request_ids") {}
+                        put("identity", if (!original) checkNotNull(candidate) else buildJsonObject {
+                            put("assistant_id", owner.agent.toString()); put("conversation_id", owner.conversation.toString())
+                            put("principal_type", "CONTROLLER"); put("task_id", task); put("run_id", first.attempt.run)
+                            put("task_generation", 1); put("policy_generation", 1)
+                        })
+                    }
+                    "grant.status" -> buildJsonObject {
+                        put("grant_id", "g"); put("grant_generation", 1); put("state", "ACTIVE"); put("binding", ctx(1))
+                        put("resource_type", "WORKSPACE"); put("valid_until", System.currentTimeMillis() + 60000L)
+                        put("allow_rebind", true)
+                    }
+                    "context.register" -> { assertNull(candidate); candidate = p; ctx(2) }
+                    "context.rebind" -> { assertNull(prior); prior = checkNotNull(op); null }
+                    "operation.status" -> { assertEquals(prior, p.text("operation_id")); buildJsonObject { put("state", "UNKNOWN") } }
+                    "context.resolve_rebind" -> buildJsonObject {
+                        resolves++; assertNotEquals(prior, checkNotNull(op)); assertEquals(prior, p.text("prior_operation_id"))
+                        put("prior_operation_id", checkNotNull(prior)); put("outcome", "UNKNOWN"); put("binding", binding())
+                    }
+                    else -> error(method)
+                }
+            }
+            fun claim(connection: String) = ledger.controlled(current(), RecoverySource.MANUAL, connection,
+                { true }, { it == "old" }, { it() }, methods, rpc)
+            assertNull(claim("old")); assertNotNull(prior); assertEquals(LocalPhase.CHECKING, current().phase)
+            ledger.close(); ledger = AlbpInbox(app, db)
+            assertNull(claim("new")); assertEquals(1, resolves); assertEquals(LocalPhase.BLOCKED, current().phase)
+            ledger.close(); ledger = AlbpInbox(app, db)
+            assertNull(claim("again")); assertEquals(1, resolves); assertEquals(2L, current().taskGeneration)
+            assertEquals(LocalPhase.BLOCKED, current().phase)
+        } finally {
+            ledger.close(); app.deleteDatabase(java.io.File(app.noBackupFilesDir, "albp-$db.db").absolutePath)
+        }
+    }
+
+    @Test fun durableCasBlocksOtherSourceAndStopWinsAgainstLateReply() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val db = UUID.randomUUID()
+        val owner = Owner(UUID.randomUUID(), UUID.randomUUID(), Peer("lab", 1))
+        val scope = StudioScope(owner, emptyList(), "digest", "policy")
+        val pool = Executors.newSingleThreadExecutor()
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val ledger = AlbpInbox(context, db)
+        try {
+            val first = ledger.register(scope)
+            assertTrue(ledger.interrupt(first))
+            val old = checkNotNull(ledger.review(includeRecovery = true).first.single().run)
+            val job = pool.submit<StudioRun?> {
+                ledger.controlled(old, RecoverySource.MANUAL, "c1", { true }, { false }, { it() }, methods) { method, _, _, live ->
+                    assertEquals("context.binding_status", method); assertTrue(live()); entered.countDown()
+                    assertTrue(release.await(10, TimeUnit.SECONDS)); assertFalse(live()); null
+                }
+            }
+            assertTrue(entered.await(10, TimeUnit.SECONDS))
+            assertEquals(LocalPhase.RECOVERING, ledger.lookup(first.attempt.task)?.phase)
+            assertNull(ledger.controlled(old, RecoverySource.AUTOMATIC, "c2", { true }, { true }, { it() }, methods) {
+                _, _, _, _ -> error("lost claim must not dispatch")
+            })
+            ledger.stopTree(owner.conversation); release.countDown(); assertNull(job.get(10, TimeUnit.SECONDS))
+            ledger.close()
+            AlbpInbox(context, db).use { reopened ->
+                assertEquals(LocalPhase.CANCELLED, reopened.lookup(first.attempt.task)?.phase)
+                assertTrue(reopened.review(includeRecovery = true).first.isEmpty())
+            }
+        } finally {
+            release.countDown(); pool.shutdownNow(); ledger.close()
+            context.deleteDatabase(java.io.File(context.noBackupFilesDir, "albp-$db.db").absolutePath)
+        }
+    }
+}

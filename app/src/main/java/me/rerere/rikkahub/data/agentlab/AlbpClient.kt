@@ -129,7 +129,9 @@ internal object AlbpClient {
     }
 
     // Independent business lease; never obtained from the settings probe.
-    interface RecoveryLease : VerifiedLease {
+    sealed interface RecoveryLease : VerifiedLease {
+        fun exchangeRecovery(method: String, params: JsonObject, operation: String?, guard: () -> Boolean): JsonObject?
+        fun publish(write: () -> Boolean): Boolean
         val connection: String
         val methods: Set<String>
         fun online(): Boolean
@@ -139,20 +141,21 @@ internal object AlbpClient {
 
     fun recover(ledger: AlbpInbox, run: StudioRun, source: RecoverySource, route: PairRoute,
                 lease: RecoveryLease, current: () -> Boolean): StudioRun? {
+        if (source != RecoverySource.MANUAL) return null
         val connection = lease.connection
         fun live() = current() && route.peer == run.scope.owner.peer && route.accepts(lease) &&
             lease.online() && connection == lease.connection && lease.authorized(run, source) &&
-            lease.methods.containsAll(AlbpSchema.recoveryMethods + setOf("context.register", "context.status",
-                "context.rebind", "operation.status", "receipt.get"))
+            "context.binding_status" in lease.methods
         if (!live()) return null
-        return ledger.controlled(run, source, connection, ::live, lease::closed) { method, params, op, guard ->
-            val response = send(lease, method, params, op, connection, guard)
-            val body = (response as? Outcome.Reply)?.body
+        return ledger.controlled(run, source, connection, ::live, lease::closed, lease::publish, lease.methods) { method, params, op, guard ->
+            val body = lease.exchangeRecovery(method, params, op, guard)
             when {
                 body == null -> null
                 body["ok"] == JsonPrimitive(true) -> body.obj("result")
                 method == "operation.status" && body.obj("error").text("code") == "NOT_FOUND" ->
                     buildJsonObject { put("state", "UNKNOWN") }
+                body.obj("error").text("code") in setOf("NOT_FOUND", "TEMPORARILY_UNAVAILABLE", "BUSY",
+                    "OPERATION_PENDING", "SCOPE_DENIED", "UNSUPPORTED_CAPABILITY") -> null
                 else -> throw AlbpFault(body.obj("error").text("code"))
             }
         }

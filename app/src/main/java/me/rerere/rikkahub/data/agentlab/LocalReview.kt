@@ -18,14 +18,38 @@ import me.rerere.rikkahub.data.repository.ConversationRepository
 // No ChatService resolution: its initializer can resume model work.
 internal object LocalReview {
     // Reference identity makes an old click unusable even if two labels are identical.
-    class View(val summary: String, val lines: List<String> = emptyList(), val result: String? = null, val details: String? = null)
+    class View(val summary: String, val lines: List<String> = emptyList(), val result: String? = null, val details: String? = null, val recovery: Set<Int> = emptySet())
     private data class Snapshot(val summary: String, val lines: List<String> = emptyList(),
                                 val targets: List<Target> = emptyList())
-    data class Target(val row: AlbpInbox.Evidence, val live: StudioScope?, val route: PairRoute?)
+    data class Target(val row: AlbpInbox.Evidence, val live: StudioScope?, val route: PairRoute?,
+                      val transcriptDigest: String? = live?.pairingDigest)
     private val current = MutableStateFlow(View("等待主界面就绪"))
     val state = current.asStateFlow()
     private var launchScan: ((Target?, Int, Choice?) -> Job)? = null
-    private class Choice(val offer: Offer, val approve: Boolean)
+    private class Choice(val consent: Consent)
+    class Consent private constructor(val target: Target, private val session: OnlineReview, val epoch: Long,
+                                      private val deadline: Long) {
+        private val spent = java.util.concurrent.atomic.AtomicBoolean()
+        fun valid(owner: OnlineReview?) = owner === session && session.instant() &&
+            android.os.SystemClock.elapsedRealtime() < deadline && epoch == AlbpInbox.stopEpoch.get() && AlbpInbox.stopping.get() == 0
+        private val confirmed = java.util.concurrent.atomic.AtomicBoolean()
+        fun approve() = confirmed.compareAndSet(false, true)
+        fun take(owner: OnlineReview) = confirmed.get() && valid(owner) && spent.compareAndSet(false, true)
+        companion object {
+            fun issue(view: View, index: Int): Consent? {
+                if (view !== current.value || index !in view.recovery) return null
+                val target = targets.getOrNull(index) ?: return null
+                val session = ReadOwner.current() ?: return null
+                return Consent(target, session, AlbpInbox.stopEpoch.get(), android.os.SystemClock.elapsedRealtime() + 30000L)
+            }
+        }
+    }
+    @Synchronized fun confirm(view: View, index: Int, consent: Consent) {
+        if (view !== current.value || targets.getOrNull(index) != consent.target || !consent.valid(ReadOwner.current())) {
+            refresh(); return
+        }
+        if (consent.approve()) submit(consent.target, index, Choice(consent))
+    }
     private var pendingOffer: Offer? = null
     private var offerIndex = -1
     private var targets = emptyList<Target>()
@@ -35,7 +59,12 @@ internal object LocalReview {
         pendingOffer = offer?.takeIf { it.live() }
         offerIndex = index
         targets = snapshot.targets
-        current.value = View(snapshot.summary, snapshot.lines, result, pendingOffer?.details())
+        current.value = View(snapshot.summary, snapshot.lines, result, pendingOffer?.details(),
+            targets.indices.filter { i ->
+                val t = targets[i]
+                t.row.kind == "RECOVERY" && t.row.state != "BLOCKED" && !t.row.stale && !t.row.stopped &&
+                    t.live != null && t.live == t.row.run?.scope && t.route != null
+            }.toSet())
     }
 
     @Synchronized fun start(app: Context, scope: AppScope, store: SettingsStore, chats: ConversationRepository,
@@ -46,18 +75,41 @@ internal object LocalReview {
             val owner = onlineLease()
             scope.launch(Dispatchers.IO) {
                 try {
-                    withTimeout(8000L) {
+                    withTimeout(if (choice == null) 8000L else 30000L) {
                         suspend fun read() = scan(app, store, chats)
                         val snapshot = read()
                         if (selected == null) show(snapshot)
                         else if (snapshot.targets.getOrNull(index) != selected) show(snapshot, "记录有变，未发送，请重新选择")
-                        else {
+                        else if (choice != null) {
+                            val consent = choice.consent
+                            val run = checkNotNull(selected.row.run)
+                            val policy = store.settingsFlow.value
+                            val worker = currentCoroutineContext()[Job]
+                            fun currentAttempt() = worker?.isActive == true && consent.valid(onlineLease()) &&
+                                store.settingsFlow.value == policy
+                            val ledger = AlbpInbox.shared(app)
+                            val done = owner?.manual(ledger, consent, ::currentAttempt) {
+                                currentAttempt() && runBlocking {
+                                    val fresh = scan(app, store, chats, run)
+                                    fresh.targets.any { it.row.kind == "RECOVERY" && it.row.key == run.attempt.task &&
+                                        it.live == run.scope && it.route == selected.route && it.transcriptDigest == selected.transcriptDigest &&
+                                        !it.row.stale && !it.row.stopped }
+                                } && currentAttempt()
+                            }
+                            val after = read()
+                            val phase = ledger.lookup(run.attempt.task)?.phase
+                            show(after, when {
+                                done != null && currentAttempt() && ledger.boundTask(run.scope.owner.conversation) == done ->
+                                    "绑定已核实并接续；未启动模型或工具"
+                                phase == LocalPhase.BLOCKED -> "已封锁，不重试；请人工核对并重新授权"
+                                else -> "未确认接续 · 请检查连接、授权和未决事务，不自动重发"
+                            })
+                        } else {
                             val checking = currentCoroutineContext()[Job]
                             val lease = owner?.takeIf { onlineLease() === it }?.select(selected) { checking?.isActive == true }
                             val ledger = AlbpInbox.shared(app)
                             suspend fun fresh() = read().targets.getOrNull(index) == selected &&
                                 onlineLease() === owner && lease?.online() == true
-                            check(choice == null)
                             val result = verify(ledger, selected, lease, park = true, fresh = ::fresh)
                             currentCoroutineContext().ensureActive()
                             val latest = read()
@@ -73,11 +125,11 @@ internal object LocalReview {
                         }
                     }
                 } catch (_: TimeoutCancellationException) {
-                    show(Snapshot("读取超时，结果未知，请刷新"))
+                    show(Snapshot("核对超时，结果未知，请刷新，不重发"))
                 } catch (e: CancellationException) {
                     throw e
                 } catch (_: Exception) {
-                    show(Snapshot("读取失败，结果未知，请刷新"))
+                    show(Snapshot("核对失败，结果未知，请刷新，不重发"))
                 }
             }
         }
@@ -91,12 +143,6 @@ internal object LocalReview {
         submit(targets.getOrNull(index) ?: return, index)
     }
 
-    @Synchronized fun choose(view: View, approve: Boolean) {
-        val offer = pendingOffer ?: return
-        if (view !== current.value || !offer.live()) return
-        submit(targets.getOrNull(offerIndex) ?: return, offerIndex, Choice(offer, approve))
-    }
-
     @Synchronized fun visible(view: View) = view === current.value && pendingOffer?.live() == true
 
     private fun submit(target: Target?, index: Int, choice: Choice? = null) {
@@ -107,14 +153,19 @@ internal object LocalReview {
         job = start(target, index, choice)
     }
 
-    private suspend fun scan(app: Context, store: SettingsStore, chats: ConversationRepository): Snapshot {
+    private suspend fun scan(app: Context, store: SettingsStore, chats: ConversationRepository, checking: StudioRun? = null): Snapshot {
         val empty = Snapshot("暂无本机待办")
         val file = File(app.noBackupFilesDir, "albp-studio.db")
         if (java.nio.file.Files.notExists(file.toPath())) return empty
         check(file.isFile && file.canRead() && file.length() > 0)
         val ledger = AlbpInbox.shared(app)
-        val batch = ledger.review()
-        val (rows, more) = batch
+        val batch = ledger.review(includeRecovery = true)
+        val (rows, more) = if (checking == null) batch else {
+            val liveRun = ledger.boundTask(checking.scope.owner.conversation) ?: return empty
+            if (liveRun.scope != checking.scope || liveRun.attempt.task != checking.attempt.task) return empty
+            listOf(AlbpInbox.Evidence(liveRun, false, false, "RECOVERY", liveRun.phase.name, null, null, null,
+                liveRun.attempt.task, null, null)) to false
+        }
         if (rows.isEmpty()) return empty
         val settings = store.awaitLoaded()
         val chains = mutableMapOf<java.util.UUID, List<Pair<Conversation, Assistant>>>()
@@ -146,10 +197,10 @@ internal object LocalReview {
                         }.sorted().joinToString()
                     }
                 } catch (_: IllegalArgumentException) { null }
-                Target(row, live, route)
+                Target(row, live, route, digest)
             }
             val lines = items.map { describe(it.row, it.live, route, now) }
-            check(store.settingsFlow.value == settings && ledger.review() == batch)
+            check(store.settingsFlow.value == settings && ledger.review(includeRecovery = true) == batch)
             val count = if (more) "至少 ${lines.size + 1} 条（分组截取）" else "${lines.size} 条"
             return Snapshot("本机未决记录 · $count" + if (route == null) " · 配对不可用" else "", lines, items)
         }
@@ -236,7 +287,7 @@ internal object LocalReview {
         suspend fun validNow(): Boolean {
             if (!fresh() || selection?.online() == false) return false
             currentCoroutineContext().ensureActive()
-            return row in ledger.review().first && route.accepts(lease) && !expired() &&
+            return row in ledger.review(includeRecovery = true).first && route.accepts(lease) && !expired() &&
                 (lease !is AlbpClient.ReviewLease || lease.online())
         }
         if (!validNow()) return "本机记录或租约已变，未发送"
@@ -324,6 +375,12 @@ internal object LocalReview {
         if (row.stale || route == null) return "失效 · 任务或配对已变更"
         if (run == null) return "旧记录 · 无原生所有者，待核对"
         if (live == null || live != run.scope || route.peer != live.owner.peer) return "失效 · 所有者、配对或策略不匹配"
+        if (row.kind == "RECOVERY") return "绑定 · 任务 ${row.key.take(12)} · 第 ${run.taskGeneration} 代 · " +
+            when {
+                run.phase == LocalPhase.BLOCKED -> "已封锁，不重试，需人工重新授权"
+                row.request != null -> "原事务待核对"
+                else -> "未执行 · 待手动核对"
+            }
         val kind = when (row.kind) {
             "OP" -> "本机操作"
             "OLD" -> "旧操作"
