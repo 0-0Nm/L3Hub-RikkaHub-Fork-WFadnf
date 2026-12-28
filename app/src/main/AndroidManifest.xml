@@ -130,6 +130,11 @@
       </intent-filter>
     </activity>
     <service
+      android:name="me.rerere.rikkahub.data.agentlab.E2GateService"
+      android:process=":albp"
+      android:enabled="@bool/albp_reverse"
+      android:exported="false" />
+    <service
       android:name="com.grd.l3hub.studio.bridge.AlbpService"
       android:process=":albp"
       android:enabled="@bool/albp_reverse"

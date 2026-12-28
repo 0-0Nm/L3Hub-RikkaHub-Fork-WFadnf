@@ -167,7 +167,7 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
             dismissButton = { TextButton(onClick = { reviewing = false }) { Text("关闭") } },
         )
     }
-    var capabilityLabel by remember { mutableStateOf("仅检查已有配对，不授权、不发票、不启动模型") }
+    var capabilityLabel by remember { mutableStateOf("仅已有配对 · E2.1 双向验签后读取一次能力快照，不授权、不发票、不启动模型") }
     var checkingLab by remember { mutableStateOf(false) }
     var labResult by remember { mutableStateOf("点击只读检查，不配对、不授权") }
     var pairing by remember { mutableStateOf(false) }
@@ -179,7 +179,7 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
             onDismissRequest = { prompt = null },
             title = { Text("配对与身份核对 · AgentLab") },
             text = { Text("目标：lab.agent.local\n" + if (digest == null)
-                "无记录时发起配对，已配对时发起新挑战并核对代次。对端验签无回执，不视为双向通过。仅核对实例，不授予工程权限，不启动模型。"
+                "无记录时发起配对，已配对时发起新挑战并核对代次。此项不验反向回执；双向核验请用只读能力检查。仅核对实例，不授予工程权限，不启动模型。"
                 else "${page.label}\n摘要：${digest.take(16)}\n请核对两端目标与摘要。先在 AgentLab 本机确认，完全一致才继续。配对不授予工程权限。") },
             confirmButton = {
                 TextButton(onClick = {
@@ -505,7 +505,7 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
                         onClick = {
                             if (!checkingLab && !pairing && prompt == null) {
                                 checkingLab = true
-                                capabilityLabel = "检查未完成，业务关闭"
+                                capabilityLabel = "正在验证本次连接及反向回执，业务关闭"
                                 scope.launch {
                                     try {
                                         capabilityLabel = AlbpProbe.capabilities(probeContext).label

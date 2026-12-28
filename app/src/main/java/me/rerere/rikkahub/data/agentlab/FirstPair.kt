@@ -45,7 +45,7 @@ internal object PairProof {
         return t
     }
 
-    private fun verifySignature(encoded: String, message: String, proof: String) {
+    fun verifySignature(encoded: String, message: String, proof: String) {
         valid(Signature.getInstance("SHA256withECDSA").run {
             initVerify(key(encoded))
             update(message.toByteArray())
@@ -114,56 +114,29 @@ internal object PairProof {
         boot >= 0 && boot == current && now >= start && now - start < 120_000L && expires - wall in 1L..120_000L
 }
 
-// Single outbound binding, single worker. Never publish to :albp or persist.
-// Only the locked pairing record (including its tombstone) crosses processes.
+// Scope is exactly one settings probe. Never exported as a business lease.
 internal class OnlineCheck(private val connected: () -> Boolean) {
     private val open = java.util.concurrent.atomic.AtomicBoolean(true)
-    private var started = false
     fun close() { open.set(false) }
-
-    // Draft2/E1 define no authenticated acknowledgement of the reverse proof.
-    // Signing a reverse hello in :albp does NOT establish peer verification.
-    private class Receipt(val owner: OnlineCheck, val transcript: String, val challenge: String)
-    private fun verifiedReceipt(): Receipt? = null
-
-    fun discover(t: String, hello: JsonObject, proof: JsonObject, status: JsonObject,
-                 current: () -> Boolean, query: () -> JsonObject): String {
-        check(!started)
-        started = true
-        fun live() {
-            check(open.get() && current() && connected() && open.get())
-        }
-        try {
-            live()
-            PairProof.labHello(t, hello, proof)
-            check(status.text("state") == "PAIRED" && status["generation"] == hello["pairing_generation"])
-            live()
-            val receipt = verifiedReceipt()
-                ?: return "本次已验 ALB 签名和配对代次。需 ALB 补充绑定本连接、双方实例、配对代次及双挑战的反向验签回执；未查询能力，业务关闭"
-            check(receipt.owner === this && receipt.transcript == t &&
-                receipt.challenge == hello.obj("params").text("challenge"))
-            live()
-            val summary = summarize(query())
-            live()
-            return summary
-        } finally {
-            close()
-        }
-    }
+    fun live() = open.get() && connected() && open.get()
 
     companion object {
         fun summarize(body: JsonObject): String {
             AlbpSchema.method("bridge.capabilities").result(body)
-            val port = body.number("mcp_port")
-            require(port in 1L..65535L && body.text("mcp_path") == "/albp/v1/mcp")
+            val endpoint = if ("mcp_port" in body || "mcp_path" in body) {
+                val port = body.number("mcp_port")
+                require(port in 1L..65535L && body.text("mcp_path") == "/albp/v1/mcp")
+                "声明 127.0.0.1:$port/albp/v1/mcp（未连接）"
+            } else "未声明 MCP 端点"
             fun names(field: String): Set<String> {
                 val entries = body.getValue(field).jsonArray.map { it.jsonPrimitive.content }
                 require(entries.none { it.isBlank() } && entries.distinct().size == entries.size)
                 return entries.toSet()
             }
             val methods = names("methods")
+            require("bridge.capabilities" in methods)
             val common = listOf("bridge.hello", "pairing.status", "bridge.capabilities").filter { it in methods }
-            return "本次快照 · B06-C 声明 127.0.0.1:$port/albp/v1/mcp（未连接）" +
+            return "E2.1 本次快照（已结束）· $endpoint" +
                 "；共同检查方法：${common.joinToString().ifEmpty { "无" }}" +
                 "；对端声明 ${names("tools").size} 工具、${names("capabilities").size} 能力、${names("event_types").size} 事件类型。业务协商范围为空，未授权"
         }
@@ -171,9 +144,7 @@ internal class OnlineCheck(private val connected: () -> Boolean) {
 }
 
 // AtomicFile has no cross-process exclusion. Never hold this lock across peer IPC.
-internal class FirstPair(private val app: Context, private val approval: String?, private val pairedOnly: Boolean = false,
-                         private val discovery: Boolean = false) {
-    init { require(!discovery || (pairedOnly && approval == null)) }
+internal class FirstPair(private val app: Context, private val approval: String?, private val pairedOnly: Boolean = false) {
     private companion object {
         @Synchronized
         fun <T> locked(dir: File, block: () -> T): T =
@@ -203,6 +174,13 @@ internal class FirstPair(private val app: Context, private val approval: String?
         val parts = transcript.split('\n')
         val peer = Peer(parts[4], parts[2].toLong())
         block(peer, PairProof.digest(transcript), PairRoute(peer, parts[3], parts[1]))
+    }
+
+    fun activeTranscript(): String = locked(app.noBackupFilesDir) {
+        val saved = readLocked()
+        PairProof.active(saved)
+        val (id, key) = AlbpInstallation.existing(app)
+        PairProof.pinned(saved, id, key)
     }
 
     fun initialInstance(): String = locked(app.noBackupFilesDir) {
@@ -301,7 +279,6 @@ internal class FirstPair(private val app: Context, private val approval: String?
 
     fun run(send: (ByteArray) -> ByteArray?, online: OnlineCheck) {
         view = try { advance(send, online) } catch (_: Exception) {
-            if (discovery) View("未确认有效配对、双向身份或能力响应，检查关闭；未授权") else
             View("身份、存储、证明或通信未核实。业务关闭，请核对状态，不会自动重发")
         }
     }
@@ -365,23 +342,9 @@ internal class FirstPair(private val app: Context, private val approval: String?
             if ("error" in latest) return rejected(latest)
             val state = latest.obj("result").text("state")
             if (state != "PAIRED") return terminal(state)
-            if (discovery) {
-                val summary = online.discover(t, q, answer.obj("result"), latest.obj("result"), current = {
-                    locked(app.noBackupFilesDir) {
-                        val now = readLocked()
-                        PairProof.active(now)
-                        now == record && pinned() == t
-                    }
-                }) {
-                    val reply = call(request("bridge.capabilities", buildJsonObject {}, lab, pair))
-                    if ("error" in reply) rejected(reply)
-                    reply.obj("result")
-                }
-                return View(summary)
-            }
             return locked(app.noBackupFilesDir) {
                 check(readLocked() == record && pinned() == t)
-                View("本次已验 AgentLab 签名及配对代次。对端验签无回执，双向未确认；业务关闭，无工程权限")
+                View("本次已验 AgentLab 签名及配对代次。本项不验证 E2.1 回执，双向未确认；业务关闭，无工程权限")
             }
         }
         if ("paired" in record) return inspectPair()

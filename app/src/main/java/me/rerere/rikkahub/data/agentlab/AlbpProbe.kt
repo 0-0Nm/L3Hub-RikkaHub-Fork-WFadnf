@@ -125,18 +125,29 @@ internal object AlbpProbe {
         }
     }
 
-    suspend fun capabilities(app: Context) =
-        probePair(app, null, pairedOnly = true, discovery = true)
+    suspend fun capabilities(app: Context): FirstPair.View = withContext(Dispatchers.Main.immediate) {
+        val context = app.applicationContext
+        val failed = FirstPair.View("未确认已有配对、E2.1 双向证明或能力响应；业务关闭，未授权")
+        if (Build.VERSION.SDK_INT < 28 || context.packageName != AlbpClient.STUDIO_APPLICATION_ID ||
+            android.app.Application.getProcessName() != context.packageName) return@withContext failed
+        val probe = E2Probe(context)
+        try {
+            val status = withTimeoutOrNull(75000L) { connect(context, discovery = probe) } ?: Status.TIMEOUT
+            if (status == Status.CANDIDATE) probe.summary?.let { FirstPair.View(it) } ?: failed
+            else FirstPair.View("${status.label}；未建立在线权限")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) { failed }
+    }
 
     suspend fun pair(app: Context, approval: String?, pairedOnly: Boolean = false) =
-        probePair(app, approval, pairedOnly, discovery = false)
+        probePair(app, approval, pairedOnly)
 
-    private suspend fun probePair(app: Context, approval: String?, pairedOnly: Boolean,
-                                  discovery: Boolean): FirstPair.View = withContext(Dispatchers.Main.immediate) {
+    private suspend fun probePair(app: Context, approval: String?, pairedOnly: Boolean): FirstPair.View = withContext(Dispatchers.Main.immediate) {
         if (Build.VERSION.SDK_INT < 28 || app.packageName != AlbpClient.STUDIO_APPLICATION_ID) {
             return@withContext FirstPair.View("需要正式版 Studio 和 Android 9 或更高版本")
         }
-        val step = FirstPair(app, approval, pairedOnly, discovery)
+        val step = FirstPair(app, approval, pairedOnly)
         val status = try {
             withTimeoutOrNull(5000L) { connect(app, step) } ?: Status.TIMEOUT
         } catch (e: CancellationException) {
@@ -147,7 +158,7 @@ internal object AlbpProbe {
         if (status == Status.CANDIDATE) step.view else FirstPair.View("${status.label}。配对未核实，请重新核对状态")
     }
 
-    private suspend fun connect(app: Context, step: FirstPair? = null): Status {
+    private suspend fun connect(app: Context, step: FirstPair? = null, discovery: E2Probe? = null): Status {
         if (occupied.get()) return Status.BUSY
         val target = ComponentName(LAB, AlbpClient.LAB_SERVICE)
         withContext(Dispatchers.IO) { inspect(app, target) }?.let { return it }
@@ -161,6 +172,7 @@ internal object AlbpProbe {
             lease?.close()
             result.complete(status)
         }
+        discovery?.lost = { lost(Status.LOST) }
         val connection = object : ServiceConnection {
             override fun onNullBinding(name: ComponentName) { lost(Status.UNAVAILABLE) }
             override fun onBindingDied(name: ComponentName) { lost(Status.LOST) }
@@ -196,7 +208,10 @@ internal object AlbpProbe {
                                             live()
                                         } else null
                                 }
-                                if (step == null) {
+                                if (discovery != null) {
+                                    discovery.run(binder, online, send) { lost(Status.TIMEOUT) }
+                                    Status.CANDIDATE
+                                } else if (step == null) {
                                     val local = try {
                                         FirstPair(app, null).initialInstance()
                                     } catch (_: AlbpFault) {
@@ -223,11 +238,13 @@ internal object AlbpProbe {
             }
         }
         try {
+            if (discovery != null && !discovery.bind()) return Status.UNAVAILABLE
             if (!app.bindService(Intent().setComponent(target), connection, Context.BIND_AUTO_CREATE)) return Status.UNAVAILABLE
             return result.await()
         } finally {
             lease?.close()
             result.cancel()
+            discovery?.unbind()
             // Android may retain the dispatcher even for a failed bind.
             try { app.unbindService(connection) } catch (_: IllegalArgumentException) { /* not registered */ }
         }

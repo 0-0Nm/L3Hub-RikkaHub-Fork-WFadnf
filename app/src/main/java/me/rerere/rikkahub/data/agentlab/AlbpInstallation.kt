@@ -39,6 +39,22 @@ internal object AlbpInstallation {
         return sign(context, transcript, challenge)
     }
 
+    fun signE2(context: Context, transcript: String, input: String): String {
+        val parts = transcript.lines()
+        require(input.substringBefore('\n') in setOf("STUDIO-REVERSE", "STUDIO-ACCEPT"))
+        require(input.lines().drop(1).take(4) == listOf("ALBP/1", AlbpSchema.PROFILE, "E2.1", PairProof.digest(transcript)))
+        val identity = parts[3] to parts[5]
+        check(existing(context) == identity)
+        val store = KeyStore.getInstance(STORE).apply { load(null) }
+        val bytes = Signature.getInstance("SHA256withECDSA").run {
+            initSign(store.getKey(ALIAS, null) as PrivateKey)
+            update(input.toByteArray())
+            sign()
+        }
+        check(existing(context) == identity)
+        return Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
+    }
+
     private fun sign(context: Context, transcript: String, challenge: String?): String {
         val fields = transcript.split('\n')
         require(fields.size == 9 && fields[0] == "ALBP/1" && fields[2] == "1")

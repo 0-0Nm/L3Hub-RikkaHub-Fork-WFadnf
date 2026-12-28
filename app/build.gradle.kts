@@ -24,8 +24,8 @@ android {
         applicationId = "com.grd.l3hub.studio"
         minSdk = 26
         targetSdk = 37
-        versionCode = 442
-        versionName = "L.3.2.14.154-studio.442"
+        versionCode = 443
+        versionName = "L.3.2.14.154-studio.443"
         buildConfigField("boolean", "UPDATE_CHECK_ENABLED", "false")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
@@ -384,4 +384,16 @@ dependencies {
     androidTestImplementation(libs.androidx.room.testing)
     debugImplementation(libs.androidx.ui.tooling)
     debugImplementation(libs.androidx.ui.test.manifest)
+}
+
+// The Studio push workflow otherwise only assembles the APK.
+if (providers.environmentVariable("GITHUB_WORKFLOW").orNull == "L3 Studio APK") {
+    tasks.matching { it.name == "assembleGithubRelease" }.configureEach {
+        dependsOn("testGithubReleaseUnitTest")
+    }
+    tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
+        if (name == "testGithubReleaseUnitTest") {
+            filter { includeTestsMatching("me.rerere.rikkahub.data.agentlab.*") }
+        }
+    }
 }

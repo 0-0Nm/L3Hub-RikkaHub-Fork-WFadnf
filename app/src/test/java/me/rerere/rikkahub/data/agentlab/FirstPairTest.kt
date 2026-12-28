@@ -106,21 +106,6 @@ class FirstPairTest {
         }
         val signed = result("L\n$t\n$challenge")
         PairProof.labHello(t, q, signed)
-        val paired = buildJsonObject { put("state", "PAIRED"); put("generation", 1) }
-        var calls = 0
-        fun attempt(check: OnlineCheck, status: JsonObject = paired, current: () -> Boolean = { true }) =
-            check.discover(t, q, signed, status, current) { calls++; buildJsonObject {} }
-        val one = OnlineCheck { true }
-        assertTrue(attempt(one).contains("未查询能力"))
-        assertTrue(runCatching { attempt(one) }.isFailure)
-        assertTrue(runCatching { attempt(OnlineCheck { false }) }.isFailure)
-        assertTrue(runCatching { attempt(OnlineCheck { true }.also { it.close() }) }.isFailure)
-        for (changed in listOf("generation" to JsonPrimitive(2), "state" to JsonPrimitive("REVOKED"))) {
-            assertTrue(runCatching { attempt(OnlineCheck { true }, JsonObject(paired + changed)) }.isFailure)
-        }
-        var reads = 0
-        assertTrue(runCatching { attempt(OnlineCheck { true }) { ++reads == 1 } }.isFailure)
-        assertEquals(0, calls)
         for (bad in listOf("L\n$t", "S\n$t\n$challenge", "L\n$t\n$a", "L\n$t\n$challenge\n")) {
             assertTrue(runCatching { PairProof.labHello(t, q, result(bad)) }.isFailure)
         }

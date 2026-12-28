@@ -32,6 +32,16 @@ class AlbpService : Service() {
         return endpoint
     }
 
+    override fun onUnbind(intent: Intent?): Boolean {
+        E2Gate.reverseLost()
+        return false
+    }
+
+    override fun onDestroy() {
+        E2Gate.reverseLost()
+        super.onDestroy()
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         stopSelfResult(startId)
         return START_NOT_STICKY
@@ -72,8 +82,10 @@ class AlbpService : Service() {
             authenticate()
             val token = Binder.clearCallingIdentity()
             return try {
+                E2Gate.receive(application, request ?: byteArrayOf())?.let { return it }
                 hello.reply(request ?: byteArrayOf(), SystemClock.elapsedRealtime(), paired = { q ->
                     FirstPair(application, null).incoming(q).also { body ->
+                        if ("state" in body && body.text("state") == "REVOKED") E2Gate.clear()
                         if ("proof" in body) schedule(application)
                     }
                 }) {
