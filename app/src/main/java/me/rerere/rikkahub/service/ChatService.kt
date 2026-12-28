@@ -449,7 +449,7 @@ class ChatService(
         if (settlesChild) settlingSubAgentRounds.add(session.id)
         val settleJob = appScope.launch {
             val held = cause is WorkspaceHold || (cause == null &&
-                nativeRun(session.id)?.phase == LocalPhase.WAITING_WORKSPACE)
+                nativeRun(session.id)?.phase?.fenced == true)
             // 先回报这一轮（读到的还是刚跑完的状态），再放行下一条排队消息：
             // 否则新的一轮已经把用户消息追加进来，轮次和内容都会算错
             try {
@@ -3375,6 +3375,7 @@ class ChatService(
             throw CancellationException("原生任务已停止或变化")
         if (live == null) return false
         if (live.phase != LocalPhase.WAITING_WORKSPACE) {
+            if (live.phase.fenced) throw CancellationException("原生任务尚未接管或已停用")
             if (pinned != null && live.phase != pinned.phase) throw CancellationException("任务阶段已变化")
             return false
         }
@@ -3396,10 +3397,22 @@ class ChatService(
 
     private val stoppingTasks = java.util.concurrent.atomic.AtomicInteger()
 
-    internal suspend fun registerStudioTask(id: Uuid): StudioRun? = taskTransition(id, null, null)
+    internal suspend fun registerStudioTask(id: Uuid): StudioRun? = taskTransition(id)
 
-    internal suspend fun recoverStudioTask(expected: StudioRun, source: RecoverySource): StudioRun? =
-        taskTransition(Uuid.parse(expected.scope.owner.conversation.toString()), expected, source)
+    internal suspend fun recoverStudioTask(expected: StudioRun, source: RecoverySource,
+                                           lease: AlbpClient.RecoveryLease? = null): StudioRun? {
+        if (lease == null) return null
+        val id = Uuid.parse(expected.scope.owner.conversation.toString())
+        val epoch = stopEpoch.get()
+        val policy = settingsStore.settingsFlow.value
+        return withStudioScope(id) { scope, route ->
+            if (scope != expected.scope) return@withStudioScope null
+            AlbpClient.recover(taskLedger, expected, source, route, lease) {
+                epoch == stopEpoch.get() && stoppingTasks.get() == 0 && settingsStore.settingsFlow.value == policy &&
+                    sessionManager.get(id)?.hasGenerationWork != true
+            }
+        }
+    }
 
     internal suspend fun readStudioTask(task: String): StudioRun? = withContext(Dispatchers.IO) {
         taskLedger.lookup(task)
@@ -3409,11 +3422,10 @@ class ChatService(
         taskLedger.interrupt(run)
     }
 
-    private suspend fun taskTransition(id: Uuid, expected: StudioRun?, source: RecoverySource?): StudioRun? =
+    private suspend fun taskTransition(id: Uuid): StudioRun? =
         withStudioScope(id) { scope, _ ->
             if (sessionManager.get(id)?.hasGenerationWork == true) return@withStudioScope null
-            if (expected == null) taskLedger.register(scope)
-            else taskLedger.recover(expected, scope, requireNotNull(source))
+            taskLedger.register(scope)
         }
 
     internal suspend fun prepareStudioOperation(run: StudioRun, revision: AlbpInbox.Revision) =

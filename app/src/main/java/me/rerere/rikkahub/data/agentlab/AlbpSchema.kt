@@ -235,6 +235,35 @@ internal object AlbpSchema {
         valid(rows(p, "pending").map { it.text("request_id") }.toSet() ==
             result.getValue("request_ids").jsonArray.map { it.jsonPrimitive.content }.toSet())
     }
+    val recoveryMethods = setOf("context.binding_status", "context.resolve_rebind", "context.resume_binding")
+    private val moves = list(fields("grant_id" to id, "expected_grant_generation" to generation,
+        "expected_revision?" to generation))
+    private val requests = list(fields("request_id" to id, "request_version" to generation))
+    private val binding: Rule = { value ->
+        fields("task_id" to id, "latest" to ctx, "latest_task_generation" to generation, "owner?" to ctx,
+            "binding_generation" to n, "state" to one("EMPTY BOUND RECOVERING STOPPED BLOCKED"),
+            "grants" to moves, "pending" to requests, "unbound_attempts" to list(ctx),
+            "last_operation_id?" to id, "unresolved_operation_id?" to id)(value)
+        val b = value.jsonObject
+        val chain = rows(b, "unbound_attempts")
+        val owner = b["owner"]?.jsonObject
+        valid((owner == null) == (b.number("binding_generation") == 0L))
+        valid((chain + listOfNotNull(owner)).distinctBy { it["context_id"] }.size == chain.size + listOfNotNull(owner).size)
+        if (owner != null) valid((chain.lastOrNull() ?: owner) == b["latest"])
+        for ((key, field) in listOf("grants" to "grant_id", "pending" to "request_id")) {
+            val ids = rows(b, key).map { it.text(field) }
+            valid(ids == ids.distinct().sorted() && (owner != null || ids.isEmpty()))
+        }
+    }
+    private val resume: Rule = { value ->
+        fields("task_id" to id, "claim_id" to id, "expected_binding_generation" to generation,
+            "previous" to ctx, "next" to ctx, "intermediate" to list(ctx, 63),
+            "grants" to moves, "pending" to requests)(value)
+        val p = value.jsonObject
+        rebind(JsonObject(p.filterKeys { it in setOf("previous", "next", "grants", "pending") }))
+        val all = rows(p, "intermediate") + listOf(p.obj("previous"), p.obj("next"))
+        valid(all.size > 2 && all.distinctBy { it["context_id"] }.size == all.size)
+    }
     private val setup = setOf("initialize", "notifications/initialized", "tools/list")
     private val writes = setOf("workspace_request", "lab_write", "lab_edit", "lab_checkpoint", "lab_submit",
         "control_pause", "control_resume", "control_freeze", "control_review", "review_submit")
@@ -290,6 +319,13 @@ internal object AlbpSchema {
             "methods" to list(string), "tools" to list(string), "capabilities" to list(string),
             "event_types" to list(string), "mcp_port?" to n, "mcp_path?" to string,
         )),
+        "context.binding_status" to Method(fields("task_id" to id), binding),
+        "context.resolve_rebind" to Method(fields("task_id" to id, "prior_operation_id" to id),
+            fields("prior_operation_id" to id, "outcome" to one("COMMITTED ABORTED PENDING UNKNOWN"),
+                "prior_receipt_id?" to id, "binding" to binding), true),
+        "context.resume_binding" to Method(resume, fields("previous" to ctx, "next" to ctx,
+            "grants" to list(fields("grant_id" to id, "grant_generation" to generation)),
+            "request_ids" to list(id), "binding_generation" to generation, "receipt_id" to id), true),
         "context.register" to Method(identity, ctx, true),
         "context.status" to Method(fields("context_id" to id), fields("ctx" to ctx,
             "request_ids" to list(id), "identity" to identity, "state" to one("REGISTERED BOUND INVALIDATED"), "grant_ids" to list(id))),

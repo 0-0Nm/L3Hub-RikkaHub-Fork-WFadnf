@@ -29,7 +29,7 @@ internal object AlbpWire {
     private val requestShape = fields(
         "protocol_version" to AlbpSchema.version, "profile" to AlbpSchema.profile, "rpc_id" to id,
         "method" to string, "source" to one("STUDIO LAB"), "source_instance_id" to id, "target_instance_id?" to id,
-        "if_ref_generation?" to generation,
+        "if_ref_generation?" to generation, "connection_id?" to id,
         "pairing_id?" to id, "pairing_generation?" to generation, "operation_id?" to id, "params" to AlbpSchema.objectOnly,
     )
     private val replyShape = fields(
@@ -63,6 +63,11 @@ internal object AlbpWire {
         AlbpSchema.direction(q.text("method"), q.text("source"), "if_ref_generation" in q)
         valid(("operation_id" in q) == method.mutation)
         method.params(q.obj("params"))
+        val name = q.text("method")
+        if (name in AlbpSchema.recoveryMethods) valid("connection_id" in q)
+        if ("connection_id" in q) valid(name in AlbpSchema.recoveryMethods || name in setOf(
+            "context.register", "context.status", "context.rebind", "operation.status", "receipt.get"))
+        if (name == "context.resolve_rebind") valid(q["operation_id"] != q.obj("params")["prior_operation_id"])
     }
     fun encodeRequest(q: JsonObject) = AlbpJson.write(q).also { request(it) }
 
@@ -109,6 +114,20 @@ internal object AlbpWire {
                 "pairing.begin" -> valid(result.number("pairing_generation") == 1L)
                 "pairing.status" -> valid(result["generation"] == request["pairing_generation"])
                 "context.status" -> valid(result.obj("ctx")["context_id"] == request.obj("params")["context_id"])
+                "context.binding_status" -> valid(result["task_id"] == request.obj("params")["task_id"])
+                "context.resolve_rebind" -> {
+                    val p = request.obj("params")
+                    valid(result["prior_operation_id"] == p["prior_operation_id"] && result.obj("binding")["task_id"] == p["task_id"])
+                    valid((result.text("outcome") == "COMMITTED") == ("prior_receipt_id" in result))
+                }
+                "context.resume_binding" -> {
+                    val p = request.obj("params")
+                    AlbpSchema.checkMove(p, result)
+                    valid(result.number("binding_generation") == p.number("expected_binding_generation") + 1)
+                    valid(result.getValue("request_ids").jsonArray.toList() == p.getValue("pending").jsonArray.map { it.jsonObject.getValue("request_id") })
+                    valid(result.getValue("grants").jsonArray.map { it.jsonObject["grant_id"] } ==
+                        p.getValue("grants").jsonArray.map { it.jsonObject["grant_id"] })
+                }
                 "context.rebind" -> AlbpSchema.checkMove(request.obj("params"), result)
                 "events.ack" -> valid(result.number("acked_through") >= request.obj("params").number("through_sequence"))
                 "request.status", "approval.decide" -> valid(result["request_id"] == request.obj("params")["request_id"])

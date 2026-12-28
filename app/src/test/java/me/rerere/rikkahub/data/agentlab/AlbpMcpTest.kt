@@ -126,6 +126,18 @@ class AlbpMcpTest {
         }) { clock }
     }
 
+    @Test fun recoveryCandidateCannotIssueTickets() {
+        for (phase in listOf(LocalPhase.RECOVERING, LocalPhase.CHECKING, LocalPhase.BLOCKED)) {
+            val f = Fake()
+            val candidate = AlbpMcp.fixture(run.copy(phase = phase), route, f, f,
+                AlbpMcp.Post { _, _ -> error("candidate HTTP") })
+            assertEquals(AlbpMcp.Status.DENIED, candidate.execute(ctx, files).status)
+            assertEquals(AlbpMcp.Status.DENIED, candidate.execute(ctx, edit).status)
+            assertTrue(f.bindings.isEmpty() && f.messages.isEmpty())
+            assertNull(f.taken)
+        }
+    }
+
     @Test fun contractIds() {
         for ((method, id, ok) in listOf(Triple("notifications/initialized", "", true),
             Triple("notifications/initialized", ",\"id\":\"x\"", false), Triple("notifications/initialized", ",\"id\":null", false),

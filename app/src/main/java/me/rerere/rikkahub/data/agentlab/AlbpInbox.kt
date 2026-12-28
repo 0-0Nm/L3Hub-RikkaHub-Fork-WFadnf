@@ -4,6 +4,8 @@ import android.content.Context
 import android.database.Cursor
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
+import kotlinx.serialization.json.JsonObject
+import me.rerere.rikkahub.data.agentlab.BindingRecovery.Intent
 import java.io.File
 import java.util.UUID
 
@@ -16,7 +18,7 @@ import java.util.UUID
 internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpenHelper(
     context.applicationContext,
     File(context.noBackupFilesDir, "albp-${databaseId ?: "studio"}.db").absolutePath,
-    null, 5,
+    null, 6,
 ) {
     companion object {
         private var ledger: AlbpInbox? = null
@@ -61,14 +63,26 @@ internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpe
         addReferences(db)
         createRegistry(db)
         createOperations(db)
+        createRecovery(db)
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        check(oldVersion in 1..4 && newVersion == 5)
+        check(oldVersion in 1..5 && newVersion == 6)
         if (oldVersion == 1) migrateLegacy(db)
         if (oldVersion < 3) addReferences(db)
         if (oldVersion < 4) createRegistry(db)
-        createOperations(db)
+        if (oldVersion < 5) createOperations(db)
+        createRecovery(db)
+    }
+
+    private fun createRecovery(db: SQLiteDatabase) {
+        db.execSQL("""CREATE TABLE recovery(task TEXT PRIMARY KEY REFERENCES native_tasks(task),
+            token TEXT UNIQUE, prior TEXT, authority TEXT)""")
+        db.execSQL("""CREATE TABLE recovery_log(op TEXT PRIMARY KEY, task TEXT NOT NULL REFERENCES recovery(task),
+            token TEXT NOT NULL, connection TEXT NOT NULL, method TEXT NOT NULL, params TEXT NOT NULL,
+            baseline TEXT NOT NULL, result TEXT, evidence TEXT)""")
+        db.execSQL("""CREATE TABLE context_proofs(run TEXT PRIMARY KEY REFERENCES native_runs(run),
+            ctx TEXT NOT NULL, connection TEXT)""")
     }
 
     // Legacy unresolved keys have no trustworthy intent. Keep them as independent blockers.
@@ -119,6 +133,8 @@ internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpe
     // Single native ledger owner. A lost claim is never a retry license.
     override fun onOpen(db: SQLiteDatabase) {
         super.onOpen(db)
+        db.execSQL("UPDATE native_tasks SET phase='CHECKING' WHERE phase='RECOVERING'")
+        db.execSQL("UPDATE recovery SET token=NULL")
         db.execSQL("UPDATE operations SET phase='UNKNOWN' WHERE phase='PREPARED'")
         db.execSQL("UPDATE native_tasks SET phase='INTERRUPTED' WHERE phase='CREATED'")
         db.execSQL("UPDATE hints SET state='UNKNOWN',token=NULL WHERE state='CLAIMED'")
@@ -256,7 +272,8 @@ internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpe
         REQUEST("workspace_request"), DECIDE("approval.decide"), WRITE("lab_write"), EDIT("lab_edit"),
         CHECKPOINT("lab_checkpoint"), SUBMIT("lab_submit"), PAUSE("control_pause"), RESUME("control_resume"),
         FREEZE("control_freeze"), REVIEW("control_review"), REPORT("review_submit"), GRANT("grant.change"),
-        REGISTER("context.register"), INVALIDATE("context.invalidate"), REBIND("context.rebind")
+        REGISTER("context.register"), INVALIDATE("context.invalidate"), REBIND("context.rebind"),
+        RESUME_BINDING("context.resume_binding")
     }
     data class Revision(val ref: UUID, val change: Change, val digest: String, val forRequest: String? = null) {
         init {
@@ -340,6 +357,7 @@ internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpe
     }
 
     private fun SQLiteDatabase.reserve(run: StudioRun, revision: Revision, except: String?): Operation {
+        require(revision.change !in setOf(Change.REBIND, Change.RESUME_BINDING))
         require(matches(run) || (except != null && revision.change == Change.DECIDE &&
             run.phase == LocalPhase.WAITING_WORKSPACE && activeIdentity(run)))
         inventory(run).singleOrNull { it.revision.ref == revision.ref }?.let {
@@ -366,6 +384,7 @@ internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpe
     fun takeOnce(run: StudioRun, revision: Revision): Operation? = committed {
         if (!matches(run) && !(revision.change == Change.DECIDE &&
                 run.phase == LocalPhase.WAITING_WORKSPACE && activeIdentity(run))) return@committed null
+        if (revision.change in setOf(Change.REBIND, Change.RESUME_BINDING)) return@committed null
         val op = inventory(run).singleOrNull { it.revision.ref == revision.ref } ?: return@committed null
         valid(op.revision == revision, "IDEMPOTENCY_CONFLICT")
         if (op.phase != Phase.PREPARED) return@committed null
@@ -405,6 +424,145 @@ internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpe
                WHERE t.task=? AND t.stopped=0 AND t.active_run=?""", expected.attempt.task, expected.attempt.run,
         ).use { it.moveToFirst() }
 
+    // A short SQLite CAS, never a database transaction spanning Binder. Old phases cannot win again.
+    fun controlled(expected: StudioRun, source: RecoverySource, connection: String,
+                   authorized: () -> Boolean, closed: (String) -> Boolean, rpc: RecoveryRpc): StudioRun? {
+        val task = expected.attempt.task
+        val token = UUID.randomUUID().toString()
+        val won = committed {
+            val candidate = BindingRecovery.claim(expected, snapshot(task), !activeIdentity(expected) || !authorized())
+                ?: return@committed null
+            execSQL("INSERT OR IGNORE INTO recovery(task) VALUES(?)", arrayOf(task))
+            val prior = rows("SELECT prior FROM recovery WHERE task=?", task).use { it.moveToFirst(); it.getString(0) }
+            if (pending(task, ownOp = prior)) return@committed null
+            execSQL("UPDATE recovery SET token=? WHERE task=?", arrayOf(token, task))
+            execSQL("UPDATE native_tasks SET phase=? WHERE task=?", arrayOf(candidate.phase.name, task))
+            candidate
+        } ?: return null
+        val journal = RecoveryJournal(won, source, token, connection, authorized, closed)
+        return try {
+            BindingRecovery(journal, rpc).execute()
+        } finally {
+            journal.release()
+        }
+    }
+
+    private inner class RecoveryJournal(
+        override var run: StudioRun, val source: RecoverySource, override val claim: String,
+        override val connection: String, val authorized: () -> Boolean, val isClosed: (String) -> Boolean,
+    ) : BindingRecovery.Store {
+        private val task = run.attempt.task
+        private fun SQLiteDatabase.owns() = activeIdentity(run) &&
+            rows("SELECT 1 FROM recovery WHERE task=? AND token=?", task, claim).use { it.moveToFirst() }
+        private fun SQLiteDatabase.safe(): Boolean {
+            if (!owns() || !authorized()) return false
+            val op = rows("SELECT prior FROM recovery WHERE task=?", task).use { it.moveToFirst(); it.getString(0) }
+            return !pending(task, ownOp = op)
+        }
+        override fun live() = committed { safe() }
+        override fun closed(connection: String) = isClosed(connection)
+        override val prior: Intent? get() = committed {
+            check(safe())
+            rows("""SELECT op,method,params,baseline,connection FROM recovery JOIN recovery_log USING(task)
+                WHERE task=? AND op=prior AND result IS NULL""", task).use { c ->
+                if (!c.moveToFirst()) {
+                    check(rows("SELECT 1 FROM recovery WHERE task=? AND prior IS NULL", task).use { it.moveToFirst() })
+                    null
+                } else Intent(c.getString(0), c.getString(1), AlbpJson.read(c.getString(2).toByteArray()),
+                    AlbpJson.read(c.getString(3).toByteArray()), c.getString(4))
+            }
+        }
+        override fun pinned(binding: JsonObject) = committed {
+            rows("SELECT authority FROM recovery WHERE task=?", task).use { c ->
+                check(c.moveToFirst())
+                if (c.isNull(0)) {
+                    // Upgrade without a migration journal: only an unambiguous single owner.
+                    binding["owner"] == binding["latest"] && binding.text("state") == "BOUND"
+                } else {
+                    val old = AlbpJson.read(c.getString(0).toByteArray())
+                    old["owner"] == binding["owner"] && old["latest"] == binding["latest"] &&
+                        old["unbound_attempts"] == binding["unbound_attempts"] &&
+                        (old.number("binding_generation") < binding.number("binding_generation") ||
+                            (old["binding_generation"] == binding["binding_generation"] && old["grants"] == binding["grants"] &&
+                                old["pending"] == binding["pending"]))
+                }
+            }
+        }
+        override fun known(identity: JsonObject, ctx: JsonObject) = committed {
+            rows("""SELECT ctx,connection FROM context_proofs JOIN native_runs USING(run) JOIN runs USING(run)
+                WHERE task=? AND run=? AND task_gen=? AND policy_gen=?""", task, identity.text("run_id"),
+                identity.number("task_generation"), run.policyGeneration).use { c ->
+                c.moveToFirst() && AlbpJson.read(c.getString(0).toByteArray()) == ctx &&
+                    (c.isNull(1) || (c.getString(1) != connection && isClosed(c.getString(1))))
+            }
+        }
+        override fun record(intent: Intent) = committed {
+            check(safe())
+            val op = intent.id
+            execSQL("INSERT INTO recovery_log VALUES(?,?,?,?,?,?,?,NULL,NULL)", arrayOf(op, task, claim,
+                connection, intent.method, intent.params.toString(), intent.before.toString()))
+            if (intent.method != "context.resolve_rebind") {
+                check(rows("SELECT 1 FROM recovery WHERE task=? AND prior IS NULL", task).use { it.moveToFirst() })
+                execSQL("INSERT INTO operations VALUES(?,?,?,?,?,NULL,NULL,'UNKNOWN',NULL)", arrayOf(op,
+                    run.attempt.run, UUID.randomUUID().toString(), intent.method, PairProof.digest(intent.params.toString())))
+                execSQL("UPDATE recovery SET prior=?,authority=? WHERE task=?", arrayOf(op, intent.before.toString(), task))
+                if (intent.method == "context.register" && intent.before["owner"] == intent.before["latest"]) {
+                    execSQL("INSERT OR REPLACE INTO context_proofs VALUES(?,?,NULL)",
+                        arrayOf(run.attempt.run, intent.before.obj("owner").toString()))
+                }
+            }
+        }
+        override fun confirm(intent: Intent, binding: JsonObject, receipt: JsonObject?) {
+            val next = committed {
+                check(safe())
+                execSQL("UPDATE recovery_log SET result=?,evidence=? WHERE task=? AND op=? AND result IS NULL",
+                    arrayOf(binding.toString(), receipt?.toString(), task, intent.id))
+                if (intent.method == "context.resolve_rebind") {
+                    val outcome = requireNotNull(receipt).text("outcome")
+                    if (outcome in setOf("UNKNOWN", "ABORTED")) {
+                        if (outcome == "ABORTED") execSQL("UPDATE operations SET phase='FAILED' WHERE operation=?",
+                            arrayOf(intent.params.text("prior_operation_id")))
+                        execSQL("UPDATE native_tasks SET phase='BLOCKED' WHERE task=?", arrayOf(task))
+                    }
+                    return@committed run
+                }
+                check(rows("SELECT 1 FROM recovery WHERE task=? AND prior=?", task, intent.id).use { it.moveToFirst() })
+                execSQL("UPDATE operations SET phase='COMMITTED',receipt=? WHERE operation=?",
+                    arrayOf(receipt?.text("receipt_id"), intent.id))
+                execSQL("UPDATE recovery SET prior=NULL,authority=? WHERE task=?", arrayOf(binding.toString(), task))
+                if (intent.method == "context.register") {
+                    val id = intent.params.text("run_id")
+                    check(intent.params.number("task_generation") == run.taskGeneration + 1)
+                    execSQL("INSERT INTO runs VALUES(?,?)", arrayOf(task, id))
+                    execSQL("UPDATE tasks SET active_run=? WHERE task=?", arrayOf(id, task))
+                    execSQL("UPDATE native_tasks SET task_gen=task_gen+1 WHERE task=?", arrayOf(task))
+                    execSQL("INSERT INTO native_runs SELECT ?,task_gen,policy_gen,? FROM native_tasks WHERE task=?",
+                        arrayOf(id, source.name, task))
+                    execSQL("INSERT INTO context_proofs VALUES(?,?,?)", arrayOf(id, binding.obj("latest").toString(), intent.connection))
+                } else {
+                    execSQL("UPDATE context_proofs SET ctx=?,connection=NULL WHERE run=?",
+                        arrayOf(binding.obj("owner").toString(), run.attempt.run))
+                }
+                checkNotNull(snapshot(task))
+            }
+            run = next
+        }
+        override fun finish(phase: LocalPhase): StudioRun? = committed {
+            if (!owns()) return@committed null
+            if (phase == LocalPhase.CREATED) {
+                if (!safe()) return@committed null
+                check(rows("SELECT 1 FROM recovery WHERE task=? AND prior IS NULL AND authority IS NOT NULL", task)
+                    .use { it.moveToFirst() })
+            }
+            execSQL("UPDATE native_tasks SET phase=? WHERE task=?", arrayOf(phase.name, task))
+            if (phase == LocalPhase.CREATED) snapshot(task) else null
+        }
+        fun release() = committed {
+            if (owns()) execSQL("UPDATE native_tasks SET phase='CHECKING' WHERE task=?", arrayOf(task))
+            execSQL("UPDATE recovery SET token=NULL WHERE task=? AND token=?", arrayOf(task, claim))
+        }
+    }
+
     // Same exclusive transaction for both sources. A change of rights fences the
     // old run and requires fresh review; it never silently authorizes a new run.
     fun recover(expected: StudioRun, live: StudioScope, source: RecoverySource): StudioRun? = committed {
@@ -417,6 +575,9 @@ internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpe
                 arrayOf(live.policy, task))
             return@committed null
         }
+        if (rows("SELECT 1 FROM recovery WHERE task=?", task).use { it.moveToFirst() } ||
+            inventory(expected).any { it.revision.change in setOf(Change.REGISTER, Change.REBIND, Change.RESUME_BINDING) })
+            return@committed null
         if (!expected.preview(live, pending(task))) return@committed null
         val run = UUID.randomUUID().toString()
         execSQL("INSERT INTO runs VALUES(?,?)", arrayOf(task, run))

@@ -80,7 +80,7 @@ internal object AlbpClient {
     }
 
     fun exchange(lease: VerifiedLease, method: String, params: JsonObject, operation: String? = null): Outcome {
-        if (operation != null || method == "call.issue") return Outcome.Rejected("UNSUPPORTED_CAPABILITY")
+        if (method in AlbpSchema.recoveryMethods || operation != null || method == "call.issue") return Outcome.Rejected("UNSUPPORTED_CAPABILITY")
         // A raw call cannot opt itself into E1 or bypass the trusted pull window.
         if (method == "bridge.health_page" || method == "events.pull") return Outcome.Rejected("UNSUPPORTED_CAPABILITY")
         return send(lease, method, params, operation)
@@ -128,8 +128,38 @@ internal object AlbpClient {
         Outcome.Rejected(e.code)
     }
 
+    // Independent business lease; never obtained from the settings probe.
+    interface RecoveryLease : VerifiedLease {
+        val connection: String
+        val methods: Set<String>
+        fun online(): Boolean
+        fun authorized(run: StudioRun, source: RecoverySource): Boolean
+        fun closed(previousConnection: String): Boolean
+    }
+
+    fun recover(ledger: AlbpInbox, run: StudioRun, source: RecoverySource, route: PairRoute,
+                lease: RecoveryLease, current: () -> Boolean): StudioRun? {
+        val connection = lease.connection
+        fun live() = current() && route.peer == run.scope.owner.peer && route.accepts(lease) &&
+            lease.online() && connection == lease.connection && lease.authorized(run, source) &&
+            lease.methods.containsAll(AlbpSchema.recoveryMethods + setOf("context.register", "context.status",
+                "context.rebind", "operation.status", "receipt.get"))
+        if (!live()) return null
+        return ledger.controlled(run, source, connection, ::live, lease::closed) { method, params, op, guard ->
+            val response = send(lease, method, params, op, connection, guard)
+            val body = (response as? Outcome.Reply)?.body
+            when {
+                body == null -> null
+                body["ok"] == JsonPrimitive(true) -> body.obj("result")
+                method == "operation.status" && body.obj("error").text("code") == "NOT_FOUND" ->
+                    buildJsonObject { put("state", "UNKNOWN") }
+                else -> throw AlbpFault(body.obj("error").text("code"))
+            }
+        }
+    }
+
     private fun send(lease: VerifiedLease, method: String, params: JsonObject, operation: String? = null,
-                     beforeExchange: () -> Boolean = { true }): Outcome {
+                     connection: String? = null, beforeExchange: () -> Boolean = { true }): Outcome {
         // Initial hello lives in AlbpProbe; the exchange path always needs a paired lease.
         if (lease.profile != AlbpSchema.PROFILE) return Outcome.Rejected("UNSUPPORTED_PROFILE")
         // Pairing and MCP ticket issuance are private to their respective state machines.
@@ -145,6 +175,7 @@ internal object AlbpClient {
                 put("pairing_id", lease.pairing)
                 put("pairing_generation", lease.generation)
                 put("rpc_id", UUID.randomUUID().toString())
+                if (connection != null) put("connection_id", connection)
                 put("method", method)
                 put("params", params)
                 if (operation != null) put("operation_id", operation)

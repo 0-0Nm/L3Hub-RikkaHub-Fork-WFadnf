@@ -466,7 +466,7 @@ class ChatRequestFactory(
             // Compression retries run outside AgentLoop and must honor the same latch.
             val native = me.rerere.rikkahub.data.agentlab.AlbpInbox.localRun(
                 context, java.util.UUID.fromString(turn.conversationId.toString()))
-            if (native?.phase == me.rerere.rikkahub.data.agentlab.LocalPhase.WAITING_WORKSPACE)
+            if (native?.phase?.fenced == true)
                 throw kotlinx.coroutines.CancellationException("等待工作区")
             usageRecorder.wrap(
                 providerManager.getProviderByType(turn.providerSetting),
