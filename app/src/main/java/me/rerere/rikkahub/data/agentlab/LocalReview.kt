@@ -104,6 +104,18 @@ internal object LocalReview {
                                 phase == LocalPhase.BLOCKED -> "已封锁，不重试；请人工核对并重新授权"
                                 else -> "未确认接续 · 请检查连接、授权和未决事务，不自动重发"
                             })
+                        } else if (selected.row.kind == "RECOVERY") {
+                            val run = checkNotNull(selected.row.run)
+                            val worker = currentCoroutineContext()[Job]
+                            val epoch = AlbpInbox.stopEpoch.get()
+                            val policy = store.settingsFlow.value
+                            val ledger = AlbpInbox.shared(app)
+                            fun live() = worker?.isActive == true && epoch == AlbpInbox.stopEpoch.get() &&
+                                AlbpInbox.stopping.get() == 0 && onlineLease() === owner && store.settingsFlow.value == policy &&
+                                ledger.boundTask(run.scope.owner.conversation) == run
+                            val result = owner?.inspectBinding(selected, ::live)
+                            val after = read()
+                            show(after, if (after.targets.getOrNull(index) == selected && live()) result ?: UNKNOWN else UNKNOWN)
                         } else {
                             val checking = currentCoroutineContext()[Job]
                             val lease = owner?.takeIf { onlineLease() === it }?.select(selected) { checking?.isActive == true }

@@ -45,7 +45,9 @@ internal class BindingRecovery(private val store: Store, private val rpc: Recove
         return result
     }
     private fun binding() = request("context.binding_status", param("task_id", task)).also {
-        require(it.text("task_id") == task && it.text("state") in setOf("BOUND", "RECOVERING"))
+        require(it.text("task_id") == task)
+        if (it.text("state") == "EMPTY") throw Offline()
+        require(it.text("state") in setOf("BOUND", "RECOVERING"))
     }
     private fun identity(run: String, generation: Long) = buildJsonObject {
         val scope = store.run.scope
@@ -80,11 +82,11 @@ internal class BindingRecovery(private val store: Store, private val rpc: Recove
                     val ids = record.getValue(field + "s").jsonArray.map { it.jsonPrimitive.content }
                     require(ids.sorted() == b.items(key).map { it.text(field) })
                 }
-                if (chain.isNotEmpty()) require(store.known(who, ctx))
+                if (chain.isNotEmpty() && !store.known(who, ctx)) throw Offline()
             } else {
                 require(record.text("state") == "REGISTERED" && record.getValue("grant_ids").jsonArray.isEmpty() &&
                     record.getValue("request_ids").jsonArray.isEmpty())
-                if (!freshCandidate || i != chain.size) require(store.known(who, ctx))
+                if ((!freshCandidate || i != chain.size) && !store.known(who, ctx)) throw Offline()
             }
         }
     }
@@ -183,6 +185,7 @@ internal class BindingRecovery(private val store: Store, private val rpc: Recove
         require(op.before["unbound_attempts"] == b["unbound_attempts"] && store.pinned(b))
         verify(JsonObject(b - "unresolved_operation_id"), latest)
         require(b["unresolved_operation_id"] == null || b.text("unresolved_operation_id") == op.id)
+        if (state.text("state") != "UNKNOWN") throw Offline()
         val resolve = intent("context.resolve_rebind", buildJsonObject {
             put("task_id", task); put("prior_operation_id", op.id)
         }, b)
@@ -205,7 +208,9 @@ internal class BindingRecovery(private val store: Store, private val rpc: Recove
             val start = store.prior?.let { reconcile(it) } ?: binding()
             if ("unresolved_operation_id" in start) throw Offline()
             require(store.pinned(start))
-            verify(start, identity(store.run.attempt.run, store.run.taskGeneration))
+            val current = identity(store.run.attempt.run, store.run.taskGeneration)
+            verify(start, current)
+            if (!store.known(current, start.obj("latest"))) throw Offline()
             require(start.items("unbound_attempts").size < 64)
             val next = identity(fresh(), store.run.taskGeneration + 1)
             require(binding() == start)
@@ -226,6 +231,7 @@ internal class BindingRecovery(private val store: Store, private val rpc: Recove
             val result = request(move.method, params, move.id)
             val state = request("operation.status", param("operation_id", move.id))
             if (state.text("state") == "PENDING") throw Offline()
+            if (state.text("state") == "UNKNOWN") throw Offline()
             require(state.text("state") == "COMMITTED" && "error_code" !in state && ("receipt_id" !in result || result["receipt_id"] == state["receipt_id"]))
             val verified = moved(move, receipt(state.text("receipt_id"), move.id), next)
             permits(verified)
@@ -239,5 +245,49 @@ internal class BindingRecovery(private val store: Store, private val rpc: Recove
             LocalPhase.BLOCKED
         }
         return store.finish(phase)
+    }
+}
+
+// No operation slot, journal, consent, claim or mutation transport.
+internal object BindingInspection {
+    val allowed = setOf("context.binding_status", "context.status", "operation.status", "receipt.get")
+    fun read(run: StudioRun, prior: String?, fetch: (String, JsonObject) -> JsonObject): String {
+        fun get(method: String, key: String, id: String): JsonObject {
+            require(method in allowed)
+            return fetch(method, buildJsonObject { put(key, id) })
+        }
+        val task = run.attempt.task
+        fun binding() = get("context.binding_status", "task_id", task).also { require(it.text("task_id") == task) }
+        val b = binding()
+        val state = b.text("state")
+        if (state in setOf("STOPPED", "BLOCKED")) return "Lab · $state · 不可接续"
+        val op = prior?.let {
+            val status = get("operation.status", "operation_id", it)
+            if (status.text("state") == "COMMITTED") {
+                val id = status.text("receipt_id")
+                val rc = get("receipt.get", "receipt_id", id)
+                require(rc.text("receipt_id") == id && rc.text("operation_id") == it && "error_code" !in status)
+            }
+            status.text("state")
+        }
+        val owner = b["owner"]?.jsonObject
+        val chain = b.getValue("unbound_attempts").jsonArray.map { it.jsonObject }
+        val contexts = (listOfNotNull(owner) + chain + listOf(b.obj("latest"))).distinct()
+        val latest = b.number("latest_task_generation")
+        val runs = mutableSetOf<String>()
+        contexts.forEachIndexed { index, ctx ->
+            val status = get("context.status", "context_id", ctx.text("context_id"))
+            val who = status.obj("identity")
+            val generation = latest - contexts.lastIndex + index
+            val id = who.text("run_id")
+            require(status["ctx"] == ctx && runs.add(id) && generation > 0 &&
+                who == JsonObject(initialIdentity(run) + mapOf("task_generation" to JsonPrimitive(generation),
+                    "run_id" to JsonPrimitive(id))))
+            if (generation == run.taskGeneration) require(id == run.attempt.run)
+        }
+        require(binding() == b)
+        val origin = if (owner == null) "无资源归属" else "资源归属第 ${latest - chain.size} 代"
+        return "Lab 只读 · $state · $origin · 最新第 $latest 代" + (op?.let { " · 原操作 $it" } ?: "") +
+            (if ("unresolved_operation_id" in b) " · 存在未决" else "") + " · 未接续"
     }
 }

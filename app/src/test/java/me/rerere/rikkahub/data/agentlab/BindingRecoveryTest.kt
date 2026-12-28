@@ -49,7 +49,8 @@ class BindingRecoveryTest {
             put("unbound_attempts", JsonArray((active + 1..identities.size).map { ctx(it) }))
         }
         override fun live() = !stop && run.phase == LocalPhase.RECOVERING
-        override fun closed(connection: String) = connection != this.connection
+        var isolated = true
+        override fun closed(connection: String) = isolated && connection != this.connection
         override fun pinned(binding: JsonObject) = binding["owner"] == ctx(active)
         override fun known(identity: JsonObject, ctx: JsonObject) = identity in identities
         override fun record(intent: BindingRecovery.Intent) {
@@ -126,6 +127,10 @@ class BindingRecoveryTest {
             }
             return AlbpWire.response(q, AlbpJson.write(reply)).obj("result")
         }
+        fun inspect() = BindingInspection.read(run, prior?.id) { method, params ->
+            check(method in BindingInspection.allowed)
+            checkNotNull(call(method, params, null) { true })
+        }
         fun resume(source: RecoverySource = RecoverySource.MANUAL, expected: StudioRun = run): StudioRun? {
             synchronized(this) {
                 run = BindingRecovery.claim(expected, run, stop) ?: return null
@@ -135,6 +140,16 @@ class BindingRecoveryTest {
         }
     }
 
+    @Test fun inspectionNeverResolvesOrTreatsLatestAsOwner() = with(Sim()) {
+        lost = true; outcome = "UNKNOWN"; assertNull(resume()); log.clear()
+        val original = prior
+        assertTrue(inspect().contains("资源归属第 1 代"))
+        assertEquals(listOf("context.binding_status", "operation.status", "context.status", "context.status",
+            "context.binding_status"), log)
+        assertEquals(original, prior); assertEquals(LocalPhase.CHECKING, run.phase)
+        isolated = false; log.clear(); assertNull(resume()); assertEquals(LocalPhase.CHECKING, run.phase)
+        assertEquals(listOf("context.binding_status", "operation.status"), log)
+    }
     @Test fun incompleteNegotiationReadsButCannotRegister() = with(Sim()) {
         methods = methods - "context.resume_binding"
         assertNull(resume()); assertEquals("context.binding_status", log.first())

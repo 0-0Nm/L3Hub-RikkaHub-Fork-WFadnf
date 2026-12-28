@@ -204,7 +204,7 @@ class AlbpInboxTest {
         }
     }
 
-    @Test fun restartAndConcurrentRecoveryHaveOneWinnerThenParentStopWins() {
+    @Test fun restartCannotUseEitherLegacyShortcut() {
         val initial = inbox.register(scope)
         assertNull(inbox.lookup(attempt.task))
         reopen()
@@ -217,15 +217,10 @@ class AlbpInboxTest {
             val candidates = RecoverySource.values().map { source ->
                 pool.submit<StudioRun?> { gate.await(); inbox.recover(old, scope, source) }
             }
-            val winner = candidates.mapNotNull { it.get(10, java.util.concurrent.TimeUnit.SECONDS) }.single()
-            assertEquals(old.attempt.task, winner.attempt.task)
-            assertNotEquals(old.attempt.run, winner.attempt.run)
-            assertEquals(2L, winner.taskGeneration)
-            assertEquals(1L, winner.policyGeneration)
-            assertTrue(inbox.interrupt(winner))
+            candidates.forEach { assertNull(it.get(10, java.util.concurrent.TimeUnit.SECONDS)) }
+            assertEquals(old, inbox.lookup(old.attempt.task))
             inbox.stopTree(scope.ancestors.single())
             reopen()
-            assertNull(inbox.recover(winner.copy(phase = LocalPhase.INTERRUPTED), scope, RecoverySource.AUTOMATIC))
             assertEquals(LocalPhase.CANCELLED, inbox.lookup(old.attempt.task)?.phase)
         } finally { pool.shutdownNow() }
     }
@@ -246,6 +241,9 @@ class AlbpInboxTest {
     @Test fun pendingAndChangedRightsNeverReplay() {
         val run = inbox.register(scope)
         inbox.writableDatabase.apply {
+            execSQL("DROP TABLE context_proofs")
+            execSQL("DROP TABLE recovery_log")
+            execSQL("DROP TABLE recovery")
             execSQL("DROP TABLE operations")
             execSQL("INSERT INTO unresolved VALUES(?,?)", arrayOf(id(), run.attempt.run))
             version = 4
@@ -330,9 +328,9 @@ class AlbpInboxTest {
         wrong = false
         assertEquals(AlbpInbox.Phase.COMMITTED, inbox.reconcile(old, op.id, route, lease)?.phase)
         assertEquals(listOf("operation.status", "receipt.get", "receipt.get"), methods)
-        val next = requireNotNull(inbox.recover(old, scope, RecoverySource.MANUAL))
-        assertEquals(op.id, inbox.prepareOperation(next, ref).id)
-        assertNull(inbox.takeOnce(next, ref))
+        assertNull(inbox.recover(old, scope, RecoverySource.MANUAL))
+        assertEquals(old, inbox.lookup(old.attempt.task))
+        assertEquals(op.id, inbox.operations(old).single().id)
     }
 
     @Test fun interruptedPreparationNeverReplays() {
@@ -465,6 +463,9 @@ class AlbpInboxTest {
 
     private fun historicalSchema(versionNumber: Int) {
         inbox.writableDatabase.apply {
+            execSQL("DROP TABLE context_proofs")
+            execSQL("DROP TABLE recovery_log")
+            execSQL("DROP TABLE recovery")
             execSQL("DROP TABLE operations")
             execSQL("DROP TABLE unresolved")
             execSQL("DROP TABLE native_runs")

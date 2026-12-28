@@ -173,6 +173,25 @@ internal class OnlineReview(
         }
     }
 
+    @Synchronized fun inspectBinding(target: LocalReview.Target, current: () -> Boolean): String? {
+        val run = target.row.run ?: return null
+        if (target.row.kind != "RECOVERY" || target.row.key != run.attempt.task || target.row.stale || target.row.stopped ||
+            target.live != run.scope || target.route != route || route.peer != run.scope.owner.peer ||
+            target.transcriptDigest != digest) return null
+        fun live() = instant() && current()
+        if (!live()) return null
+        var summary: String? = null
+        val ok = guarded {
+            summary = BindingInspection.read(run, target.row.request) { method, params ->
+                check(method in BindingInspection.allowed && live())
+                val reply = rpc(method, params, fence = ::live)
+                check(live() && reply["ok"] == JsonPrimitive(true))
+                reply.obj("result")
+            }
+        }
+        return summary.takeIf { ok && live() }
+    }
+
     fun manual(ledger: AlbpInbox, consent: LocalReview.Consent, current: () -> Boolean,
                refreshScope: () -> Boolean): StudioRun? {
         val target = consent.target
@@ -180,12 +199,12 @@ internal class OnlineReview(
         if (!consent.take(this) || !current() || target.row.kind != "RECOVERY" || target.row.stopped ||
             target.row.stale || target.route != route || target.transcriptDigest != digest || run.scope != target.live ||
             !instant() || !refreshScope() || !health()) return null
-        return AlbpClient.recover(ledger, run, RecoverySource.MANUAL, route, Manual(run, current, refreshScope), current)
+        return AlbpClient.recover(ledger, run, RecoverySource.MANUAL, route, Manual(run, current, refreshScope, ledger.closedFor(digest)), current)
     }
 
     // Never returned to callers; parameters come only from the CAS winner's journal.
     private inner class Manual(val expected: StudioRun, val current: () -> Boolean,
-                               val refreshScope: () -> Boolean) : AlbpClient.RecoveryLease {
+                               val refreshScope: () -> Boolean, val closures: Set<String>) : AlbpClient.RecoveryLease {
         override val profile = AlbpSchema.PROFILE
         override val studio = route.studio
         override val lab = route.peer.instance
@@ -201,7 +220,7 @@ internal class OnlineReview(
         // Only journaled connections are queried, after a correlated binding read.
         private var bindingSeen = false
         override fun closed(previousConnection: String) = bindingSeen && online() &&
-            previousConnection.isNotBlank() && previousConnection != connection
+            previousConnection in closures && previousConnection != connection
         override fun publish(write: () -> Boolean) = synchronized(this@OnlineReview) {
             online() && refreshScope() && guarded {} && pin(route, digest) { online() && write() }
         }

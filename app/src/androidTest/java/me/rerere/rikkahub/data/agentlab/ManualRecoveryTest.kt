@@ -45,6 +45,41 @@ class ManualRecoveryTest {
         }
     }
 
+    @Test fun crashBetweenMigrationAndPublicationCannotStartAnotherClaim() {
+        val app = InstrumentationRegistry.getInstrumentation().targetContext
+        val db = UUID.randomUUID()
+        val owner = Owner(UUID.randomUUID(), UUID.randomUUID(), Peer("lab", 1))
+        try {
+            val first = AlbpInbox(app, db).use { ledger ->
+                val run = ledger.register(StudioScope(owner, emptyList(), "digest", "policy"))
+                val task = run.attempt.task
+                ledger.rememberClose("digest", buildJsonObject {
+                    put("connection_id", "old"); put("verification_id", "verification")
+                })
+                ledger.writableDatabase.apply {
+                    execSQL("INSERT INTO recovery(task,token) VALUES(?,'claim')", arrayOf(task))
+                    execSQL("INSERT INTO recovery_edges VALUES(?,'old','claim',1)", arrayOf(task))
+                    execSQL("UPDATE native_tasks SET phase='RECOVERING' WHERE task=?", arrayOf(task))
+                }
+                run
+            }
+            AlbpInbox(app, db).use { ledger ->
+                val run = checkNotNull(ledger.lookup(first.attempt.task))
+                assertEquals(first.copy(phase = LocalPhase.CHECKING), run)
+                assertEquals(setOf("old"), ledger.closedFor("digest"))
+                assertTrue(ledger.closedFor("other").isEmpty())
+                for (source in RecoverySource.values()) {
+                    assertNull(ledger.controlled(run, source, "new", { true }, { true }, { it() }, methods) {
+                        _, _, _, _ -> error("unpublished migration is not a retry permit")
+                    })
+                }
+                assertEquals(run, ledger.lookup(run.attempt.task))
+            }
+        } finally {
+            app.deleteDatabase(java.io.File(app.noBackupFilesDir, "albp-$db.db").absolutePath)
+        }
+    }
+
     @Test fun lostTransferThenFinalUnknownSurvivesReopen() {
         val app = InstrumentationRegistry.getInstrumentation().targetContext
         val db = UUID.randomUUID()
@@ -56,6 +91,8 @@ class ManualRecoveryTest {
             val task = first.attempt.task
             fun current() = checkNotNull(ledger.lookup(task))
             fun ctx(i: Int) = buildJsonObject { put("context_id", "ctx$i"); put("context_generation", 1) }
+            ledger.writableDatabase.execSQL("INSERT INTO context_proofs VALUES(?,?,?)",
+                arrayOf(first.attempt.run, ctx(1).toString(), "origin"))
             var candidate: JsonObject? = null
             var prior: String? = null
             var resolves = 0
@@ -97,9 +134,14 @@ class ManualRecoveryTest {
                 }
             }
             fun claim(connection: String) = ledger.controlled(current(), RecoverySource.MANUAL, connection,
-                { true }, { it == "old" }, { it() }, methods, rpc)
+                { true }, { it == "old" || it == "origin" }, { it() }, methods, rpc)
+            assertNull(ledger.controlled(current(), RecoverySource.AUTOMATIC, "old", { true }, { true }, { it() }, methods) {
+                _, _, _, _ -> error("no scoped preauthorization")
+            })
+            assertEquals(LocalPhase.INTERRUPTED, current().phase)
             assertNull(claim("old")); assertNotNull(prior); assertEquals(LocalPhase.CHECKING, current().phase)
             ledger.close(); ledger = AlbpInbox(app, db)
+            assertNull(claim("old")); assertEquals(0, resolves)
             assertNull(claim("new")); assertEquals(1, resolves); assertEquals(LocalPhase.BLOCKED, current().phase)
             ledger.close(); ledger = AlbpInbox(app, db)
             assertNull(claim("again")); assertEquals(1, resolves); assertEquals(2L, current().taskGeneration)

@@ -234,7 +234,12 @@ internal class E2Probe(private val app: Context, val hold: ReadOwner.Attempt? = 
             runCatching {
                 if (online.live() && FirstPair(app, null).activeTranscript() == t) {
                     val close = s.request(E2.CLOSE, s.ids)
-                    bounded(teardown = true) { send(AlbpJson.write(close)) }
+                    val raw = bounded(teardown = true) { send(AlbpJson.write(close)) }
+                    if (hold != null && raw != null && s.result(close, raw) == buildJsonObject { put("closed", true) } &&
+                        online.live() && FirstPair(app, null).activeTranscript() == t &&
+                        java.io.File(app.noBackupFilesDir, "albp-studio.db").isFile) {
+                        AlbpInbox.shared(app).rememberClose(PairProof.digest(t), s.ids)
+                    }
                 }
             }
         }

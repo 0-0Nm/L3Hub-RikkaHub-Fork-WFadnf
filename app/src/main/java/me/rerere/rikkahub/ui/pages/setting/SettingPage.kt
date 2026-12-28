@@ -155,7 +155,7 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
                 Column(Modifier.heightIn(max = 380.dp).verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(review.summary)
-                    Text("逐条核对。无双向认证租约不发送。本人申请核实后可能转为本机等待，不审批、不恢复执行。手动恢复另需确认；未知不重发。")
+                    Text("逐条核对。无双向认证租约不发送。本人申请核实后可能转为本机等待，不审批、不恢复执行。绑定只读核对不封口、不登记、不迁移。手动接续另需确认，每连接每任务限一次；缺旧连接关闭回执时暂停。自动迁移关闭。")
                     review.result?.let { Text(it) }
                     val displayed = review
                     displayed.lines.forEachIndexed { index, line ->
@@ -163,8 +163,9 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
                         if (index in displayed.recovery) {
                             TextButton(enabled = connection.active, onClick = {
                                 if (!inspection) recovery = LocalReview.Consent.issue(displayed, index)?.let { index to it }
-                            }) { Text(if (connection.active) "手动恢复核对" else "请先开启在线连接") }
-                        } else if (!line.startsWith("绑定 ·")) TextButton(onClick = { if (!inspection) LocalReview.checkPeer(displayed, index) }) {
+                            }) { Text(if (connection.active) "手动接续（可能迁移）" else "请先开启在线连接") }
+                        }
+                        TextButton(onClick = { if (!inspection) LocalReview.checkPeer(displayed, index) }) {
                             Text("只读核对第 ${index + 1} 条")
                         }
                     }
