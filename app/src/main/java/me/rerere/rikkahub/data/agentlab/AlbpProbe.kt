@@ -24,7 +24,7 @@ import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
-// No binding or online trust survives a probe.
+// Only explicit hold keeps the worker and both bindings after discovery.
 internal object AlbpProbe {
     private const val PIN = "3b2864442355767f3d1e99ee5bbfd7289ddc798b5660e92430ec2d22fa52c29c"
     private const val LAB = AlbpClient.LAB_APPLICATION_ID
@@ -125,6 +125,12 @@ internal object AlbpProbe {
         }
     }
 
+    suspend fun hold(app: Context, attempt: ReadOwner.Attempt) = withContext(Dispatchers.Main.immediate) {
+        check(Build.VERSION.SDK_INT >= 28 && app.packageName == AlbpClient.STUDIO_APPLICATION_ID &&
+            android.app.Application.getProcessName() == app.packageName && attempt.open())
+        connect(app, discovery = E2Probe(app, attempt))
+    }
+
     suspend fun capabilities(app: Context): FirstPair.View = withContext(Dispatchers.Main.immediate) {
         val context = app.applicationContext
         val failed = FirstPair.View("未确认已有配对、E2.1 双向证明或能力响应；业务关闭，未授权")
@@ -169,6 +175,7 @@ internal object AlbpProbe {
         }
         var lease: OnlineCheck? = null
         fun lost(status: Status) {
+            discovery?.hold?.stop()
             lease?.close()
             result.complete(status)
         }
@@ -239,6 +246,7 @@ internal object AlbpProbe {
         }
         try {
             if (discovery != null && !discovery.bind()) return Status.UNAVAILABLE
+            if (discovery?.hold?.open() == false) return Status.LOST
             if (!app.bindService(Intent().setComponent(target), connection, Context.BIND_AUTO_CREATE)) return Status.UNAVAILABLE
             return result.await()
         } finally {

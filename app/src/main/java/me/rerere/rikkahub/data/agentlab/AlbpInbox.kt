@@ -236,10 +236,11 @@ internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpe
         val run = row.run ?: return@committed false
         if (live != run.scope || route == null || proof.until <= System.currentTimeMillis()) return@committed false
         if (run.phase != LocalPhase.CREATED || bound(run.scope.owner.conversation) != run ||
-            !eligible(run, row, route)) return@committed false
+            !eligible(run, row, route) || !proof.current()) return@committed false
         fenceOperations(run.attempt.task)
         execSQL("UPDATE native_tasks SET phase='WAITING_WORKSPACE' WHERE task=? AND phase='CREATED'",
             arrayOf(run.attempt.task))
+        check(proof.current()) // roll back both writes on observed loss
         true
     }
 

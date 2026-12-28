@@ -17,8 +17,7 @@ internal object AlbpClient {
         object Unknown : Outcome { const val code = "TRANSPORT_UNKNOWN" }
     }
 
-    // AlbpProbe never creates a lease. Only a future native trust owner
-    // may supply a live, mutually authenticated, authorized lease on a worker thread.
+    // The production review path never hands out a reusable Binder.
     interface VerifiedLease {
         val profile: String
         val studio: String
@@ -81,6 +80,7 @@ internal object AlbpClient {
 
     fun exchange(lease: VerifiedLease, method: String, params: JsonObject, operation: String? = null): Outcome {
         if (method in AlbpSchema.recoveryMethods || operation != null || method == "call.issue") return Outcome.Rejected("UNSUPPORTED_CAPABILITY")
+        if (lease is OnlineReview.Selection) return lease.read(method, params)
         // A raw call cannot opt itself into E1 or bypass the trusted pull window.
         if (method == "bridge.health_page" || method == "events.pull") return Outcome.Rejected("UNSUPPORTED_CAPABILITY")
         return send(lease, method, params, operation)

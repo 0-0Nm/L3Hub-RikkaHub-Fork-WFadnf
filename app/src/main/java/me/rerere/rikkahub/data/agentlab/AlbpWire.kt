@@ -66,6 +66,7 @@ internal object AlbpWire {
         val name = q.text("method")
         if (name in AlbpSchema.recoveryMethods) valid("connection_id" in q)
         if ("connection_id" in q) valid(name in AlbpSchema.recoveryMethods || name in setOf(
+            "bridge.health", "bridge.health_page", "request.status",
             "context.register", "context.status", "context.rebind", "operation.status", "receipt.get"))
         if (name == "context.resolve_rebind") valid(q["operation_id"] != q.obj("params")["prior_operation_id"])
     }

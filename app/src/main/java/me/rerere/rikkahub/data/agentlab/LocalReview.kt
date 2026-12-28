@@ -39,9 +39,11 @@ internal object LocalReview {
     }
 
     @Synchronized fun start(app: Context, scope: AppScope, store: SettingsStore, chats: ConversationRepository,
-                            onlineLease: () -> AlbpClient.ReviewLease? = { null }) {
+                            onlineLease: () -> OnlineReview?) {
         if (launchScan != null || (Build.VERSION.SDK_INT >= 28 && Application.getProcessName() != app.packageName)) return
         launchScan = { selected, index, choice ->
+            // Capture on click. Never migrate queued work onto a replacement connection.
+            val owner = onlineLease()
             scope.launch(Dispatchers.IO) {
                 try {
                     withTimeout(8000L) {
@@ -50,27 +52,23 @@ internal object LocalReview {
                         if (selected == null) show(snapshot)
                         else if (snapshot.targets.getOrNull(index) != selected) show(snapshot, "记录有变，未发送，请重新选择")
                         else {
-                            // 433 stays closed: neither a saved pair nor hello supplies this lease.
-                            val lease = onlineLease()
+                            val checking = currentCoroutineContext()[Job]
+                            val lease = owner?.takeIf { onlineLease() === it }?.select(selected) { checking?.isActive == true }
                             val ledger = AlbpInbox.shared(app)
                             suspend fun fresh() = read().targets.getOrNull(index) == selected &&
-                                onlineLease() === lease && lease?.online() == true
-                            var offer: Offer? = null
-                            val result = if (choice != null) {
-                                commit(ledger, selected, lease, choice.offer, choice.approve, ::fresh)
-                            } else {
-                                val status = verify(ledger, selected, lease?.takeIf { it.online() },
-                                    park = true, onOffer = { offer = it }, fresh = ::fresh)
-                                status
-                            }
+                                onlineLease() === owner && lease?.online() == true
+                            check(choice == null)
+                            val result = verify(ledger, selected, lease, park = true, fresh = ::fresh)
+                            currentCoroutineContext().ensureActive()
                             val latest = read()
                             val updated = latest.targets.getOrNull(index)
-                            if (choice == null && selected.row.run?.phase == LocalPhase.CREATED &&
+                            if (lease != null && !lease.online()) show(latest, UNKNOWN)
+                            else if (selected.row.run?.phase == LocalPhase.CREATED &&
                                 updated == selected.copy(row = selected.row.copy(
                                     run = selected.row.run.copy(phase = LocalPhase.WAITING_WORKSPACE))) &&
-                                onlineLease() === lease) show(latest, "等待工作区 · 已停止续写，请重新核对")
-                            else if (updated == selected && onlineLease() === lease)
-                                show(latest, "第 ${index + 1} 条 · $result", offer, index)
+                                onlineLease() === owner) show(latest, "等待工作区 · 已停止续写，请重新核对")
+                            else if (updated == selected && onlineLease() === owner)
+                                show(latest, "第 ${index + 1} 条 · $result")
                             else show(latest, "记录有变，结果未知，仅核对，不重发")
                         }
                     }
@@ -176,8 +174,12 @@ internal object LocalReview {
     sealed interface VerifiedWait {
         val target: Target
         val until: Long
+        fun current(): Boolean
     }
-    private class CheckedWait(override val target: Target, override val until: Long) : VerifiedWait
+    private class CheckedWait(override val target: Target, override val until: Long,
+                              private val guard: () -> Boolean) : VerifiedWait {
+        override fun current() = guard() && System.currentTimeMillis() < until
+    }
 
     class Offer internal constructor(val target: Target, val lease: AlbpClient.ReviewLease,
                                      val record: JsonObject, val context: JsonObject, val until: Long) {
@@ -228,9 +230,11 @@ internal object LocalReview {
         } else if (row.kind != "OP" || row.state != "UNKNOWN") return "请依据原生操作记录核对，未发送"
         fun expired() = (row.expires ?: Long.MAX_VALUE) <= System.currentTimeMillis()
         if (expired()) return "本机通知已过期，未发送"
+        val selection = lease as? OnlineReview.Selection
+        if (selection != null && !selection.matches(target)) return UNKNOWN
         if (lease == null || !route.accepts(lease) || (lease is AlbpClient.ReviewLease && !lease.online())) return "缺少匹配的双向认证租约，未发送"
         suspend fun validNow(): Boolean {
-            if (!fresh()) return false
+            if (!fresh() || selection?.online() == false) return false
             currentCoroutineContext().ensureActive()
             return row in ledger.review().first && route.accepts(lease) && !expired() &&
                 (lease !is AlbpClient.ReviewLease || lease.online())
@@ -239,6 +243,7 @@ internal object LocalReview {
         if (!request) {
             val op = ledger.operations(run).singleOrNull { it.id == row.key && it.receipt == row.receipt &&
                 it.phase == AlbpInbox.Phase.UNKNOWN && it.request == row.request } ?: return UNKNOWN
+            if (!validNow()) return UNKNOWN
             val first = AlbpClient.inspect(lease, op) ?: return UNKNOWN
             if (!validNow()) return UNKNOWN
             if (first.phase == AlbpInbox.Phase.FAILED) return "对端已核实 · 操作失败"
@@ -248,6 +253,7 @@ internal object LocalReview {
             return "对端已核实 · 操作回执匹配"
         }
         suspend fun read(method: String, key: String, id: String): JsonObject? {
+            if (!validNow()) return null
             val reply = AlbpClient.exchange(lease, method, buildJsonObject { put(key, id) }) as? AlbpClient.Outcome.Reply
                 ?: return null
             return if (reply.body["ok"] == JsonPrimitive(true) && validNow()) reply.body.obj("result") else null
@@ -268,12 +274,17 @@ internal object LocalReview {
             JsonPrimitive(id) !in detail.getValue("request_ids").jsonArray) return UNKNOWN
         // A phase change invalidates the target and any old offer. A fresh click is
         // required for a decision. Neither approval nor a later status clears the latch.
-        if (park && run.phase == LocalPhase.CREATED && lease is AlbpClient.ReviewLease &&
+        if (park && run.phase == LocalPhase.CREATED && (selection != null || lease is AlbpClient.ReviewLease) &&
             state in setOf("PENDING", "PROVISIONING") && row.state == "PENDING" &&
             detail.getValue("request_ids").jsonArray.count { it == JsonPrimitive(id) } == 1 &&
             (state != "PENDING" || ("decision_id" !in record && "grant_id" !in record)) &&
-            lease.permits(run, record) && validNow() && !elapsed()) {
-            if (!ledger.parkWorkspace(CheckedWait(target, record.number("expires_at")))) return UNKNOWN
+            (selection != null || (lease is AlbpClient.ReviewLease && lease.permits(run, record))) &&
+            validNow() && !elapsed()) {
+            val job = currentCoroutineContext()[Job]
+            fun parkNow(): Boolean = ledger.parkWorkspace(CheckedWait(target, record.number("expires_at")) {
+                job?.isActive != false && (selection?.instant() ?: (lease as AlbpClient.ReviewLease).online())
+            })
+            if (!(selection?.withPair(::parkNow) ?: parkNow())) return UNKNOWN
             return "对端已核实 · 等待工作区，请重新核对后操作"
         }
         if (onOffer != null && lease is AlbpClient.ReviewLease && state == "PENDING" &&

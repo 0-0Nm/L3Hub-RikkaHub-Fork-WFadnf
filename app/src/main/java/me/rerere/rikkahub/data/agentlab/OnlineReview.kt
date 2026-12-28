@@ -1,0 +1,204 @@
+package me.rerere.rikkahub.data.agentlab
+
+import android.content.Context
+import android.os.SystemClock
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.serialization.json.*
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
+
+// Single main-process slot. Only a settings gesture can allocate an attempt.
+internal object ReadOwner {
+    class View(val active: Boolean, val label: String)
+    private val mutable = MutableStateFlow(View(false, "仅手动开启 · 离开设置后保持，每约 10 秒核对活性，不自动重连"))
+    val state = mutable.asStateFlow()
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    @Volatile private var slot: Attempt? = null
+    fun current() = slot?.current()
+
+    @Synchronized fun toggle(context: Context, displayed: View) {
+        if (displayed !== mutable.value) return
+        slot?.let { it.stop(); return }
+        val attempt = Attempt()
+        slot = attempt
+        mutable.value = View(true, "正在验证双方身份，可点按断开")
+        scope.launch {
+            val binding = launch {
+                try { AlbpProbe.hold(context.applicationContext, attempt) }
+                catch (e: CancellationException) { throw e }
+                catch (_: Exception) { /* closed below */ }
+                finally { attempt.stop() }
+            }
+            try {
+                while (attempt.open()) { delay(250); attempt.watch() }
+            } finally {
+                // Authority was already retired. Give the worker a short chance to send close;
+                // a stuck synchronous transaction must not keep either binding alive.
+                withTimeoutOrNull(750L) { binding.join() }
+                binding.cancelAndJoin()
+                finish(attempt)
+            }
+        }
+    }
+    @Synchronized private fun finish(a: Attempt) {
+        if (slot !== a) return
+        slot = null
+        mutable.value = View(false, "未连接 · 请确认配对及双方支持 E2.1；点按重新验证，不自动重连")
+    }
+    @Synchronized private fun publish(a: Attempt) {
+        if (a.open()) mutable.value = View(true, "只读在线 · 约 10 秒检查活性，失联即关闭，不审批或执行")
+    }
+    class Attempt {
+        private val started = SystemClock.elapsedRealtime()
+        private val stopped = AtomicBoolean()
+        @Volatile private var reader: OnlineReview? = null
+        fun open() = !stopped.get() && slot === this
+        fun stop() { stopped.set(true) }
+        fun current() = reader?.takeIf { open() && it.instant() }
+        fun watch() {
+            val live = reader
+            if (live == null) {
+                if (SystemClock.elapsedRealtime() - started >= 75000L) stop()
+            } else if (!live.instant()) stop()
+        }
+        fun serve(session: OnlineReview) {
+            check(open() && session.health() && open() && SystemClock.elapsedRealtime() - started < 75000L)
+            reader = session
+            publish(this)
+            var next = SystemClock.elapsedRealtime() + 10000L
+            while (open()) {
+                Thread.sleep(250)
+                if (!open() || !session.instant()) break
+                if (SystemClock.elapsedRealtime() >= next) {
+                    if (!session.health()) break
+                    next = SystemClock.elapsedRealtime() + 10000L
+                }
+            }
+        }
+    }
+}
+
+// Serialized reads only. No raw peer, approvals, tickets, recovery or event delivery.
+internal class OnlineReview(
+    transcript: String, private val connection: String, private val methods: Set<String>,
+    private val clock: () -> Long, private val alive: () -> Boolean, private val attest: () -> Unit,
+    private val pulse: (Long) -> Unit, private val send: (ByteArray) -> ByteArray?,
+    private val pin: (PairRoute, String, () -> Boolean) -> Boolean = { _, _, _ -> false },
+) {
+    private val parts = transcript.lines()
+    private val digest = PairProof.digest(transcript)
+    private val route = PairRoute(Peer(parts[4], parts[2].toLong()), parts[3], parts[1])
+    private val closed = AtomicBoolean()
+    @Volatile private var evidence = clock()
+    @Volatile private var ready = false
+    private fun validNow(): Boolean {
+        if (closed.get()) return false
+        if (!alive() || clock() - evidence !in 0L until 30000L) closed.set(true)
+        return !closed.get()
+    }
+    fun instant() = ready && validNow()
+    private inline fun guarded(block: () -> Unit): Boolean = try {
+        check(validNow()); attest(); check(validNow())
+        block()
+        check(validNow()); true
+    } catch (_: Exception) { closed.set(true); false }
+
+    private fun rpc(method: String, params: JsonObject): JsonObject {
+        check(method in methods)
+        val q = buildJsonObject {
+            put("protocol_version", "ALBP/1"); put("profile", AlbpSchema.PROFILE)
+            put("rpc_id", UUID.randomUUID().toString()); put("source", "STUDIO")
+            put("source_instance_id", route.studio); put("target_instance_id", route.peer.instance)
+            put("pairing_id", route.pairing); put("pairing_generation", route.peer.generation)
+            put("connection_id", connection); put("method", method); put("params", params)
+        }
+        val bytes = AlbpWire.encodeRequest(q)
+        check(validNow())
+        val sent = clock()
+        val r = AlbpWire.response(q, checkNotNull(send(bytes)))
+        check(r["ok"] == JsonPrimitive(true) && validNow())
+        attest()
+        check(clock() - sent in 0L until 5000L && validNow())
+        return r
+    }
+
+    @Synchronized fun health(): Boolean = guarded {
+        val sent = clock()
+        val response = if ("bridge.health_page" in methods)
+            rpc("bridge.health_page", buildJsonObject { put("limit", 32) })
+        else rpc("bridge.health", buildJsonObject {})
+        // Only the first page is needed for liveness; never infer completeness or advance ACK.
+        check(response.obj("result").text("state") == "READY" && validNow())
+        pulse(sent)
+        check(validNow() && clock() - sent in 0L until 5000L)
+        evidence = sent
+        ready = true
+    }
+
+    fun select(target: LocalReview.Target, checking: () -> Boolean): Selection? {
+        val run = target.row.run ?: return null
+        if (!instant() || target.route != route || run.scope != target.live || run.scope.owner.peer != route.peer ||
+            run.scope.pairingDigest != digest || target.row.stale || target.row.stopped) return null
+        val row = target.row
+        if (run.phase !in setOf(LocalPhase.CREATED, LocalPhase.INTERRUPTED, LocalPhase.WAITING_WORKSPACE)) return null
+        when (row.kind) {
+            "WORKSPACE_REQUESTED" -> if (row.target != route.studio || row.pairing != route.pairing || row.request == null ||
+                row.state !in setOf("PENDING", "FAILED", "UNKNOWN")) return null
+            "OP" -> if (row.state != "UNKNOWN") return null
+            else -> return null
+        }
+        return Selection(target, checking).takeIf { it.instant() }
+    }
+
+    inner class Selection internal constructor(private val target: LocalReview.Target, private val checking: () -> Boolean) : AlbpClient.VerifiedLease {
+        override val profile = AlbpSchema.PROFILE
+        override val studio = route.studio
+        override val lab = route.peer.instance
+        override val pairing = route.pairing
+        override val generation = route.peer.generation
+        override fun authorizedBridge(method: String, params: JsonObject, operation: String?) = null
+        private val row = target.row
+        private var next = when (row.kind) {
+            "WORKSPACE_REQUESTED" -> "request.status" to row.request
+            "OP" -> if (row.receipt == null) "operation.status" to row.key else "receipt.get" to row.receipt
+            else -> null
+        }
+        fun matches(other: LocalReview.Target) = other == target && target.route == route &&
+            target.live?.pairingDigest == digest && target.live == row.run?.scope && !row.stale && !row.stopped
+        fun instant() = checking() && this@OnlineReview.instant() && (row.expires ?: Long.MAX_VALUE) > System.currentTimeMillis()
+        fun online() = synchronized(this@OnlineReview) { instant() && guarded {} && instant() }
+        fun withPair(write: () -> Boolean): Boolean {
+            if (!online()) return false
+            return pin(route, digest) { instant() && write() }
+        }
+        fun read(method: String, params: JsonObject): AlbpClient.Outcome = synchronized(this@OnlineReview) {
+            val denied = AlbpClient.Outcome.Rejected("SCOPE_DENIED")
+            val key = when (method) {
+                "request.status" -> "request_id"
+                "operation.status" -> "operation_id"
+                "context.status" -> "context_id"
+                "receipt.get" -> "receipt_id"
+                else -> return@synchronized denied
+            }
+            val expected = next ?: return@synchronized denied
+            val id = expected.second ?: return@synchronized denied
+            if (method != expected.first || method !in methods || params != buildJsonObject { put(key, id) } ||
+                !matches(target) || !instant()) return@synchronized denied
+            next = null
+            var outcome: AlbpClient.Outcome = AlbpClient.Outcome.Unknown
+            val ok = guarded {
+                if (!instant()) return@guarded
+                val response = rpc(method, params)
+                val body = response.obj("result")
+                if (method == "request.status" && body["request_id"] == JsonPrimitive(id))
+                    next = "context.status" to body.obj("requester").text("context_id")
+                if (method == "operation.status" && body.text("state") == "COMMITTED" && "error_code" !in body)
+                    next = "receipt.get" to body.text("receipt_id")
+                outcome = AlbpClient.Outcome.Reply(response)
+            }
+            if (ok && instant()) outcome else AlbpClient.Outcome.Unknown
+        }
+    }
+}

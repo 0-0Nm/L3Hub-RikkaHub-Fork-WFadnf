@@ -19,11 +19,18 @@ internal object E2Gate {
         var online = false
         override fun binderDied() { drop(this) }
     }
+    private val notifications = Executors.newSingleThreadExecutor()
     private var entry: Entry? = null
     private var next = 0L
-    @Synchronized private fun drop(e: Entry) {
+    @Synchronized private fun drop(e: Entry, notifyOwner: Boolean = true) {
         if (entry !== e) return
         entry = null
+        // Private, one-way invalidation to this exact owner's token. Never wait in a Binder callback.
+        if (notifyOwner) notifications.execute {
+            val data = Parcel.obtain()
+            try { runCatching { e.owner.transact(IBinder.FIRST_CALL_TRANSACTION, data, null, IBinder.FLAG_ONEWAY) } }
+            finally { data.recycle() }
+        }
         runCatching { e.owner.unlinkToDeath(e, 0) }
         runCatching { e.peer.unlinkToDeath(e, 0) }
     }
@@ -49,7 +56,7 @@ internal object E2Gate {
         }
         val e = checkNotNull(entry)
         valid(e.owner === owner && e.peer === peer, "AUTH_CHANGED")
-        if (phase == "drop") { drop(e); return empty }
+        if (phase == "drop") { drop(e, notifyOwner = false); return empty }
         val s = e.session
         s.checkLive()
         val response = when (phase) {
@@ -67,6 +74,10 @@ internal object E2Gate {
                 s.confirmed(data); e.online = true; empty
             }
             "check" -> { check(e.online); empty }
+            "heartbeat" -> {
+                check(e.online && data["ids"] == s.ids)
+                s.heartbeat(data.number("sent")); empty
+            }
             else -> throw AlbpFault("INVALID_ARGUMENT")
         }
         s.checkLive()
@@ -127,18 +138,27 @@ class E2GateService : Service() {
     override fun onDestroy() { E2Gate.clear(); super.onDestroy() }
 }
 
-internal class E2Probe(private val app: Context) : ServiceConnection {
+internal class E2Probe(private val app: Context, val hold: ReadOwner.Attempt? = null) : ServiceConnection {
     private companion object { val timer = Executors.newSingleThreadScheduledExecutor() }
     private val ready = CompletableDeferred<Boolean>()
-    private val owner = Binder()
+    private val owner = object : Binder() {
+        override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
+            if (code != IBinder.FIRST_CALL_TRANSACTION || flags and IBinder.FLAG_ONEWAY == 0 ||
+                Binder.getCallingUid() != android.os.Process.myUid() || data.dataAvail() != 0) return false
+            disconnect()
+            return true
+        }
+    }
     private val active = AtomicBoolean(true)
     @Volatile private var gate: IE2Gate? = null
-    var lost: () -> Unit = {}
+    @Volatile var lost: () -> Unit = {}
     var summary: String? = null
         private set
     suspend fun bind(): Boolean = app.bindService(Intent(app, E2GateService::class.java), this, Context.BIND_AUTO_CREATE) &&
         withTimeoutOrNull(5000L) { ready.await() } == true
+    private val death = IBinder.DeathRecipient { disconnect() }
     fun unbind() {
+        runCatching { gate?.asBinder()?.unlinkToDeath(death, 0) }
         active.set(false)
         runCatching { app.unbindService(this) }
     }
@@ -149,13 +169,14 @@ internal class E2Probe(private val app: Context) : ServiceConnection {
     override fun onServiceConnected(name: ComponentName, service: IBinder) {
         if (!active.get() || gate != null || name != ComponentName(app, E2GateService::class.java)) return disconnect()
         gate = IE2Gate.Stub.asInterface(service)
+        try { service.linkToDeath(death, 0) } catch (_: Exception) { return disconnect() }
         ready.complete(true)
     }
     fun run(peer: IBinder, online: OnlineCheck, send: (ByteArray) -> ByteArray?, timeout: () -> Unit) {
         val control = checkNotNull(gate)
         val t = FirstPair(app, null).activeTranscript()
         val s = E2(t, E2.fresh(), SystemClock::elapsedRealtime, System::currentTimeMillis) {
-            active.get() && control.asBinder().isBinderAlive && online.live() &&
+            hold?.open() != false && active.get() && control.asBinder().isBinderAlive && online.live() &&
                 FirstPair(app, null).activeTranscript() == t && active.get() && online.live()
         }
         fun bounded(teardown: Boolean = false, block: () -> ByteArray?): ByteArray? {
@@ -166,6 +187,7 @@ internal class E2Probe(private val app: Context) : ServiceConnection {
             val alarm = timer.schedule({ if (pending.compareAndSet(true, false)) { active.set(false); timeout() } },
                 budget, TimeUnit.MILLISECONDS)
             try {
+                check(teardown || (active.get() && hold?.open() != false))
                 val result = block()
                 check(pending.compareAndSet(true, false) && SystemClock.elapsedRealtime() - start < budget)
                 return result
@@ -177,17 +199,36 @@ internal class E2Probe(private val app: Context) : ServiceConnection {
             s.checkLive()
             return AlbpJson.read(checkNotNull(bytes))
         }
+        val died = IBinder.DeathRecipient { disconnect() }
+        peer.linkToDeath(died, 0)
         try {
             summary = s.discover(::local, { bytes -> bounded { send(bytes) } }) { delay ->
                 val end = SystemClock.elapsedRealtime() + delay
                 while (true) {
-                    check(active.get() && peer.isBinderAlive && control.asBinder().isBinderAlive)
+                    check(hold?.open() != false && active.get() && peer.isBinderAlive && control.asBinder().isBinderAlive)
                     val left = end - SystemClock.elapsedRealtime()
                     if (left <= 0L) break
                     Thread.sleep(minOf(left, 250L))
                 }
             }
+            hold?.let { attempt ->
+                val reader = OnlineReview(t, s.ids.text("connection_id"), s.methods, SystemClock::elapsedRealtime,
+                    alive = { active.get() && peer.isBinderAlive && control.asBinder().isBinderAlive && attempt.open() },
+                    attest = { local("check", buildJsonObject {}) },
+                    pulse = { sent ->
+                        local("heartbeat", buildJsonObject { put("ids", s.ids); put("sent", sent) })
+                        s.heartbeat(sent)
+                    }, send = { bytes -> bounded { send(bytes) } },
+                    pin = { route, digest, write ->
+                        FirstPair(app, null, pairedOnly = true).withTaskPair { _, hash, current ->
+                            route == current && hash == digest && write()
+                        }
+                    })
+                attempt.serve(reader)
+            }
         } finally {
+            hold?.stop()
+            runCatching { peer.unlinkToDeath(died, 0) }
             active.set(false)
             runCatching { bounded(teardown = true) { control.step(owner, peer, "drop", AlbpJson.write(s.ids)) } }
             runCatching {

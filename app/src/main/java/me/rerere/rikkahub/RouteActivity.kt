@@ -274,7 +274,9 @@ class RouteActivity : ComponentActivity() {
                     val appScope = koinInject<AppScope>()
                     val chats = koinInject<me.rerere.rikkahub.data.repository.ConversationRepository>()
                     LaunchedEffect(Unit) {
-                        me.rerere.rikkahub.data.agentlab.LocalReview.start(applicationContext, appScope, settingsStore, chats)
+                        me.rerere.rikkahub.data.agentlab.LocalReview.start(applicationContext, appScope, settingsStore, chats) {
+                            me.rerere.rikkahub.data.agentlab.ReadOwner.current()
+                        }
                     }
                 }
                 val awaitingSettings = settings.init && !locked && appLockState.leftAt != 0L

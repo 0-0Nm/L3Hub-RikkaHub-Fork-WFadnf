@@ -60,7 +60,24 @@ internal class E2(val t: String, val k: JsonObject, private val elapsed: () -> L
         ids.text("connection_id"), ids.text("verification_id"), f).joinToString("\n")
     private var forward: JsonObject? = null
     private var receipt: JsonObject? = null
-    private var acceptedAt: Long? = null
+    @Volatile private var acceptedAt: Long? = null
+    var methods: Set<String> = emptySet()
+        private set
+
+    fun capabilities(body: JsonObject): String {
+        val label = OnlineCheck.summarize(body)
+        methods = body.getValue("methods").jsonArray.map { it.jsonPrimitive.content }.toSet()
+        return label
+    }
+
+    // Evidence time is the start of the correlated RPC, never the time a queued reply is applied.
+    fun heartbeat(sent: Long) {
+        checkLive()
+        val old = checkNotNull(acceptedAt)
+        val now = elapsed()
+        check(sent in old..now && now - old < 30000L && now - sent < 5000L)
+        acceptedAt = sent
+    }
     init {
         valid(p.size == 9 && p[0] == "ALBP/1" && p[3] != p[4])
         validateIds(ids)
@@ -194,7 +211,7 @@ internal class E2(val t: String, val k: JsonObject, private val elapsed: () -> L
     }
 }
 
-// One-shot only. Lost replies may be retried on the same healthy binding, never after timeout.
+// Shared handshake; the caller decides whether to retain the live binding. Lost replies may be retried on the same healthy binding, never after timeout.
 internal fun E2.discover(local: (String, JsonObject) -> JsonObject, send: (ByteArray) -> ByteArray?,
                          pause: (Long) -> Unit): String {
     fun rpc(method: String, params: JsonObject): JsonObject? {
@@ -222,7 +239,19 @@ internal fun E2.discover(local: (String, JsonObject) -> JsonObject, send: (ByteA
         local("online", ack)
         val empty = buildJsonObject {}
         local("check", empty)
-        val snapshot = OnlineCheck.summarize(checkNotNull(rpc(E2.CAPS, empty)))
+        // Lab activates asynchronously after confirm. Retry only explicit not-ready on this K.
+        var retries = 0
+        var caps: JsonObject? = null
+        while (caps == null) {
+            try {
+                caps = checkNotNull(rpc(E2.CAPS, empty))
+            } catch (e: AlbpFault) {
+                if (e.code != "TEMPORARILY_UNAVAILABLE" || retries >= 4) throw e
+                pause(250L shl retries++)
+                local("check", empty)
+            }
+        }
+        val snapshot = capabilities(checkNotNull(caps))
         local("check", empty)
         checkLive()
         return snapshot

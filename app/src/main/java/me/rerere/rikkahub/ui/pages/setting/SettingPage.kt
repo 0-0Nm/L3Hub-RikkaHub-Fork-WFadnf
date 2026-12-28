@@ -53,6 +53,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import me.rerere.rikkahub.data.agentlab.LocalReview
+import me.rerere.rikkahub.data.agentlab.ReadOwner
 import me.rerere.rikkahub.data.agentlab.AlbpProbe
 import me.rerere.rikkahub.data.agentlab.FirstPair
 import me.rerere.hugeicons.HugeIcons
@@ -127,6 +128,7 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
     val probeContext = LocalContext.current.applicationContext
+    val connection by ReadOwner.state.collectAsStateWithLifecycle()
     val review by LocalReview.state.collectAsStateWithLifecycle()
     var reviewing by remember { mutableStateOf(false) }
     val inspection = androidx.compose.ui.platform.LocalInspectionMode.current
@@ -138,23 +140,9 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
                 Column(Modifier.heightIn(max = 380.dp).verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(review.summary)
-                    Text("逐条核对。无双向认证租约不发送。仅核实本人申请后可明确决定；批准不代表就绪。未知只查回执，不重发。")
+                    Text("逐条核对。无双向认证租约不发送。本人申请核实后可能转为本机等待，不审批、不恢复执行。未知只查回执，不重发。")
                     review.result?.let { Text(it) }
                     val displayed = review
-                    if (displayed.details != null && !inspection) {
-                        val visible by androidx.compose.runtime.produceState(false, displayed) {
-                            while (LocalReview.visible(displayed)) {
-                                value = true
-                                kotlinx.coroutines.delay(250L)
-                            }
-                            value = false
-                        }
-                        if (visible && LocalReview.visible(displayed)) {
-                            Text(displayed.details)
-                            TextButton(onClick = { LocalReview.choose(displayed, true) }) { Text("确认按上述限制批准") }
-                            TextButton(onClick = { LocalReview.choose(displayed, false) }) { Text("明确拒绝此申请") }
-                        }
-                    }
                     displayed.lines.forEachIndexed { index, line ->
                         Text("${index + 1}. 本机 · $line")
                         TextButton(onClick = { if (!inspection) LocalReview.checkPeer(displayed, index) }) {
@@ -492,7 +480,7 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
                             }
                         },
                         leadingContent = { CardGroupIcon(HugeIcons.Link01, containerColor = containerColor, contentColor = contentColor) },
-                        headlineContent = { Text("AgentLab · 恢复待办与工作区审批") },
+                        headlineContent = { Text("AgentLab · 本机待办与只读核对") },
                         supportingContent = { Text(review.summary) },
                     )
                     item(
@@ -518,6 +506,15 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
                         leadingContent = { CardGroupIcon(HugeIcons.Link01, containerColor = containerColor, contentColor = contentColor) },
                         headlineContent = { Text("AgentLab · 只读能力检查") },
                         supportingContent = { Text(capabilityLabel) },
+                    )
+                    item(
+                        onClick = {
+                            if (!inspection && (connection.active || (!checkingLab && !pairing && prompt == null)))
+                                ReadOwner.toggle(probeContext, connection)
+                        },
+                        leadingContent = { CardGroupIcon(HugeIcons.Link01, containerColor = containerColor, contentColor = contentColor) },
+                        headlineContent = { Text(if (connection.active) "AgentLab · 断开只读连接" else "AgentLab · 开启只读连接") },
+                        supportingContent = { Text(connection.label) },
                     )
                     item(
                         onClick = { relayOptions = true },
