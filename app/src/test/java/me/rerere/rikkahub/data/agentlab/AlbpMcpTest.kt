@@ -9,14 +9,14 @@ import java.util.UUID
 class AlbpMcpTest {
     private val peer = Peer("lab", 1)
     private val owner = Owner(UUID.randomUUID(), UUID.randomUUID(), peer)
-    private val run = StudioRun(StudioScope(owner, emptyList(), "p", "s"), Attempt("t", "r"), 1, 1, LocalPhase.CREATED)
+    private val run = StudioRun(StudioScope(owner, listOf(UUID.randomUUID()), "p", "s"), Attempt("t", "r"), 1, 1, LocalPhase.CREATED)
     private val route = PairRoute(peer, "studio", "pair")
     private fun json(s: String) = AlbpJson.read(s.toByteArray())
     private val ctx = json("""{"context_id":"c","context_generation":1}""")
     private val files = AlbpMcp.Action.Files("p", "g", 2)
     private val edit = AlbpMcp.Action.Edit(UUID.randomUUID(), "p", "g", 2, "a", 1, "旧", "新")
 
-    private inner class Fake : AlbpMcp.Lease, AlbpMcp.Journal, IAlbpBridge {
+    private inner class Fake(private val subject: StudioRun = run) : AlbpMcp.Lease, AlbpMcp.Journal, IAlbpBridge {
         override val profile = "1-draft2"
         override val studio = "studio"
         override val lab = "lab"
@@ -39,6 +39,7 @@ class AlbpMcpTest {
         var fault = ""
         var taken: AlbpInbox.Operation? = null
         val bindings = mutableListOf<JsonObject>()
+        val bodies = mutableListOf<ByteArray>()
         val messages = mutableListOf<JsonObject>()
         override fun asBinder(): android.os.IBinder = error("no Binder")
         override fun authorizedBridge(method: String, params: JsonObject, operation: String?) = this
@@ -55,7 +56,7 @@ class AlbpMcpTest {
             assertFalse("operation_id" in q)
             val value = when (q.text("method")) {
                 "bridge.capabilities" -> """{"methods":["call.issue","context.status","grant.status"],"tools":${JsonArray(advertised.map { JsonPrimitive(it) })},"capabilities":["source.read","source.edit","source.create"],"event_types":[],"mcp_port":51823,"mcp_path":"$path"}"""
-                "context.status" -> """{"ctx":$ctx,"identity":{"assistant_id":"${owner.agent}","conversation_id":"${owner.conversation}","task_id":"t","run_id":"r","principal_type":"CONTROLLER","task_generation":1,"policy_generation":1},"state":"BOUND","grant_ids":["g"],"request_ids":["a"]}"""
+                "context.status" -> """{"ctx":$ctx,"identity":${initialIdentity(subject)},"state":"BOUND","grant_ids":["g"],"request_ids":["a"]}"""
                 "grant.status" -> """{"grant_id":"g","grant_generation":$gen,"request_id":"a","decision_id":"b","resource_type":"PROJECT","resource_id":"p","allowed_operations":$allowed,"state":"$state","valid_until":9007199254740991,"allow_rebind":false,"binding":$ctx}"""
                 "call.issue" -> {
                     bindings.add(q.obj("params"))
@@ -70,7 +71,7 @@ class AlbpMcpTest {
             }
             return """{"protocol_version":"ALBP/1","profile":"1-draft2","rpc_id":"${q.text("rpc_id")}","ok":true,"result":$value}""".toByteArray()
         }
-        val client = AlbpMcp.fixture(run, route, this, this, AlbpMcp.Post { request, fresh ->
+        val client = AlbpMcp.fixture(subject, route, this, this, AlbpMcp.Post { request, fresh ->
             assertTrue(fresh()); assertEquals("http://127.0.0.1:51823/albp/v1/mcp", request.url.toString())
             assertEquals("POST", request.method)
             assertTrue(request.header("Authorization") == null)
@@ -80,6 +81,7 @@ class AlbpMcpTest {
             body.writeTo(buffer)
             assertThrows(AlbpFault::class.java) { body.writeTo(buffer) }
             val bytes = buffer.readByteArray()
+            bodies.add(bytes)
             val msg = AlbpJson.mcp(bytes)
             messages.add(msg)
             val binding = bindings.last()
@@ -127,10 +129,12 @@ class AlbpMcpTest {
     }
 
     @Test fun recoveryCandidateCannotIssueTickets() {
-        for (phase in listOf(LocalPhase.RECOVERING, LocalPhase.CHECKING, LocalPhase.BLOCKED)) {
+        for (phase in LocalPhase.values().filterNot { it == LocalPhase.CREATED }) {
             val f = Fake()
             val candidate = AlbpMcp.fixture(run.copy(phase = phase), route, f, f,
                 AlbpMcp.Post { _, _ -> error("candidate HTTP") })
+            assertTrue(candidate.directory(ctx).isEmpty())
+            assertEquals(AlbpMcp.Status.DENIED, candidate.execute(ctx, AlbpMcp.Action.Request(UUID.randomUUID(), "申请", 1000)).status)
             assertEquals(AlbpMcp.Status.DENIED, candidate.execute(ctx, files).status)
             assertEquals(AlbpMcp.Status.DENIED, candidate.execute(ctx, edit).status)
             assertTrue(f.bindings.isEmpty() && f.messages.isEmpty())
@@ -161,7 +165,29 @@ class AlbpMcpTest {
         assertEquals(AlbpMcp.Status.ACCEPTED, own.client.execute(ctx, AlbpMcp.Action.Request(UUID.randomUUID(), "申请", 1000)).status)
         assertFalse("grant_id" in own.bindings.last())
         val args = own.messages.last().obj("params").obj("arguments")
-        assertEquals(ctx, args["beneficiary"]); assertEquals("req", args.text("request_id"))
+        assertEquals(setOf("request_id", "intent"), args.keys)
+        assertEquals("req", args.text("request_id"))
+        assertEquals("op", own.bindings.last().text("business_operation_id"))
+        val id = own.messages.last().text("id")
+        val intent = """{"workspace_type":"TEXT","reason":"申请","duration_ms":1000,"allow_rebind":false,"requested_operations":["lab_list"],"requested_capabilities":["source.read"]}"""
+        val expected = """{"jsonrpc":"2.0","method":"tools/call","id":"$id","params":{"name":"workspace_request","arguments":{"request_id":"req","intent":$intent}}}"""
+        assertArrayEquals(expected.encodeToByteArray(), own.bodies.last())
+        assertEquals(PairProof.digest(expected), own.bindings.last().text("body_sha256"))
+    }
+
+    @Test fun controllerKeepsOwnStatusButCannotActAsWorker() {
+        val controller = run.copy(scope = run.scope.copy(ancestors = emptyList()))
+        val f = Fake(controller)
+        assertEquals(AlbpMcp.Status.DENIED, f.client.execute(ctx, AlbpMcp.Action.Request(UUID.randomUUID(), "申请", 1000)).status)
+        assertEquals(AlbpMcp.Status.DENIED, f.client.execute(ctx, edit).status)
+        assertTrue(f.bindings.isEmpty() && f.messages.isEmpty())
+        assertNull(f.taken)
+        assertEquals(setOf("workspace_request_status"), f.client.directory(ctx))
+        assertTrue(requestExplanation(controller.scope, null, "未连接").contains("不能代替"))
+        assertTrue(requestExplanation(run.scope, LocalPhase.REGISTERED, "在线").contains("不等于"))
+        for (phase in listOf(LocalPhase.READY_TO_RESUME, LocalPhase.RECOVERING, LocalPhase.CHECKING, LocalPhase.BLOCKED)) {
+            assertTrue(requestExplanation(run.scope, phase, "在线").contains("禁止申请"))
+        }
     }
 
     @Test fun noReplay() {

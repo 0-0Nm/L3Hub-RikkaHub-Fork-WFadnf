@@ -34,6 +34,30 @@ internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpe
             return shared(context).boundTask(conversation)
         }
 
+        // A single read-only snapshot. SQLiteOpenHelper.onOpen would mutate recovery state.
+        fun requestSnapshot(context: Context, scope: StudioScope): Pair<LocalPhase, String?>? {
+            val file = File(context.noBackupFilesDir, "albp-studio.db")
+            if (java.nio.file.Files.notExists(file.toPath())) return null
+            check(file.isFile && file.length() > 0)
+            val flags = SQLiteDatabase.OPEN_READONLY or SQLiteDatabase.NO_LOCALIZED_COLLATORS
+            return SQLiteDatabase.openDatabase(file.absolutePath, null, flags) { error("Ledger unreadable") }.use { db ->
+                check(db.isReadOnly)
+                db.rawQuery("""SELECT n.phase,c.connection,t.agent,t.source,t.gen,n.parent,n.root,n.binding,n.policy
+                    FROM tasks t JOIN native_tasks n USING(task)
+                    JOIN peers p ON p.source=t.source AND p.gen=t.gen
+                    LEFT JOIN context_proofs c ON c.run=t.active_run
+                    WHERE t.conversation=? AND t.stopped=0 LIMIT 2""",
+                    arrayOf(scope.owner.conversation.toString())).use { row ->
+                    if (!row.moveToFirst()) return null
+                    check(row.count == 1 && row.getString(2) == scope.owner.agent.toString() &&
+                        row.getString(3) == scope.owner.peer.instance && row.getLong(4) == scope.owner.peer.generation &&
+                        row.getString(5) == scope.parent?.toString() && row.getString(6) == scope.ancestors.getOrNull(1)?.toString() &&
+                        row.getString(7) == scope.pairingDigest && row.getString(8) == scope.policy)
+                    LocalPhase.valueOf(row.getString(0)) to row.getString(1)
+                }
+            }
+        }
+
         // onOpen fences the previous process. Never open a second helper for inspection.
         @Synchronized fun shared(context: Context): AlbpInbox =
             ledger ?: AlbpInbox(context.applicationContext).also { ledger = it }

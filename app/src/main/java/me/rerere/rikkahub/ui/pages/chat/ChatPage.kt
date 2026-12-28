@@ -582,6 +582,14 @@ private fun ChatPageContent(
         var busy by remember { mutableStateOf(false) }
         var result by remember { mutableStateOf("") }
         val id = conversation.id
+        var preview by remember { mutableStateOf("") }
+        var refresh by remember { mutableStateOf(0) }
+        LaunchedEffect(id, busy, refresh) {
+            preview = ""
+            if (!busy) preview = try { labService.studioRequestPreview(id) }
+            catch (e: kotlinx.coroutines.CancellationException) { throw e }
+            catch (_: Exception) { "身份、配对或连接未核实，请检查设置。" }
+        }
         fun action(block: suspend () -> String) {
             if (busy) return
             busy = true
@@ -596,7 +604,11 @@ private fun ChatPageContent(
         androidx.compose.material3.AlertDialog(
             onDismissRequest = { labDialog = false },
             title = { Text(if (conversation.parentConversationId == null) "Lab · 主会话" else "Lab · 子会话") },
-            text = { Column {
+            text = { Column(Modifier.verticalScroll(rememberScrollState())) {
+                Text("源码工作区申请 · 只读预检")
+                Text("首次申请资格未决，入口关闭。预检不发起申请、不签票、不启动模型。")
+                Text(preview.ifEmpty { "正在核对本机状态…" })
+                TextButton(enabled = !busy, onClick = { refresh++ }) { Text("刷新预检快照") }
                 Text("会话 $id\n需先在设置中连接。仅发送身份和任务标识，不发送聊天内容。登记后暂停本会话生成，不授权、不自动运行。未决时只查原操作。")
                 Text(result)
                 TextButton(onClick = { action {

@@ -250,6 +250,9 @@ internal class AlbpMcp private constructor(
                         publish: (Set<String>) -> Unit): Response {
         AlbpSchema.ctx(ctx)
         val denied = Response(Status.DENIED)
+        // Only the WORKER profile has a new-source intent. No review impersonation.
+        val worker = run.scope.principalType == "WORKER"
+        if (!worker && action != null && action !is Action.RequestStatus) return denied
         var claim: AlbpInbox.Operation? = null
         fun connected() = run.phase == LocalPhase.CREATED && route.peer == run.scope.owner.peer &&
             route.accepts(lease) && lease.online(run, route, ctx) && journal.current(run, claim)
@@ -280,7 +283,7 @@ internal class AlbpMcp private constructor(
         val own = ownRequest()
         val target = local.target
         fun grantStatus(id: String) = lookup("grant.status", buildJsonObject { put("grant_id", id) })
-        val grant = if (own != null && target != null && context.text("state") == "BOUND" &&
+        val grant = if (worker && own != null && target != null && context.text("state") == "BOUND" &&
             JsonPrimitive("grant.status") in methods && JsonPrimitive(target.grant) in context.getValue("grant_ids").jsonArray) {
             grantStatus(target.grant).takeIf { row ->
                 row.number("grant_generation") == target.generation && row["binding"] == ctx &&
@@ -293,7 +296,7 @@ internal class AlbpMcp private constructor(
         fun capable(name: String) = name in local.capabilities && JsonPrimitive(name) in caps.getValue("capabilities").jsonArray
         val requestable = resources.filter { (name, cap) -> supported(name) && capable(cap) }.keys
         val candidates = buildSet<String> {
-            if (supported("workspace_request") && requestable.isNotEmpty()) add("workspace_request")
+            if (worker && supported("workspace_request") && requestable.isNotEmpty()) add("workspace_request")
             if (own != null && supported("workspace_request_status")) add("workspace_request_status")
             if (grant != null) {
                 val allowed = grant.getValue("allowed_operations").jsonArray
@@ -426,9 +429,14 @@ internal class AlbpMcp private constructor(
         val result = rpc(CALL, buildJsonObject {
             put("name", action.name)
             putJsonObject("arguments") {
-                args.forEach { (key, value) -> put(key, value) }
-                if (action is Action.RequestStatus) put("request_id", requireNotNull(own))
-                if (action is Action.Request) { put("request_id", requireNotNull(claim?.request)); put("beneficiary", ctx) }
+                when (action) {
+                    is Action.Request -> {
+                        put("request_id", requireNotNull(claim?.request))
+                        put("intent", args.obj("intent"))
+                    }
+                    is Action.RequestStatus -> put("request_id", requireNotNull(own))
+                    else -> args.forEach { (key, value) -> put(key, value) }
+                }
             }
         })
         valid(result.keys.all { it == "content" || it == "isError" })

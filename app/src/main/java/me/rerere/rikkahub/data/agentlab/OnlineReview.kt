@@ -99,6 +99,13 @@ internal class OnlineReview(
         return !closed.get()
     }
     fun instant() = ready && validNow()
+
+    // No health RPC or lease. A different registration connection is not evidence for this one.
+    fun requestLink(expected: PairRoute, hash: String, registeredOn: String?): String = when {
+        expected != route || hash != digest || !instant() -> "连接与当前配对不符或已失效"
+        registeredOn != null && registeredOn != connection -> "在线，但登记来自其他连接"
+        else -> "当前配对在线"
+    }
     private inline fun guarded(block: () -> Unit): Boolean = try {
         check(validNow()); attest(); check(validNow())
         block()
@@ -303,6 +310,22 @@ internal class OnlineReview(
             if (ok && instant()) outcome else AlbpClient.Outcome.Unknown
         }
     }
+}
+
+internal fun requestExplanation(scope: StudioScope, phase: LocalPhase?, link: String): String {
+    val role = if (scope.principalType == "WORKER") "WORKER 仅限本人新建源码工程"
+        else "CONTROLLER 可管理任务，不能代替 WORKER 新建源码工程"
+    val state = when (phase) {
+        null -> "未找到有效本机登记"
+        LocalPhase.REGISTERING -> "登记未决，只能核对原操作"
+        LocalPhase.REGISTERED -> "本机已登记，不等于获准申请"
+        LocalPhase.CREATED -> "本机已创建，不作为登记凭证"
+        LocalPhase.INTERRUPTED, LocalPhase.READY_TO_RESUME, LocalPhase.RECOVERING,
+        LocalPhase.CHECKING, LocalPhase.BLOCKED -> "中断或恢复候选，禁止申请"
+        LocalPhase.WAITING_WORKSPACE -> "等待工作区，不重复申请"
+        LocalPhase.PAUSED, LocalPhase.CANCELLED -> "任务已暂停或取消，禁止申请"
+    }
+    return "$role。$link。$state${phase?.let { "（$it）" }.orEmpty()}。"
 }
 
 internal fun initialIdentity(run: StudioRun) = buildJsonObject {

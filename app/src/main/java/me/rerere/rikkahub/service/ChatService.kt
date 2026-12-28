@@ -3397,6 +3397,24 @@ class ChatService(
 
     private val stoppingTasks = AlbpInbox.stopping
 
+    internal suspend fun studioRequestPreview(id: Uuid): String = withContext(Dispatchers.IO) {
+        val reader = me.rerere.rikkahub.data.agentlab.ReadOwner.current()
+        val pair = reader?.let {
+            FirstPair(context, null, pairedOnly = true).withTaskPair { _, hash, route -> route to hash }
+        }
+        withStudioScope(id) { scope, route ->
+            val snapshot = try { AlbpInbox.requestSnapshot(context, scope) }
+            catch (e: CancellationException) { throw e }
+            catch (_: Exception) { return@withStudioScope "${scope.principalType} · 本机登记不可读或与当前身份、策略不符。" }
+            val link = when {
+                reader == null || pair == null -> "未连接，请在设置中核对"
+                pair.first != route || me.rerere.rikkahub.data.agentlab.ReadOwner.current() !== reader -> "连接已变化"
+                else -> reader.requestLink(route, pair.second, snapshot?.second)
+            }
+            me.rerere.rikkahub.data.agentlab.requestExplanation(scope, snapshot?.first, link)
+        } ?: "会话身份、配对或任务状态未核实。"
+    }
+
     internal suspend fun registerStudioTask(id: Uuid): StudioRun? = withContext(Dispatchers.IO) {
         val epoch = stopEpoch.get()
         val job = currentCoroutineContext()[Job]
