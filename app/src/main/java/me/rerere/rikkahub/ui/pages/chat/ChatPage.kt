@@ -575,6 +575,48 @@ private fun ChatPageContent(
     val toaster = LocalToaster.current
     val context = LocalContext.current
     val workspaceRepository: WorkspaceRepository = koinInject()
+    val labService: me.rerere.rikkahub.service.ChatService = koinInject()
+    var labDialog by remember(conversation.id) { mutableStateOf(false) }
+    if (labDialog) androidx.compose.runtime.key(conversation.id) {
+        val labScope = rememberCoroutineScope()
+        var busy by remember { mutableStateOf(false) }
+        var result by remember { mutableStateOf("") }
+        val id = conversation.id
+        fun action(block: suspend () -> String) {
+            if (busy) return
+            busy = true
+            result = "正在核对…"
+            labScope.launch {
+                try { result = block() }
+                catch (e: kotlinx.coroutines.CancellationException) { throw e }
+                catch (_: Exception) { result = "未核实，请检查在线身份和任务状态。" }
+                finally { busy = false }
+            }
+        }
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { labDialog = false },
+            title = { Text(if (conversation.parentConversationId == null) "Lab · 主会话" else "Lab · 子会话") },
+            text = { Column {
+                Text("会话 $id\n需先在设置中连接。仅发送身份和任务标识，不发送聊天内容。登记后暂停本会话生成，不授权、不自动运行。未决时只查原操作。")
+                Text(result)
+                TextButton(onClick = { action {
+                    if (labService.registerStudioTask(id) != null) "登记已核实，未取得资源。"
+                    else "未确认或已有任务。请检查连接；已中断任务在设置中手动核对。"
+                } }) { Text("确认登记 / 查未决登记") }
+                TextButton(onClick = { action {
+                    if (labService.interruptStudioTask(id)) "已核实本机中断，恢复须在设置中另行确认。" else "未找到可中断的登记。"
+                } }) { Text("中断并核对本机状态") }
+            } },
+            confirmButton = { TextButton(onClick = { labDialog = false }) { Text("关闭") } },
+            dismissButton = { TextButton(onClick = {
+                scope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+                    try { labService.stopLabTask(id); labDialog = false }
+                    catch (e: kotlinx.coroutines.CancellationException) { throw e }
+                    catch (_: Exception) { result = "本机停止未核实，请重新检查。" }
+                }
+            }) { Text("停止本机 Lab 任务及下级") } },
+        )
+    }
     // currentMessages 是 getter，每次访问都新建一份列表；同一帧里有多处要用，算一次就够。
     // 它只依赖 messageNodes，按节点列表做键不会漏掉分支切换。
     val currentMessages = remember(conversation.messageNodes) { conversation.currentMessages }
@@ -1362,6 +1404,7 @@ private fun ChatPageContent(
                         onShowModelPicker = { openPane(ChatSidePane.ModelPicker) },
                         onSelectFolder = vm::updateFolder,
                         onCreateFolder = { showCreateFolderDialog = true },
+                        onLab = { labDialog = true },
                         onShowOverview = { switchReadingMode(true) },
                         onExport = {
                             if (!selectionState.selecting) {
@@ -2207,6 +2250,7 @@ private fun TopBar(
     onShowModelPicker: () -> Unit,
     onSelectFolder: (Uuid?) -> Unit,
     onCreateFolder: () -> Unit,
+    onLab: () -> Unit,
     onShowOverview: () -> Unit,
     onHandover: () -> Unit,
     onPreviousRelay: (() -> Unit)?,
@@ -2405,6 +2449,7 @@ private fun TopBar(
 
                     ChatPageMenu(
                         enabled = hasMessages,
+                        onLab = onLab,
                         onShowOverview = onShowOverview,
                         onHandover = onHandover,
                         onPreviousRelay = onPreviousRelay,
@@ -2765,6 +2810,7 @@ private fun EmptyChatHero(
 @Composable
 private fun ChatPageMenu(
     enabled: Boolean,
+    onLab: () -> Unit,
     onShowOverview: () -> Unit,
     onHandover: () -> Unit,
     onPreviousRelay: (() -> Unit)?,
@@ -2781,7 +2827,7 @@ private fun ChatPageMenu(
         onMenuVisibilityChanged(expanded)
     }
 
-    val itemCount = if (onPlanTransfer == null) 2 else 4 + listOfNotNull(onPreviousRelay, onNextRelay).size
+    val itemCount = if (onPlanTransfer == null) 3 else 5 + listOfNotNull(onPreviousRelay, onNextRelay).size
     @Composable
     fun MenuItem(
         text: String,
@@ -2847,8 +2893,9 @@ private fun ChatPageMenu(
                     MenuItem("清单接力", HugeIcons.Flowchart01, 2, itemCount, onClick = onPlanTransfer)
                     MenuItem("会话接力", HugeIcons.Layers01, 3, itemCount, onClick = onHandover)
                     if (onPreviousRelay != null) MenuItem("上一段会话", HugeIcons.Layers01, 4, itemCount, onClick = onPreviousRelay)
-                    if (onNextRelay != null) MenuItem("下一段会话", HugeIcons.Layers01, itemCount - 1, itemCount, onClick = onNextRelay)
+                    if (onNextRelay != null) MenuItem("下一段会话", HugeIcons.Layers01, itemCount - 2, itemCount, onClick = onNextRelay)
                 }
+                MenuItem("Lab 任务", HugeIcons.Layers01, itemCount - 1, itemCount, onClick = onLab)
             }
             Spacer(Modifier.height(MenuDefaults.GroupSpacing))
             DropdownMenuGroup(shapes = MenuDefaults.groupShape(index = 1, count = 1)) {

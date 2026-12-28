@@ -248,6 +248,73 @@ internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpe
 
     fun lookup(task: String): StudioRun? = committed { snapshot(task) }
 
+    // Zero is local only. The candidate identity, not a confirmed generation, goes on the wire.
+    data class Initial(val run: StudioRun, val operation: String, val connection: String,
+                       val identity: JsonObject, val sendOnce: Boolean)
+
+    fun beginInitial(scope: StudioScope, connection: String, live: () -> Boolean): Initial? = committed {
+        if (!live()) return@committed null
+        install(scope.owner.peer)
+        val existing = bound(scope.owner.conversation)
+        // A stopped, unresolved intent is not permission to mint a replacement task.
+        if (existing == null && rows("""SELECT 1 FROM tasks t JOIN native_tasks n USING(task)
+            LEFT JOIN recovery r USING(task) WHERE t.conversation=? AND t.source=? AND t.gen=?
+            AND (r.prior IS NOT NULL OR n.phase='BLOCKED') LIMIT 1""", scope.owner.conversation,
+            scope.owner.peer.instance, scope.owner.peer.generation).use { it.moveToFirst() }) return@committed null
+        if (existing != null) {
+            if (existing.scope != scope || existing.phase != LocalPhase.REGISTERING || existing.taskGeneration != 0L)
+                return@committed null
+            return@committed rows("""SELECT op,connection,params FROM recovery JOIN recovery_log USING(task)
+                WHERE task=? AND prior=op AND method='context.register' AND result IS NULL AND recovery.token IS NULL""",
+                existing.attempt.task).use { c ->
+                check(c.moveToFirst())
+                Initial(existing, c.getString(0), c.getString(1), AlbpJson.read(c.getString(2).toByteArray()), false)
+            }
+        }
+        val attempt = Attempt(UUID.randomUUID().toString(), UUID.randomUUID().toString())
+        insertTask(scope.owner, attempt)
+        execSQL("INSERT INTO native_tasks VALUES(?,?,?,?,?,0,1,'REGISTERING')", arrayOf(
+            attempt.task, scope.parent?.toString(), scope.ancestors.getOrNull(1)?.toString(), scope.pairingDigest, scope.policy))
+        execSQL("INSERT INTO native_runs VALUES(?,0,1,'NATIVE')", arrayOf(attempt.run))
+        val run = checkNotNull(snapshot(attempt.task))
+        val op = UUID.randomUUID().toString()
+        val params = initialIdentity(run)
+        execSQL("INSERT INTO recovery(task,prior) VALUES(?,?)", arrayOf(attempt.task, op))
+        execSQL("INSERT INTO recovery_log VALUES(?,?,?,?, 'context.register',?,'{}',NULL,NULL)",
+            arrayOf(op, attempt.task, UUID.randomUUID().toString(), connection, params.toString()))
+        execSQL("INSERT INTO operations VALUES(?,?,?,'context.register',?,NULL,NULL,'UNKNOWN',NULL)",
+            arrayOf(op, attempt.run, UUID.randomUUID().toString(), PairProof.digest(params.toString())))
+        check(live())
+        Initial(run, op, connection, params, true)
+    }
+
+    private fun SQLiteDatabase.initialCurrent(i: Initial) = activeIdentity(i.run) &&
+        i.run.phase == LocalPhase.REGISTERING && i.run.taskGeneration == 0L && i.identity == initialIdentity(i.run) &&
+        !pending(i.run.attempt.task, ownOp = i.operation) && rows("""SELECT 1 FROM recovery r JOIN recovery_log l USING(task)
+            JOIN operations o ON o.operation=l.op WHERE task=? AND r.token IS NULL AND r.prior=l.op AND l.op=?
+            AND l.connection=? AND l.params=? AND l.result IS NULL AND l.method='context.register'
+            AND o.method=l.method AND o.phase='UNKNOWN' AND o.run=? AND o.digest=?""", i.run.attempt.task,
+            i.operation, i.connection, i.identity.toString(), i.run.attempt.run, PairProof.digest(i.identity.toString()))
+            .use { it.moveToFirst() }
+
+    fun initialLive(i: Initial) = committed { initialCurrent(i) }
+
+    fun confirmInitial(i: Initial, proof: InitialProof, live: () -> Boolean): StudioRun? = committed {
+        if (!live() || !initialCurrent(i) || proof.intent != i) return@committed null
+        val task = i.run.attempt.task
+        val run = i.run.attempt.run
+        execSQL("UPDATE recovery_log SET result=?,evidence=? WHERE op=?",
+            arrayOf(proof.binding.toString(), proof.receipt.toString(), i.operation))
+        execSQL("UPDATE operations SET phase='COMMITTED',receipt=? WHERE operation=?",
+            arrayOf(proof.receipt.text("receipt_id"), i.operation))
+        execSQL("UPDATE recovery SET prior=NULL,authority=? WHERE task=?", arrayOf(proof.binding.toString(), task))
+        execSQL("INSERT INTO context_proofs VALUES(?,?,?)", arrayOf(run, proof.binding.obj("latest").toString(), i.connection))
+        execSQL("UPDATE native_runs SET task_gen=1 WHERE run=?", arrayOf(run))
+        execSQL("UPDATE native_tasks SET task_gen=1,phase='REGISTERED' WHERE task=?", arrayOf(task))
+        check(live())
+        checkNotNull(snapshot(task))
+    }
+
     fun register(scope: StudioScope): StudioRun = committed {
         install(scope.owner.peer)
         check(bound(scope.owner.conversation) == null) { "已有原生任务" }
@@ -263,7 +330,9 @@ internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpe
         snapshot(expected.attempt.task) == expected && current(expected.scope.owner, expected.attempt) == true
 
     fun interrupt(expected: StudioRun): Boolean = committed {
-        if (expected.phase != LocalPhase.CREATED || !matches(expected)) return@committed false
+        if (expected.phase == LocalPhase.REGISTERED) {
+            if (!activeIdentity(expected)) return@committed false
+        } else if (expected.phase != LocalPhase.CREATED || !matches(expected)) return@committed false
         fenceOperations(expected.attempt.task)
         execSQL("UPDATE native_tasks SET phase='INTERRUPTED' WHERE task=?", arrayOf(expected.attempt.task))
         true
@@ -490,7 +559,11 @@ internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpe
                     binding["owner"] == binding["latest"] && binding.text("state") == "BOUND"
                 } else {
                     val old = AlbpJson.read(c.getString(0).toByteArray())
-                    old["owner"] == binding["owner"] && old["latest"] == binding["latest"] &&
+                    // First resource association must independently prove a unique owner (verified below by BindingRecovery).
+                    if (old.text("state") == "EMPTY") {
+                        binding.text("state") == "BOUND" && binding["owner"] == old["latest"] &&
+                            binding["latest"] == old["latest"] && binding["latest_task_generation"] == old["latest_task_generation"]
+                    } else old["owner"] == binding["owner"] && old["latest"] == binding["latest"] &&
                         old["unbound_attempts"] == binding["unbound_attempts"] &&
                         (old.number("binding_generation") < binding.number("binding_generation") ||
                             (old["binding_generation"] == binding["binding_generation"] && old["grants"] == binding["grants"] &&
@@ -615,7 +688,7 @@ internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpe
         for (task in ids) {
             fenceOperations(task)
             execSQL("UPDATE tasks SET stopped=1 WHERE task=?", arrayOf(task))
-            execSQL("UPDATE native_tasks SET phase='CANCELLED',task_gen=task_gen+1 WHERE task=?", arrayOf(task))
+            execSQL("UPDATE native_tasks SET phase='CANCELLED',task_gen=CASE WHEN task_gen=0 THEN 0 ELSE task_gen+1 END WHERE task=?", arrayOf(task))
         }
     }
 

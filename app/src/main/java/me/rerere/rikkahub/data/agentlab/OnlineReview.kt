@@ -139,6 +139,40 @@ internal class OnlineReview(
         ready = true
     }
 
+    // No generic write handle escapes. Only a newly committed intent may make the one mutation.
+    suspend fun initial(ledger: AlbpInbox, scope: StudioScope, expected: PairRoute, transcriptHash: String,
+                        current: () -> Boolean, refresh: suspend () -> Boolean): StudioRun? {
+        fun active() = current() && instant()
+        if (expected != route || digest != transcriptHash || scope.owner.peer != route.peer || !active() ||
+            !methods.containsAll(setOf("context.register", "operation.status", "receipt.get", "context.status",
+                "context.binding_status")) || !health() || !refresh()) return null
+        var saved: AlbpInbox.Initial? = null
+        if (!pin(route, digest) {
+                saved = ledger.beginInitial(scope, connection, ::active)
+                saved != null
+            }) return null
+        val intent = saved ?: return null
+        fun valid() = active() && ledger.initialLive(intent)
+        if (!refresh() || !valid()) return null
+        val proof = synchronized(this) {
+            InitialProof.verify(intent, ::valid) { method, params, op, fence ->
+                var result: JsonObject? = null
+                if (guarded {
+                        val response = rpc(method, params, op, fence)
+                        if (response["ok"] == JsonPrimitive(true)) result = response.obj("result")
+                    }) result else null
+            }
+        } ?: return null
+        if (!refresh() || !valid()) return null
+        var confirmed: StudioRun? = null
+        return synchronized(this) {
+            if (guarded {} && pin(route, digest) {
+                    confirmed = ledger.confirmInitial(intent, proof, ::active)
+                    confirmed != null
+                } && active()) confirmed else null
+        }
+    }
+
     fun manual(ledger: AlbpInbox, consent: LocalReview.Consent, current: () -> Boolean,
                refreshScope: () -> Boolean): StudioRun? {
         val target = consent.target
@@ -250,6 +284,44 @@ internal class OnlineReview(
                 outcome = AlbpClient.Outcome.Reply(response)
             }
             if (ok && instant()) outcome else AlbpClient.Outcome.Unknown
+        }
+    }
+}
+
+internal fun initialIdentity(run: StudioRun) = buildJsonObject {
+    put("assistant_id", run.scope.owner.agent.toString())
+    put("conversation_id", run.scope.owner.conversation.toString())
+    run.scope.parent?.let { put("parent_conversation_id", it.toString()) }
+    put("principal_type", run.scope.principalType)
+    put("task_id", run.attempt.task); put("run_id", run.attempt.run)
+    put("task_generation", 1); put("policy_generation", run.policyGeneration)
+}
+
+internal class InitialProof private constructor(val intent: AlbpInbox.Initial, val binding: JsonObject, val receipt: JsonObject) {
+    companion object {
+        fun verify(i: AlbpInbox.Initial, live: () -> Boolean, rpc: RecoveryRpc): InitialProof? {
+            fun read(method: String, key: String, value: String): JsonObject? =
+                if (live()) rpc(method, buildJsonObject { put(key, value) }, null, live) else null
+            if (!live() || i.identity != initialIdentity(i.run)) return null
+            val direct = if (i.sendOnce) rpc("context.register", i.identity, i.operation, live) ?: return null else null
+            val status = read("operation.status", "operation_id", i.operation) ?: return null
+            if (status.text("state") != "COMMITTED" || "error_code" in status) return null
+            val rid = status.text("receipt_id")
+            val receipt = read("receipt.get", "receipt_id", rid) ?: return null
+            if (receipt.text("receipt_id") != rid || receipt.text("operation_id") != i.operation) return null
+            val task = i.run.attempt.task
+            val b = read("context.binding_status", "task_id", task) ?: return null
+            val ctx = b.obj("latest")
+            if (b.text("task_id") != task || b.number("latest_task_generation") != 1L ||
+                b.text("state") != "EMPTY" || b.number("binding_generation") != 0L || "owner" in b ||
+                "unresolved_operation_id" in b || (direct != null && direct != ctx) || receipt["context_id"] != ctx["context_id"] ||
+                b.getValue("grants").jsonArray.isNotEmpty() || b.getValue("pending").jsonArray.isNotEmpty() ||
+                b.getValue("unbound_attempts").jsonArray.let { it.isNotEmpty() && it != listOf(ctx) }) return null
+            val detail = read("context.status", "context_id", ctx.text("context_id")) ?: return null
+            if (detail["ctx"] != ctx || detail["identity"] != i.identity || detail.text("state") != "REGISTERED" ||
+                detail.getValue("grant_ids").jsonArray.isNotEmpty() || detail.getValue("request_ids").jsonArray.isNotEmpty() ||
+                read("context.binding_status", "task_id", task) != b || !live()) return null
+            return InitialProof(i, b, receipt)
         }
     }
 }

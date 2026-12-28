@@ -16,6 +16,35 @@ class ManualRecoveryTest {
     private val methods = AlbpSchema.recoveryMethods + setOf("context.register", "context.status", "context.rebind",
         "grant.status", "receipt.get", "operation.status")
 
+    @Test fun candidateReopensReadOnlyAndStopFencesIt() {
+        val app = InstrumentationRegistry.getInstrumentation().targetContext
+        val db = UUID.randomUUID()
+        val owner = Owner(UUID.randomUUID(), UUID.randomUUID(), Peer("lab", 1))
+        val scope = StudioScope(owner, listOf(UUID.randomUUID()), "digest", "policy")
+        try {
+            val first = AlbpInbox(app, db).use { ledger ->
+                checkNotNull(ledger.beginInitial(scope, "first") { true }).also {
+                    assertTrue(it.sendOnce); assertTrue(it.run.phase.fenced)
+                    assertEquals(0L, it.run.taskGeneration)
+                    assertEquals("WORKER", it.identity.text("principal_type"))
+                    assertFalse(ledger.interrupt(it.run))
+                    assertTrue(ledger.initialLive(it))
+                }
+            }
+            AlbpInbox(app, db).use { ledger ->
+                val prior = checkNotNull(ledger.beginInitial(scope, "second") { true })
+                assertEquals(first.copy(sendOnce = false), prior)
+                assertNull(ledger.beginInitial(scope.copy(policy = "changed"), "second") { true })
+                ledger.stopTree(checkNotNull(scope.parent))
+                assertFalse(ledger.initialLive(prior))
+                assertNull(ledger.beginInitial(scope, "third") { true })
+                assertEquals(LocalPhase.CANCELLED, ledger.lookup(first.run.attempt.task)?.phase)
+            }
+        } finally {
+            app.deleteDatabase(java.io.File(app.noBackupFilesDir, "albp-$db.db").absolutePath)
+        }
+    }
+
     @Test fun lostTransferThenFinalUnknownSurvivesReopen() {
         val app = InstrumentationRegistry.getInstrumentation().targetContext
         val db = UUID.randomUUID()

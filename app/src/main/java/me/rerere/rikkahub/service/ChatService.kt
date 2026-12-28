@@ -3397,7 +3397,22 @@ class ChatService(
 
     private val stoppingTasks = AlbpInbox.stopping
 
-    internal suspend fun registerStudioTask(id: Uuid): StudioRun? = taskTransition(id)
+    internal suspend fun registerStudioTask(id: Uuid): StudioRun? = withContext(Dispatchers.IO) {
+        val epoch = stopEpoch.get()
+        val job = currentCoroutineContext()[Job]
+        val reader = me.rerere.rikkahub.data.agentlab.ReadOwner.current() ?: return@withContext null
+        val settings = settingsStore.awaitLoaded()
+        fun live() = job?.isActive == true && epoch == stopEpoch.get() && stoppingTasks.get() == 0 &&
+            sessionManager.get(id)?.hasGenerationWork != true && settingsStore.settingsFlow.value == settings &&
+            me.rerere.rikkahub.data.agentlab.ReadOwner.current() === reader
+        suspend fun snapshot() = withStudioScope(id, { scope, route -> scope to route })
+        val expected = snapshot() ?: return@withContext null
+        if (!live()) return@withContext null
+        val digest = FirstPair(context, null, pairedOnly = true).withTaskPair { _, hash, route ->
+            hash.takeIf { route == expected.second }
+        } ?: return@withContext null
+        reader.initial(taskLedger, expected.first, expected.second, digest, ::live) { live() && snapshot() == expected }
+    }
 
     internal suspend fun recoverStudioTask(expected: StudioRun, source: RecoverySource,
                                            lease: AlbpClient.RecoveryLease? = null): StudioRun? {
@@ -3422,11 +3437,12 @@ class ChatService(
         taskLedger.interrupt(run)
     }
 
-    private suspend fun taskTransition(id: Uuid): StudioRun? =
-        withStudioScope(id) { scope, _ ->
-            if (sessionManager.get(id)?.hasGenerationWork == true) return@withStudioScope null
-            taskLedger.register(scope)
-        }
+    internal suspend fun interruptStudioTask(id: Uuid): Boolean {
+        val run = nativeRun(id) ?: return false
+        return interruptStudioTask(run) && nativeRun(id) == run.copy(phase = LocalPhase.INTERRUPTED)
+    }
+
+    internal suspend fun stopLabTask(id: Uuid) = stopStudioTasks(id)
 
     internal suspend fun prepareStudioOperation(run: StudioRun, revision: AlbpInbox.Revision) =
         withStudioScope(Uuid.parse(run.scope.owner.conversation.toString())) { scope, _ ->

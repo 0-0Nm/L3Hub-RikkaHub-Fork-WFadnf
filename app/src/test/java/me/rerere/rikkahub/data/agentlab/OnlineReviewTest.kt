@@ -21,6 +21,47 @@ class OnlineReviewTest {
     private fun ok(q: JsonObject) = E2.envelope(q.text("rpc_id"), buildJsonObject {
         put("state", "READY"); putJsonArray("streams") {}
     })
+    @Test fun firstRegistrationNeedsExactEvidenceAndNeverReplays() {
+        val base = checkNotNull(target().row.run)
+        val run = base.copy(taskGeneration = 0, phase = LocalPhase.REGISTERING)
+        val i = AlbpInbox.Initial(run, "op", id, initialIdentity(run), true)
+        val ctx = buildJsonObject { put("context_id", "ctx"); put("context_generation", 1) }
+        var writes = 0
+        var state = "UNKNOWN"
+        var hasOwner = false
+        var active = true
+        val rpc: RecoveryRpc = { method, _, op, guard ->
+            assertTrue(guard())
+            if (method == "context.register") { writes++; assertEquals("op", op); ctx }
+            else buildJsonObject {
+                assertNull(op)
+                when (method) {
+                    "operation.status" -> { put("state", state); put("receipt_id", "r") }
+                    "receipt.get" -> { put("operation_id", "op"); put("receipt_id", "r"); put("context_id", "ctx") }
+                    "context.status" -> {
+                        put("identity", i.identity); put("ctx", ctx); put("state", "REGISTERED")
+                        putJsonArray("grant_ids") {}; putJsonArray("request_ids") {}
+                    }
+                    "context.binding_status" -> {
+                        put("task_id", run.attempt.task); put("latest", ctx); put("latest_task_generation", 1)
+                        put("binding_generation", 0); put("state", "EMPTY"); if (hasOwner) put("owner", ctx)
+                        putJsonArray("grants") {}; putJsonArray("pending") {}; putJsonArray("unbound_attempts") { add(ctx) }
+                    }
+                    else -> error(method)
+                }
+            }
+        }
+        assertNull(InitialProof.verify(i, { active }, rpc))
+        val prior = i.copy(sendOnce = false)
+        state = "COMMITTED"; hasOwner = true
+        assertNull(InitialProof.verify(prior, { active }, rpc))
+        hasOwner = false
+        assertNotNull(InitialProof.verify(prior, { active }, rpc))
+        active = false
+        assertNull(InitialProof.verify(prior, { active }, rpc))
+        assertEquals(1, writes)
+    }
+
     @Test fun recoveryIsNotASelection() {
         val session = reader(); assertTrue(session.health())
         val t = target(); val run = checkNotNull(t.row.run).copy(phase = LocalPhase.INTERRUPTED)
