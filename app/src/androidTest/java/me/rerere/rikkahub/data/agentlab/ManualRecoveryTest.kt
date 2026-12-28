@@ -80,7 +80,10 @@ class ManualRecoveryTest {
         }
     }
 
-    @Test fun lostTransferThenFinalUnknownSurvivesReopen() {
+    @Test fun lostTransferThenFinalUnknownSurvivesReopen() = recoverWithoutClose(false)
+    @Test fun emptyRegistrationReopensAndOnlyResumesFullChain() = recoverWithoutClose(true)
+
+    private fun recoverWithoutClose(emptyAttempt: Boolean) {
         val app = InstrumentationRegistry.getInstrumentation().targetContext
         val db = UUID.randomUUID()
         val owner = Owner(UUID.randomUUID(), UUID.randomUUID(), Peer("lab", 1))
@@ -94,25 +97,30 @@ class ManualRecoveryTest {
             ledger.writableDatabase.execSQL("INSERT INTO context_proofs VALUES(?,?,?)",
                 arrayOf(first.attempt.run, ctx(1).toString(), "origin"))
             var candidate: JsonObject? = null
+            var third: JsonObject? = null
+            var cut = emptyAttempt
             var prior: String? = null
             var resolves = 0
             fun binding() = buildJsonObject {
                 put("task_id", task); put("owner", ctx(1)); put("binding_generation", 1)
-                val n = if (candidate == null) 1 else 2
+                val n = if (candidate == null) 1 else if (third == null) 2 else 3
                 put("latest", ctx(n)); put("latest_task_generation", n); put("state", if (n == 1) "BOUND" else "RECOVERING")
-                putJsonArray("unbound_attempts") { if (n == 2) add(ctx(2)) }
+                putJsonArray("unbound_attempts") { for (i in 2..n) add(ctx(i)) }
                 putJsonArray("grants") { add(buildJsonObject { put("grant_id", "g"); put("expected_grant_generation", 1) }) }
                 putJsonArray("pending") {}
             }
             val rpc: RecoveryRpc = { method, p, op, live ->
                 assertTrue(live())
                 when (method) {
-                    "context.binding_status" -> binding()
+                    "context.binding_status" -> if (cut && current().taskGeneration == 2L) {
+                        cut = false; null
+                    } else binding()
                     "context.status" -> buildJsonObject {
-                        val original = p.text("context_id") == "ctx1"
-                        put("ctx", ctx(if (original) 1 else 2)); put("state", if (original) "BOUND" else "REGISTERED")
+                        val index = p.text("context_id").removePrefix("ctx").toInt()
+                        val original = index == 1
+                        put("ctx", ctx(index)); put("state", if (original) "BOUND" else "REGISTERED")
                         putJsonArray("grant_ids") { if (original) add(JsonPrimitive("g")) }; putJsonArray("request_ids") {}
-                        put("identity", if (!original) checkNotNull(candidate) else buildJsonObject {
+                        put("identity", if (!original) checkNotNull(if (index == 2) candidate else third) else buildJsonObject {
                             put("assistant_id", owner.agent.toString()); put("conversation_id", owner.conversation.toString())
                             put("principal_type", "CONTROLLER"); put("task_id", task); put("run_id", first.attempt.run)
                             put("task_generation", 1); put("policy_generation", 1)
@@ -123,7 +131,14 @@ class ManualRecoveryTest {
                         put("resource_type", "WORKSPACE"); put("valid_until", System.currentTimeMillis() + 60000L)
                         put("allow_rebind", true)
                     }
-                    "context.register" -> { assertNull(candidate); candidate = p; ctx(2) }
+                    "context.register" -> if (candidate == null) { candidate = p; ctx(2) } else {
+                        assertTrue(emptyAttempt); assertNull(third); third = p; ctx(3)
+                    }
+                    "context.resume_binding" -> {
+                        assertTrue(emptyAttempt); assertNull(prior); prior = checkNotNull(op)
+                        assertEquals(ctx(1), p["previous"]); assertEquals(ctx(3), p["next"])
+                        assertEquals(JsonArray(listOf(ctx(2))), p["intermediate"]); null
+                    }
                     "context.rebind" -> { assertNull(prior); prior = checkNotNull(op); null }
                     "operation.status" -> { assertEquals(prior, p.text("operation_id")); buildJsonObject { put("state", "UNKNOWN") } }
                     "context.resolve_rebind" -> buildJsonObject {
@@ -134,14 +149,22 @@ class ManualRecoveryTest {
                 }
             }
             fun claim(connection: String) = ledger.controlled(current(), RecoverySource.MANUAL, connection,
-                { true }, { it == "old" || it == "origin" }, { it() }, methods, rpc)
+                { true }, { true }, { it() }, methods, rpc)
             assertNull(ledger.controlled(current(), RecoverySource.AUTOMATIC, "old", { true }, { true }, { it() }, methods) {
                 _, _, _, _ -> error("no scoped preauthorization")
             })
             assertEquals(LocalPhase.INTERRUPTED, current().phase)
-            assertNull(claim("old")); assertNotNull(prior); assertEquals(LocalPhase.CHECKING, current().phase)
+            assertNull(claim("old"))
+            if (emptyAttempt) {
+                assertNull(prior); assertEquals(2L, current().taskGeneration); ledger.close(); ledger = AlbpInbox(app, db)
+                assertTrue(ledger.closedFor("digest").isEmpty()); assertNull(claim("new"))
+                assertNotNull(prior); assertEquals(3L, current().taskGeneration); assertEquals(0, resolves)
+                assertEquals(LocalPhase.CHECKING, current().phase); return
+            }
+            assertNotNull(prior); assertEquals(LocalPhase.CHECKING, current().phase)
             ledger.close(); ledger = AlbpInbox(app, db)
             assertNull(claim("old")); assertEquals(0, resolves)
+            assertTrue(ledger.closedFor("digest").isEmpty())
             assertNull(claim("new")); assertEquals(1, resolves); assertEquals(LocalPhase.BLOCKED, current().phase)
             ledger.close(); ledger = AlbpInbox(app, db)
             assertNull(claim("again")); assertEquals(1, resolves); assertEquals(2L, current().taskGeneration)

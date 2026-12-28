@@ -199,12 +199,12 @@ internal class OnlineReview(
         if (!consent.take(this) || !current() || target.row.kind != "RECOVERY" || target.row.stopped ||
             target.row.stale || target.route != route || target.transcriptDigest != digest || run.scope != target.live ||
             !instant() || !refreshScope() || !health()) return null
-        return AlbpClient.recover(ledger, run, RecoverySource.MANUAL, route, Manual(run, current, refreshScope, ledger.closedFor(digest)), current)
+        return AlbpClient.recover(ledger, run, RecoverySource.MANUAL, route, Manual(run, current, refreshScope), current)
     }
 
     // Never returned to callers; parameters come only from the CAS winner's journal.
     private inner class Manual(val expected: StudioRun, val current: () -> Boolean,
-                               val refreshScope: () -> Boolean, val closures: Set<String>) : AlbpClient.RecoveryLease {
+                               val refreshScope: () -> Boolean) : AlbpClient.RecoveryLease {
         override val profile = AlbpSchema.PROFILE
         override val studio = route.studio
         override val lab = route.peer.instance
@@ -216,11 +216,9 @@ internal class OnlineReview(
         override fun online() = instant() && current()
         override fun authorized(run: StudioRun, source: RecoverySource) =
             source == RecoverySource.MANUAL && run == expected && online()
-        // E2.1 verification_start excludes any other live K for the same pinned pairing.
-        // Only journaled connections are queried, after a correlated binding read.
+        // Eligibility to ask Lab, never a synthetic connection_close receipt.
         private var bindingSeen = false
-        override fun closed(previousConnection: String) = bindingSeen && online() &&
-            previousConnection in closures && previousConnection != connection
+        override fun labFenceReady() = bindingSeen && online() && methods.containsAll(AlbpSchema.recoveryMethods)
         override fun publish(write: () -> Boolean) = synchronized(this@OnlineReview) {
             online() && refreshScope() && guarded {} && pin(route, digest) { online() && write() }
         }
@@ -230,7 +228,7 @@ internal class OnlineReview(
                 if (write != (operation != null) || method !in methods || !online() || !guard()) return@synchronized null
                 if (!write && method !in setOf("context.binding_status", "context.status", "grant.status", "request.status",
                         "operation.status", "receipt.get")) return@synchronized null
-                if (write && (!bindingSeen || !refreshScope())) return@synchronized null
+                if (write && (!labFenceReady() || !refreshScope())) return@synchronized null
                 var reply: JsonObject? = null
                 val ok = guarded {
                     reply = rpc(method, params, operation) { online() && guard() }

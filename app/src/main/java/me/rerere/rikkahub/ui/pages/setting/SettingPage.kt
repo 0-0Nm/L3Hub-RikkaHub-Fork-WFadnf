@@ -155,7 +155,7 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
                 Column(Modifier.heightIn(max = 380.dp).verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(review.summary)
-                    Text("逐条核对。无双向认证租约不发送。本人申请核实后可能转为本机等待，不审批、不恢复执行。绑定只读核对不封口、不登记、不迁移。手动接续另需确认，每连接每任务限一次；缺旧连接关闭回执时暂停。自动迁移关闭。")
+                    Text("逐条核对。无双向认证租约不发送。本人申请核实后可能转为本机等待，不审批、不恢复执行。绑定只读核对不封口、不登记、不迁移。手动接续另需确认，每连接每任务限一次；异常断线后由 Lab 核验旧连接隔离，证据不足暂停。自动迁移和模型续跑关闭。")
                     review.result?.let { Text(it) }
                     val displayed = review
                     displayed.lines.forEachIndexed { index, line ->

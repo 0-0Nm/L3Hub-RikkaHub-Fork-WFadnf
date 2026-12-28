@@ -49,10 +49,14 @@ class BindingRecoveryTest {
             put("unbound_attempts", JsonArray((active + 1..identities.size).map { ctx(it) }))
         }
         override fun live() = !stop && run.phase == LocalPhase.RECOVERING
-        var isolated = true
-        override fun closed(connection: String) = isolated && connection != this.connection
-        override fun pinned(binding: JsonObject) = binding["owner"] == ctx(active)
-        override fun known(identity: JsonObject, ctx: JsonObject) = identity in identities
+        var ready = true
+        var loseRegister = false
+        var corroborate = true
+        var dirty = false
+        val origins = mutableMapOf("r1" to "origin")
+        override fun labFenceReady() = ready && live()
+        override fun pinned(binding: JsonObject) = prior?.before?.let { it == binding } ?: (binding["owner"] == ctx(active))
+        override fun registration(identity: JsonObject, ctx: JsonObject) = origins[identity.text("run_id")]
         override fun record(intent: BindingRecovery.Intent) {
             if (intent.method == "context.resolve_rebind") assertNotEquals(prior!!.id, intent.id)
             else { assertNull(prior); prior = intent }
@@ -60,9 +64,11 @@ class BindingRecoveryTest {
         override fun confirm(intent: BindingRecovery.Intent, binding: JsonObject, receipt: JsonObject?) {
             if (intent.method == "context.resolve_rebind") return
             assertEquals(prior, intent); prior = null
-            if (intent.method == "context.register") run = run.copy(attempt = Attempt("task", intent.params.text("run_id")),
-                taskGeneration = intent.params.number("task_generation"))
-            else assertEquals(intent.id, receipt!!.text("operation_id"))
+            if (intent.method == "context.register") {
+                origins[intent.params.text("run_id")] = intent.connection
+                run = run.copy(attempt = Attempt("task", intent.params.text("run_id")),
+                    taskGeneration = intent.params.number("task_generation"))
+            } else assertEquals(intent.id, receipt!!.text("operation_id"))
         }
         override fun finish(phase: LocalPhase): StudioRun? {
             run = run.copy(phase = if (stop) LocalPhase.CANCELLED else phase)
@@ -84,7 +90,7 @@ class BindingRecoveryTest {
                     val i = p.text("context_id").removePrefix("ctx").toInt()
                     put("ctx", ctx(i)); put("identity", identities[i - 1]); put("request_ids", JsonArray(emptyList()))
                     put("state", if (i == active) "BOUND" else "REGISTERED")
-                    put("grant_ids", buildJsonArray { if (i == active) add(JsonPrimitive("g")) })
+                    put("grant_ids", buildJsonArray { if (i == active || (dirty && i == 2)) add(JsonPrimitive("g")) })
                 }
                 "context.binding_status" -> if (disconnectAfterRegistration && run.taskGeneration == 2L && prior == null) {
                     disconnectAfterRegistration = false; return null
@@ -95,7 +101,11 @@ class BindingRecoveryTest {
                     put("request_id", "req"); put("decision_id", "dec"); put("resource_type", "WORKSPACE")
                     put("resource_id", "w"); putJsonArray("allowed_operations") { add(JsonPrimitive("lab_read")) }
                 }
-                "context.register" -> { identities.add(p); ctx(identities.size) }
+                "context.register" -> {
+                    identities.add(p)
+                    if (loseRegister) { loseRegister = false; last = op; return null }
+                    ctx(identities.size)
+                }
                 "context.resume_binding", "context.rebind" -> {
                     moves.add(requireNotNull(prior)); assertEquals(ctx(active), p["previous"])
                     if (outcome == "COMMITTED") { last = op; active = identities.size; transfers++ }
@@ -110,10 +120,13 @@ class BindingRecoveryTest {
                 }
                 "operation.status" -> buildJsonObject {
                     if (p.text("operation_id") == last) { put("state", "COMMITTED"); put("receipt_id", "rc$last") }
-                    else put("state", if (pendingStatus) "PENDING" else "UNKNOWN")
+                    else if (corroborate && p.text("operation_id") in tombstones) {
+                        put("state", "FAILED"); put("error_code", "REQUEST_CANCELLED")
+                    } else put("state", if (pendingStatus) "PENDING" else "UNKNOWN")
                 }
                 "receipt.get" -> buildJsonObject {
                     put("receipt_id", "rc$last"); put("operation_id", requireNotNull(last)); put("committed_at", 1)
+                    if (prior?.method == "context.register") put("context_id", "ctx2")
                 }
                 "context.resolve_rebind" -> buildJsonObject {
                     val id = p.text("prior_operation_id"); if (outcome == "ABORTED") tombstones.add(id)
@@ -132,6 +145,7 @@ class BindingRecoveryTest {
             checkNotNull(call(method, params, null) { true })
         }
         fun resume(source: RecoverySource = RecoverySource.MANUAL, expected: StudioRun = run): StudioRun? {
+            if (source != RecoverySource.MANUAL) return null
             synchronized(this) {
                 run = BindingRecovery.claim(expected, run, stop) ?: return null
                 claim = UUID.randomUUID().toString(); connection = source.name + claim
@@ -147,7 +161,7 @@ class BindingRecoveryTest {
         assertEquals(listOf("context.binding_status", "operation.status", "context.status", "context.status",
             "context.binding_status"), log)
         assertEquals(original, prior); assertEquals(LocalPhase.CHECKING, run.phase)
-        isolated = false; log.clear(); assertNull(resume()); assertEquals(LocalPhase.CHECKING, run.phase)
+        ready = false; log.clear(); assertNull(resume()); assertEquals(LocalPhase.CHECKING, run.phase)
         assertEquals(listOf("context.binding_status", "operation.status"), log)
     }
     @Test fun incompleteNegotiationReadsButCannotRegister() = with(Sim()) {
@@ -163,6 +177,24 @@ class BindingRecoveryTest {
         lost = true; outcome = "PENDING"; assertNull(resume()); log.clear(); pendingStatus = true
         assertNull(resume()); assertEquals(listOf("context.binding_status", "operation.status"), log)
         assertEquals(LocalPhase.CHECKING, run.phase)
+    }
+    @Test fun lostRegistrationMustReadReceiptBeforeThirdRun() = with(Sim()) {
+        loseRegister = true; assertNull(resume()); log.clear()
+        assertNotNull(resume()); assertEquals(listOf("context.binding_status", "operation.status", "receipt.get"), log.take(3))
+        assertEquals(1, log.count { it == "context.register" }); assertEquals("context.resume_binding", moves.single().method)
+    }
+    @Test fun newConnectionCannotReplaceProofOrEraseResources() {
+        for (missing in listOf(true, false)) with(Sim()) {
+            disconnectAfterRegistration = true; assertNull(resume()); log.clear()
+            if (missing) origins.remove(run.attempt.run) else dirty = true
+            assertNull(resume()); assertFalse("context.register" in log); assertTrue(moves.isEmpty())
+            if (missing) assertEquals(LocalPhase.CHECKING, run.phase)
+        }
+    }
+    @Test fun uncorroboratedAbortDoesNotClearPrior() = with(Sim()) {
+        lost = true; outcome = "ABORTED"; corroborate = false; assertNull(resume()); val original = prior
+        assertNull(resume()); assertEquals("operation.status", log.last()); assertEquals(original, prior)
+        assertEquals(LocalPhase.CHECKING, run.phase); assertEquals(1, moves.size)
     }
     @Test fun emptyAttempt() = with(Sim()) {
         disconnectAfterRegistration = true; assertNull(resume()); assertEquals(2L, run.taskGeneration)
@@ -182,6 +214,7 @@ class BindingRecoveryTest {
         lost = true; outcome = "PENDING"; assertNull(resume()); val id = prior!!.id
         assertNull(resume()); assertEquals(LocalPhase.CHECKING, run.phase)
         outcome = "ABORTED"; assertNull(resume()); assertEquals("REQUEST_CANCELLED", late(id))
+        assertEquals(LocalPhase.BLOCKED, run.phase); assertEquals(3, log.count { it == "operation.status" })
         assertNull(resume(RecoverySource.AUTOMATIC)); assertEquals(2L, run.taskGeneration); assertEquals(1, moves.size)
     }
     @Test fun unknownIsSticky() = with(Sim()) {

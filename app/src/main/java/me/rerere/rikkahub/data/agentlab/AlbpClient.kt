@@ -136,7 +136,7 @@ internal object AlbpClient {
         val methods: Set<String>
         fun online(): Boolean
         fun authorized(run: StudioRun, source: RecoverySource): Boolean
-        fun closed(previousConnection: String): Boolean
+        fun labFenceReady(): Boolean
     }
 
     fun recover(ledger: AlbpInbox, run: StudioRun, source: RecoverySource, route: PairRoute,
@@ -147,7 +147,7 @@ internal object AlbpClient {
             lease.online() && connection == lease.connection && lease.authorized(run, source) &&
             "context.binding_status" in lease.methods
         if (!live()) return null
-        return ledger.controlled(run, source, connection, ::live, lease::closed, lease::publish, lease.methods) { method, params, op, guard ->
+        return ledger.controlled(run, source, connection, ::live, lease::labFenceReady, lease::publish, lease.methods) { method, params, op, guard ->
             val body = lease.exchangeRecovery(method, params, op, guard)
             when {
                 body == null -> null

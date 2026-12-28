@@ -514,7 +514,7 @@ internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpe
 
     // A short SQLite CAS, never a database transaction spanning Binder. Old phases cannot win again.
     fun controlled(expected: StudioRun, source: RecoverySource, connection: String,
-                   authorized: () -> Boolean, closed: (String) -> Boolean,
+                   authorized: () -> Boolean, labReady: () -> Boolean,
                    publish: (() -> Boolean) -> Boolean, methods: Set<String>, rpc: RecoveryRpc): StudioRun? {
         val task = expected.attempt.task
         val token = UUID.randomUUID().toString()
@@ -537,7 +537,7 @@ internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpe
             execSQL("UPDATE native_tasks SET phase=? WHERE task=?", arrayOf(candidate.phase.name, task))
             candidate
         } ?: return null
-        val journal = RecoveryJournal(won, source, token, connection, authorized, closed, publish, methods)
+        val journal = RecoveryJournal(won, source, token, connection, authorized, labReady, publish, methods)
         return try {
             BindingRecovery(journal, rpc).execute()
         } finally {
@@ -547,7 +547,7 @@ internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpe
 
     private inner class RecoveryJournal(
         override var run: StudioRun, val source: RecoverySource, override val claim: String,
-        override val connection: String, val authorized: () -> Boolean, val isClosed: (String) -> Boolean,
+        override val connection: String, val authorized: () -> Boolean, val labReady: () -> Boolean,
         val publish: (() -> Boolean) -> Boolean, override val methods: Set<String>,
         override var expires: Long = Long.MAX_VALUE,
     ) : BindingRecovery.Store {
@@ -560,7 +560,7 @@ internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpe
             return !pending(task, ownOp = op)
         }
         override fun live() = committed { safe() }
-        override fun closed(connection: String) = isClosed(connection)
+        override fun labFenceReady() = live() && labReady()
         override val prior: Intent? get() = committed {
             check(safe())
             rows("""SELECT op,method,params,baseline,connection FROM recovery JOIN recovery_log USING(task)
@@ -568,8 +568,18 @@ internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpe
                 if (!c.moveToFirst()) {
                     check(rows("SELECT 1 FROM recovery WHERE task=? AND prior IS NULL", task).use { it.moveToFirst() })
                     null
-                } else Intent(c.getString(0), c.getString(1), AlbpJson.read(c.getString(2).toByteArray()),
-                    AlbpJson.read(c.getString(3).toByteArray()), c.getString(4))
+                } else {
+                    val intent = Intent(c.getString(0), c.getString(1), AlbpJson.read(c.getString(2).toByteArray()),
+                        AlbpJson.read(c.getString(3).toByteArray()), c.getString(4))
+                    if (!rows("""SELECT 1 FROM operations o JOIN recovery_log l ON l.op=o.operation
+                        JOIN recovery_edges e ON e.task=l.task AND e.token=l.token AND e.connection=l.connection
+                        WHERE l.task=? AND o.operation=? AND o.method=l.method AND o.run=? AND o.digest=?
+                        AND o.phase='UNKNOWN' AND o.receipt IS NULL AND l.token!=?
+                        AND (l.method!='context.resume_binding' OR l.token=?)""", task, intent.id, run.attempt.run,
+                        PairProof.digest(c.getString(2)), claim, intent.params["claim_id"]?.jsonPrimitive?.content.orEmpty())
+                        .use { it.moveToFirst() }) throw BindingRecovery.Offline()
+                    intent
+                }
             }
         }
         override fun pinned(binding: JsonObject) = committed {
@@ -592,12 +602,12 @@ internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpe
                 }
             }
         }
-        override fun known(identity: JsonObject, ctx: JsonObject) = committed {
+        override fun registration(identity: JsonObject, ctx: JsonObject): String? = committed {
             rows("""SELECT ctx,connection FROM context_proofs JOIN native_runs USING(run) JOIN runs USING(run)
                 WHERE task=? AND run=? AND task_gen=? AND policy_gen=?""", task, identity.text("run_id"),
                 identity.number("task_generation"), run.policyGeneration).use { c ->
-                c.moveToFirst() && AlbpJson.read(c.getString(0).toByteArray()) == ctx &&
-                    !c.isNull(1) && c.getString(1) != connection && isClosed(c.getString(1))
+                if (c.moveToFirst() && !c.isNull(1) && AlbpJson.read(c.getString(0).toByteArray()) == ctx)
+                    c.getString(1) else null
             }
         }
         override fun record(intent: Intent) = committed {
@@ -643,7 +653,10 @@ internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpe
                     execSQL("UPDATE context_proofs SET ctx=?,connection=? WHERE run=?",
                         arrayOf(binding.obj("owner").toString(), intent.connection, run.attempt.run))
                     // A crash before publication must not turn success into a second migration.
-                    execSQL("UPDATE recovery_edges SET unpublished=1 WHERE token=?", arrayOf(claim))
+                    // Reconciled history is not a new publication on this lease.
+                    if (intent.connection == connection) {
+                        execSQL("UPDATE recovery_edges SET unpublished=1 WHERE token=?", arrayOf(claim))
+                    }
                 }
                 checkNotNull(snapshot(task))
             }

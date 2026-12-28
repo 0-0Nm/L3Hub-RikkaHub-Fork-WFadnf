@@ -17,9 +17,9 @@ internal class BindingRecovery(private val store: Store, private val rpc: Recove
         val methods: Set<String>
         var expires: Long
         fun live(): Boolean
-        fun closed(connection: String): Boolean
+        fun labFenceReady(): Boolean
         fun pinned(binding: JsonObject): Boolean
-        fun known(identity: JsonObject, ctx: JsonObject): Boolean
+        fun registration(identity: JsonObject, ctx: JsonObject): String?
         fun record(intent: Intent)
         fun confirm(intent: Intent, binding: JsonObject, receipt: JsonObject?)
         fun finish(phase: LocalPhase): StudioRun?
@@ -34,7 +34,7 @@ internal class BindingRecovery(private val store: Store, private val rpc: Recove
         }
     }
 
-    private class Offline : Exception()
+    internal class Offline : Exception()
     private val task = store.run.attempt.task
     private fun fresh() = UUID.randomUUID().toString()
     private fun param(key: String, value: String) = buildJsonObject { put(key, value) }
@@ -60,6 +60,13 @@ internal class BindingRecovery(private val store: Store, private val rpc: Recove
     private fun status(ctx: JsonObject) = request("context.status", param("context_id", ctx.text("context_id")))
         .also { require(it["ctx"] == ctx) }
 
+    // Local provenance is not evidence of death. Never reuse the current connection.
+    private fun historical(who: JsonObject, ctx: JsonObject): String {
+        val old = store.registration(who, ctx)
+        if (old.isNullOrBlank() || old == store.connection) throw Offline()
+        return old
+    }
+
     // A single verified owner may be imported. Every empty successor needs its own local registration proof.
     private fun verify(b: JsonObject, latest: JsonObject, freshCandidate: Boolean = false) {
         require("unresolved_operation_id" !in b && b["latest_task_generation"] == latest["task_generation"])
@@ -82,11 +89,11 @@ internal class BindingRecovery(private val store: Store, private val rpc: Recove
                     val ids = record.getValue(field + "s").jsonArray.map { it.jsonPrimitive.content }
                     require(ids.sorted() == b.items(key).map { it.text(field) })
                 }
-                if (chain.isNotEmpty() && !store.known(who, ctx)) throw Offline()
+                if (chain.isNotEmpty()) historical(who, ctx)
             } else {
                 require(record.text("state") == "REGISTERED" && record.getValue("grant_ids").jsonArray.isEmpty() &&
                     record.getValue("request_ids").jsonArray.isEmpty())
-                if ((!freshCandidate || i != chain.size) && !store.known(who, ctx)) throw Offline()
+                if (!freshCandidate || i != chain.size) historical(who, ctx)
             }
         }
     }
@@ -148,7 +155,9 @@ internal class BindingRecovery(private val store: Store, private val rpc: Recove
     private fun intent(name: String, p: JsonObject, before: JsonObject): Intent {
         val required = AlbpSchema.recoveryMethods + setOf("context.register", "context.status", "context.rebind",
             "operation.status", "receipt.get", "grant.status")
-        if (!store.methods.containsAll(required)) throw Offline()
+        // E2.1 §1 fences old submissions before registration. Only Lab can serialize
+        // resolution and check dead intermediates (§2). Never downgrade to legacy RPCs.
+        if (!store.labFenceReady() || !store.methods.containsAll(required)) throw Offline()
         permits(before)
         if (binding() != before || !live()) throw Offline()
         return Intent(fresh(), name, p, before, store.connection).also { store.record(it) }
@@ -162,30 +171,41 @@ internal class BindingRecovery(private val store: Store, private val rpc: Recove
         val committed = state.text("state") == "COMMITTED"
         require(!committed || "error_code" !in state)
         val rc = if (committed) receipt(state.text("receipt_id"), op.id) else null
-        if (op.connection == store.connection || !store.closed(op.connection)) throw Offline()
+        if (op.connection.isBlank() || op.connection == store.connection || !store.labFenceReady()) throw Offline()
+        if (op.before["task_id"] != JsonPrimitive(task) || !store.pinned(op.before)) throw Offline()
         if (op.method == "context.register") {
-            if (rc == null) throw Offline()
+            if (rc == null || "unresolved_operation_id" in observed) throw Offline()
             val ctx = binding().obj("latest")
-            require(rc["context_id"] == ctx["context_id"])
+            if (rc["context_id"] != ctx["context_id"]) throw Offline()
             return registered(op, ctx, rc)
         }
         require(op.method in setOf("context.rebind", "context.resume_binding"))
         val latest = identity(store.run.attempt.run, store.run.taskGeneration)
-        if (rc != null) return moved(op, rc, latest)
+        val before = op.before
+        val chain = before.items("unbound_attempts")
+        val p = op.params
+        if (chain.isEmpty() || chain.last() != before["latest"] || p["next"] != chain.last() ||
+            p["previous"] != before["owner"] || p["grants"] != before["grants"] || p["pending"] != before["pending"] ||
+            before["latest_task_generation"] != latest["task_generation"] || "unresolved_operation_id" in before ||
+            historical(latest, chain.last()) != op.connection) throw Offline()
+        if (op.method == "context.rebind") {
+            if (chain.size != 1 || "intermediate" in p) throw Offline()
+        } else if (chain.size < 2 || p["intermediate"] != JsonArray(chain.dropLast(1)) ||
+            p["expected_binding_generation"] != before["binding_generation"] || p["task_id"] != before["task_id"] ||
+            p["claim_id"] == null) throw Offline()
+        if (rc != null) {
+            if ("unresolved_operation_id" in observed) throw Offline()
+            return moved(op, rc, latest)
+        }
         val b = binding()
         if (b != observed) throw Offline()
         if (state.text("state") == "FAILED") {
             if (state["error_code"] == JsonPrimitive("REQUEST_CANCELLED")) error("Sealed; do not advance")
             throw Offline()
         }
-        require("receipt_id" !in state)
-        require(op.params["previous"] == b["owner"] && op.params["next"] == b["latest"] &&
-            op.params["grants"] == b["grants"] && op.params["pending"] == b["pending"])
-        sameResources(op.before, b)
-        require(op.before["unbound_attempts"] == b["unbound_attempts"] && store.pinned(b))
-        verify(JsonObject(b - "unresolved_operation_id"), latest)
-        require(b["unresolved_operation_id"] == null || b.text("unresolved_operation_id") == op.id)
-        if (state.text("state") != "UNKNOWN") throw Offline()
+        if (state.text("state") != "UNKNOWN" || "receipt_id" in state || "error_code" in state ||
+            JsonObject(b - "unresolved_operation_id") != before || !store.pinned(b)) throw Offline()
+        verify(before, latest)
         val resolve = intent("context.resolve_rebind", buildJsonObject {
             put("task_id", task); put("prior_operation_id", op.id)
         }, b)
@@ -193,6 +213,11 @@ internal class BindingRecovery(private val store: Store, private val rpc: Recove
         require(result.text("prior_operation_id") == op.id)
         val actual = result.obj("binding")
         require(actual.text("task_id") == task && actual.text("state") !in setOf("STOPPED", "BLOCKED"))
+        if (result.text("outcome") == "ABORTED") {
+            val sealedOp = request("operation.status", param("operation_id", op.id))
+            if (sealedOp.text("state") != "FAILED" || sealedOp["error_code"] != JsonPrimitive("REQUEST_CANCELLED") ||
+                "receipt_id" in sealedOp || actual != before || binding() != actual) throw Offline()
+        }
         store.confirm(resolve, actual, result)
         when (result.text("outcome")) {
             "COMMITTED" -> return moved(op, receipt(result.text("prior_receipt_id"), op.id), latest, actual)
@@ -210,7 +235,7 @@ internal class BindingRecovery(private val store: Store, private val rpc: Recove
             require(store.pinned(start))
             val current = identity(store.run.attempt.run, store.run.taskGeneration)
             verify(start, current)
-            if (!store.known(current, start.obj("latest"))) throw Offline()
+            historical(current, start.obj("latest"))
             require(start.items("unbound_attempts").size < 64)
             val next = identity(fresh(), store.run.taskGeneration + 1)
             require(binding() == start)
