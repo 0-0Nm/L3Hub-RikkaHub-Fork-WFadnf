@@ -733,9 +733,14 @@ private fun ChatPageContent(
         val key = source.layoutInfo.visibleItemsInfo.firstOrNull { it.index == source.firstVisibleItemIndex }?.key
         val index = explicitIndex ?: nodes.indexOfFirst { if (map) it.id == key else it.selectionKey.mapKey == key }
         if (index in nodes.indices) {
-            if (map) previewListState.requestScrollToItem(index)
-            else chatListState.requestScrollToItem(index)
+            if (map) {
+                val target = nodes[index].selectionKey
+                val filteredIndex = nodes.mapResults(selectionState.searchQuery).indexOfFirst { it.selectionKey == target }
+                if (filteredIndex < 0) selectionState.searchQuery = ""
+                previewListState.requestScrollToItem(if (filteredIndex < 0) index else filteredIndex)
+            } else chatListState.requestScrollToItem(index)
         }
+        if (!map && !selectionState.selecting) selectionState.searchQuery = ""
         previewMode = map
         if (selectionState.selecting || map) preferMap = map
     }
@@ -746,7 +751,7 @@ private fun ChatPageContent(
         if (selectionState.ranging) selectionState.stopRange() else selectionState.cancel()
     }
     LaunchedEffect(conversation.id, currentMessages.isEmpty()) {
-        if (currentMessages.isEmpty()) selectionState.cancel()
+        if (currentMessages.isEmpty() && selectionState.selecting) selectionState.cancel()
     }
     val nativeRequests by me.rerere.rikkahub.service.NativeApprovals.requests.collectAsStateWithLifecycle()
     val reviews = nativeRequests.filter { (t, _) ->
@@ -1421,7 +1426,8 @@ private fun ChatPageContent(
                         onExport = {
                             if (!selectionState.selecting) {
                                 if (preferMap) switchReadingMode(true)
-                                selectionState.start(latestConversation.messageNodes.map { it.selectionKey })
+                                val query = if (previewMode) selectionState.searchQuery else ""
+                                selectionState.start(latestConversation.messageNodes.mapResults(query).map { it.selectionKey })
                             }
                         },
                         onDelete = { showDeleteConfirm = true },
@@ -1516,13 +1522,15 @@ private fun ChatPageContent(
                             }
                         }
                         if (selectionState.selecting) {
-                            val ids = conversation.messageNodes.map { it.selectionKey }
                             Surface(color = MaterialTheme.colorScheme.surface) {
                                 Box(Modifier.fillMaxWidth().navigationBarsPadding().imePadding().padding(vertical = 4.dp),
                                     contentAlignment = Alignment.Center) {
-                                    ChatSelectionToolbar(selectionState, ids, previewMode,
+                                    ChatSelectionToolbar(selectionState, conversation.messageNodes, previewMode,
                                         switchMode = { switchReadingMode(!previewMode) },
-                                        onConfirm = { selectionState.confirm(latestConversation.messageNodes.map { it.selectionKey }) })
+                                        onConfirm = {
+                                            val now = vm.conversation.value
+                                            if (now.id == latestConversation.id) selectionState.confirm(now.messageNodes)
+                                        })
                                 }
                             }
                         }

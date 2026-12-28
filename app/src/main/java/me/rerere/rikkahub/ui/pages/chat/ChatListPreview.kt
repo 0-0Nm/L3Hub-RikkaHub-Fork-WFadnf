@@ -26,10 +26,8 @@ import androidx.compose.material3.Checkbox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
-import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -71,15 +69,14 @@ internal fun ChatListPreview(
     listState: LazyListState,
     onJumpToMessage: (Int) -> Unit,
 ) {
-    var searchQuery by remember(conversation.id) { mutableStateOf("") }
-    val query = searchQuery.trim()
+    val query = selection.searchQuery.trim()
     val nodes by rememberUpdatedState(conversation.messageNodes)
     val expanded = remember(conversation.id) { androidx.compose.runtime.mutableStateMapOf<MessageKey, Boolean>() }
     val filtered = remember(nodes, query) {
-        if (query.isEmpty()) nodes else nodes.filter { it.currentMessage.toText().contains(query, ignoreCase = true) }
+        nodes.mapResults(query)
     }
     LaunchedEffect(listState) {
-        snapshotFlow { searchQuery.trim() }.drop(1).collect { listState.scrollToItem(0) }
+        snapshotFlow { selection.searchQuery.trim() }.drop(1).collect { listState.scrollToItem(0) }
     }
 
     // 搜索框浮在列表上方固定不动；列表顶部留白放进 contentPadding，内容能滚到搜索框和透明标题栏下面并渐隐
@@ -133,7 +130,10 @@ internal fun ChatListPreview(
                 }
                 Surface(
                     onClick = {
-                        if (selection.selecting) selection.toggle(id, nodes.map { it.selectionKey }) else jump()
+                        if (selection.selecting) {
+                            selection.toggle(id, nodes.map { it.selectionKey },
+                                nodes.mapResults(selection.searchQuery).map { it.selectionKey })
+                        } else jump()
                     },
                     shape = MaterialTheme.shapes.medium,
                     color = if (checked) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainer,
@@ -159,8 +159,8 @@ internal fun ChatListPreview(
 
         PreviewSearchBar(
             onSelect = if (selection.selecting) null else ({ selection.start(emptyList()) }),
-            query = searchQuery,
-            onQueryChange = { searchQuery = it },
+            query = selection.searchQuery,
+            onQueryChange = { selection.searchQuery = it },
             resultCount = filtered.size,
             totalCount = nodes.size,
             modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = searchBarTop),

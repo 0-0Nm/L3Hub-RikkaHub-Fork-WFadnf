@@ -860,8 +860,7 @@ private fun ChatListNormal(
                     selectionState.cancel()
                 },
                 conversation = conversation,
-                selectedMessages = conversation.messageNodes.filter { it.selectionKey in selectedItems }.distinctBy { it.selectionKey }
-                    .map { it.currentMessage }
+                selectedMessages = selectionState.exportMessages
             )
 
             val captureProgress = LocalScrollCaptureInProgress.current
