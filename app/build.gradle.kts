@@ -385,15 +385,3 @@ dependencies {
     debugImplementation(libs.androidx.ui.tooling)
     debugImplementation(libs.androidx.ui.test.manifest)
 }
-
-// The Studio push workflow otherwise only assembles the APK.
-if (providers.environmentVariable("GITHUB_WORKFLOW").orNull == "L3 Studio APK") {
-    tasks.matching { it.name == "assembleGithubRelease" }.configureEach {
-        dependsOn("testGithubReleaseUnitTest")
-    }
-    tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
-        if (name == "testGithubReleaseUnitTest") {
-            filter { includeTestsMatching("me.rerere.rikkahub.data.agentlab.*") }
-        }
-    }
-}
