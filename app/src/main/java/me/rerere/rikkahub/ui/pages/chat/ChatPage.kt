@@ -929,9 +929,9 @@ private fun ChatPageContent(
                 messageQueue.guidances.isNotEmpty() || liveGuidanceClaims != null,
             preparedNote = preparedNote,
             preparedCandidate = preparedCandidate,
-            createRelay = { baseline, body, carry, title ->
+            createRelay = { baseline, body, carry, title, expected ->
                 val seed = preparedCandidate
-                vm.createRelay(baseline, body, carry, title).also {
+                vm.createRelay(baseline, body, carry, title, expected).also {
                     if (seed != null) HandoverCandidates.drop(baseline.id, seed)
                 }
             },

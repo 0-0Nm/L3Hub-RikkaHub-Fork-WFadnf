@@ -24,6 +24,25 @@ import me.rerere.rikkahub.data.ai.tools.relayUsers
 import me.rerere.rikkahub.data.ai.tools.HandoverCandidates
 import me.rerere.rikkahub.data.model.*
 
+internal data class RelayPreview(val label: String, val selection: RelaySelection? = null)
+
+@Composable
+internal fun relayPreview(source: Conversation): RelayPreview {
+    val current = me.rerere.rikkahub.ui.context.LocalSettings.current
+    val manager = org.koin.compose.koinInject<me.rerere.rikkahub.data.skills.SkillManager>()
+    return key(source.id, source.assistantId, source.config, source.lorebookIds, current) {
+        produceState(RelayPreview("正在核对模型与扩展…")) {
+            value = try {
+                val selection = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    source.relaySelection(current) { manager.listSkills().map { it.name } }
+                }
+                RelayPreview(selection.summary(), selection)
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) { RelayPreview("无法核对模型或扩展，请检查后重新预览") }
+        }.value
+    }
+}
+
 @Composable
 private fun RelayCard(content: @Composable ColumnScope.() -> Unit) {
     Surface(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 3.dp),
@@ -35,7 +54,7 @@ private fun RelayCard(content: @Composable ColumnScope.() -> Unit) {
 @Composable
 internal fun RelayStrip(source: Conversation, tokens: Int?, capacity: Int?, assistantName: String,
     proposal: Candidate?, blocker: () -> String?, prepare: (List<String>) -> Unit, edit: (Candidate) -> Unit,
-    create: suspend (Conversation, String, Boolean, String) -> Uuid, open: (Uuid) -> Unit) {
+    create: suspend (Conversation, String, Boolean, String, RelaySelection) -> Uuid, open: (Uuid) -> Unit) {
     if (source.parentConversationId != null) return
     val prefs = relayPrefs(LocalContext.current)
     val settings by observeRelaySettings(prefs)
@@ -60,7 +79,9 @@ internal fun RelayStrip(source: Conversation, tokens: Int?, capacity: Int?, assi
     val lifecycle by owner.lifecycle.currentStateFlow.collectAsState()
     val window = androidx.compose.ui.platform.LocalWindowInfo.current
     val resumed = androidx.lifecycle.Lifecycle.State.RESUMED
+    val extensions = relayPreview(source)
     val blocked = reason ?: when {
+        extensions.selection == null -> extensions.label
         lifecycle != resumed || !window.isWindowFocused -> "等待会话回到前台"
         !relayReady(source, source, false, false) -> "会话尚未就绪"
         else -> null
@@ -83,7 +104,7 @@ internal fun RelayStrip(source: Conversation, tokens: Int?, capacity: Int?, assi
         scope.launch {
             if (!safe(automatic) || !proposal.claim(automatic)) return@launch
             try {
-                val id = create(source, "含 AI 候选，需独立核对。\n" + handoverText(proposal.fields), false, proposal.title)
+                val id = create(source, "含 AI 候选，需独立核对。\n" + handoverText(proposal.fields), false, proposal.title, checkNotNull(extensions.selection))
                 val navigate = safe(automatic)
                 if (navigate) {
                     try { open(id) } catch (e: CancellationException) { throw e }
@@ -96,7 +117,7 @@ internal fun RelayStrip(source: Conversation, tokens: Int?, capacity: Int?, assi
             catch (_: Exception) { proposal.uncertain() }
         }
     }
-    LaunchedEffect(proposal, source, active, owner, window) {
+    LaunchedEffect(proposal, source, active, owner, window, extensions) {
         if (!active) return@LaunchedEffect
         val end = SystemClock.elapsedRealtime() + 5000L
         while (true) {
@@ -115,6 +136,7 @@ internal fun RelayStrip(source: Conversation, tokens: Int?, capacity: Int?, assi
             Column(Modifier.weight(1f)) {
                 Text("AI 接力候选 · " + proposal.title.ifBlank { "原会话标题续号" }, maxLines = 1,
                     overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleSmall)
+                if (extensions.selection != null) Text(extensions.label, style = MaterialTheme.typography.bodySmall)
                 Text(when {
                     uncertain -> "结果待核对，请打开预览检查本次目标"
                     busy -> "正在创建未发送草稿…"
@@ -194,7 +216,7 @@ internal fun RelayOptions(close: () -> Unit) {
                                 }
                         }
                     }
-                    Text("保留有效 MCP 勾选（含全关）和派发限制。只创建未发送的草稿，不复制凭据、工作区或单次审批。请先核实外部任务已结束。", style = MaterialTheme.typography.bodySmall)
+                    Text("保留有效 MCP、世界书和技能勾选（含全关）和派发限制。只创建未发送的草稿，不复制凭据、工作区或单次审批。请先核实外部任务已结束。", style = MaterialTheme.typography.bodySmall)
                     Text("上下文提醒", color = MaterialTheme.colorScheme.primary)
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text("接近模型上限时提醒", Modifier.weight(1f))

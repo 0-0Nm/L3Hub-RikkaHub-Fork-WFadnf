@@ -135,7 +135,10 @@ import me.rerere.rikkahub.data.model.getChatModelOf
 import me.rerere.rikkahub.data.model.getStoredAssistantOf
 import me.rerere.rikkahub.data.model.insertContextCheckpoint
 import me.rerere.rikkahub.data.model.isAwaitingToolApproval
-import me.rerere.rikkahub.data.model.relayModelConfig
+import me.rerere.rikkahub.data.model.RelaySelection
+import me.rerere.rikkahub.data.model.relaySelection
+import me.rerere.rikkahub.data.skills.SkillManager
+import org.koin.java.KoinJavaComponent.getKoin
 import me.rerere.rikkahub.data.model.relayTarget
 import me.rerere.rikkahub.data.model.isContextLimitReached
 import me.rerere.rikkahub.data.model.lastContextTokens
@@ -3181,7 +3184,12 @@ class ChatService(
         targetId.takeIf { source.parentConversationId == null && target.assistantId == source.assistantId && target.parentConversationId == null }
     }
 
-    internal suspend fun createRelay(source: Conversation, body: String, copyPlan: Boolean, title: String = ""): Uuid =
+    private fun resolveRelay(source: Conversation, settings: Settings) = source.relaySelection(settings) {
+        getKoin().get<SkillManager>().listSkills().map { it.name }
+    }
+
+    internal suspend fun createRelay(source: Conversation, body: String, copyPlan: Boolean, title: String,
+        expected: RelaySelection): Uuid =
         planLock(source.id).withLock {
             require(body.isNotBlank() && body.encodeToByteArray().size <= 128 * 1024)
             withLoadedSession(source.id, createIfMissing = false) { session ->
@@ -3211,12 +3219,14 @@ class ChatService(
                     val done = "done:$key"
                     if (state != null && state != pending && state != done) throw RelayUnresolved(id)
                     if (ledger.getString("owner:$key", null) != (if (state == null) null else owner)) throw RelayUnresolved(id)
-                    val selection = try { source.relayModelConfig(settingsStore.awaitLoaded()) }
-                    catch (e: IllegalStateException) {
+                    val resolved = try { resolveRelay(source, settingsStore.awaitLoaded()) }
+                    catch (e: Exception) {
                         if (e is CancellationException) throw e
                         if (state != null) throw RelayUnresolved(id)
-                        throw RelayBlocked("模型已变化、不可用或有提供商覆盖，请核对来源模型并重新选择")
+                        throw RelayBlocked("模型或扩展不可用，请核对来源后重新预览")
                     }
+                    requireRelay(resolved == expected, "模型或扩展选择已变化，请重新预览")
+                    val selection = resolved.config
                     if (state == pending) {
                         if (ledger.getString("route:$key", null) != selection.modelRoute) throw RelayUnresolved(id)
                     }
@@ -3234,7 +3244,9 @@ class ChatService(
                     if (existing != null) {
                         if (state == null || findRelay(source.id, id) != id) throw RelayUnresolved(id)
                         if (!(existing.config?.chatModelId == selection.chatModelId &&
-                            existing.config?.modelRoute == selection.modelRoute && existing.config?.relayIsolated == true
+                            existing.config?.modelRoute == selection.modelRoute && existing.config?.relayIsolated == true &&
+                            existing.lorebookIds == resolved.books && existing.config?.enabledSkills == selection.enabledSkills &&
+                            existing.config?.dispatchToolLimit == selection.dispatchToolLimit && existing.config?.mcpServers == selection.mcpServers
                         )) throw RelayUnresolved(id)
                         try { record406(done) } catch (_: Exception) { throw RelayUnresolved(id) }
                         return@withContext id
@@ -3252,7 +3264,7 @@ class ChatService(
                     val running = children.count { it == SUB_AGENT_STATE_RUNNING }
                     requireRelay(waiting == 0, "任务树中有 $waiting 个子任务等待审批")
                     requireRelay(running == 0, "仍有 $running 个子任务标记为运行中，请核对任务树")
-                    val target = try { source.relayTarget(copyPlan, title).copy(id = id, config = selection) }
+                    val target = try { resolved.applyTo(source.relayTarget(copyPlan, title)).copy(id = id) }
                     catch (_: IllegalArgumentException) {
                         throw RelayBlocked(if (copyPlan) "请检查清单层级、重复 ID、长度或标题" else "请检查新会话标题")
                     }
@@ -3267,8 +3279,8 @@ class ChatService(
                     }
                     withContext(NonCancellable) {
                         safe406()
-                        requireRelay(runCatching { source.relayModelConfig(settingsStore.settingsFlow.value) }.getOrNull() == selection,
-                            "接力模型或提供商已变化，请重新确认")
+                        requireRelay(runCatching { resolveRelay(source, settingsStore.settingsFlow.value) }.getOrNull() == resolved,
+                            "接力模型、提供商或扩展已变化，请重新确认")
                         requireRelay(drafts.getString(key, null) == draft, "目标草稿已变化，未覆盖")
                         requireRelay(drafts.edit().putString(key, body).commit(),
                             "目标草稿写入失败，请检查存储空间")

@@ -22,6 +22,54 @@ class RelayModelTest {
         mcpServers = setOf(Uuid.random()), enabledSkills = setOf("private"), builtInSearch = true, enableWebSearch = true,
     ))
 
+    @Test fun relayKeepsOnlyLiveReferencesAcrossFirstBindAndReload() {
+        val trigger = PromptInjection.RegexInjection(keywords = listOf("moon"), content = "secret-entry")
+        val book = Lorebook(entries = listOf(trigger, trigger.copy(id = Uuid.random(), enabled = false, constantActive = true)))
+        val off = Lorebook(enabled = false)
+        val other = Lorebook()
+        val defaults = settings.copy(lorebooks = listOf(book, off, other), assistants = listOf(
+            owner.copy(lorebookIds = setOf(other.id), enabledSkills = setOf("default"))))
+        val chat = source.copy(lorebookIds = setOf(book.id, off.id, Uuid.random()), config = source.config!!.copy(
+            enabledSkills = setOf("local", "builtin", "missing", "duplicate"), dispatchToolLimit = emptySet()))
+        val selected = chat.relaySelection(defaults) { listOf("local", "builtin", "duplicate", "duplicate", "default") }
+        assertEquals(2, selected.skippedBooks)
+        assertEquals(2, selected.skippedSkills)
+        assertTrue(selected.summary().contains("禁止调用"))
+        val target = selected.applyTo(chat.relayTarget(false))
+        val json = kotlinx.serialization.json.Json
+        val text = json.encodeToString(Conversation.serializer(), target)
+        assertTrue("secret-entry" !in text && "missing" !in text)
+        val reopened = json.decodeFromString(Conversation.serializer(), text)
+        for (row in listOf(target, reopened)) {
+            assertSame(row, row.bindConfig(defaults))
+            val effective = defaults.getAssistantOf(row)
+            assertEquals(setOf(book.id), effective.lorebookIds)
+            assertEquals(setOf("local", "builtin"), effective.enabledSkills)
+            assertEquals(emptySet<String>(), row.config?.dispatchToolLimit)
+            assertTrue(effective.allWorkspaceIds.isEmpty())
+            assertTrue(me.rerere.rikkahub.data.ai.transformers.collectLorebookInjections(
+                emptyList(), effective, defaults.lorebooks).isEmpty())
+            assertEquals(selected.config, row.relaySelection(defaults) { listOf("builtin", "local", "missing") }.config)
+        }
+    }
+
+    @Test fun legacyBindingVersusExplicitOffAndAmbiguousBooks() {
+        val book = Lorebook()
+        val legacy = Lorebook()
+        val defaults = settings.copy(lorebooks = listOf(book, legacy), assistants = listOf(owner.copy(
+            lorebookIds = setOf(book.id), enabledSkills = setOf("default"))))
+        val unbound = source.copy(config = null)
+        val inherited = unbound.relaySelection(defaults) { listOf("default") }
+        assertEquals(setOf(book.id), inherited.books)
+        assertEquals(setOf("default"), inherited.config.enabledSkills)
+        assertEquals(setOf(legacy.id), unbound.copy(lorebookIds = setOf(legacy.id))
+            .relaySelection(defaults) { emptyList() }.books)
+        assertTrue(unbound.relaySelection(defaults.copy(lorebooks = listOf(book, book))) { emptyList() }.books.isEmpty())
+        val closed = source.copy(config = ConversationConfig()).relaySelection(defaults) { error("no lookup") }
+        assertTrue(closed.books.isEmpty() && closed.config.enabledSkills.isEmpty())
+        assertEquals("世界书 全关 · 技能 全关", closed.summary())
+    }
+
     @Test fun relayFreezesEffectiveServersAndDispatchCeiling() {
         val on = me.rerere.rikkahub.data.ai.mcp.McpServerConfig.StreamableHTTPServer()
         val off = on.copy(id = Uuid.random(), commonOptions = on.commonOptions.copy(enable = false))

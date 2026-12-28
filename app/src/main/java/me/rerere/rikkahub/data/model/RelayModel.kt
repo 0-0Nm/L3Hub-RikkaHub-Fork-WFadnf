@@ -55,3 +55,36 @@ internal fun Conversation.relayModelConfig(settings: Settings): ConversationConf
         mcpServers = servers, dispatchToolLimit = config?.dispatchToolLimit?.toSet(),
     )
 }
+
+// Only references cross the boundary. Entries and skill bodies are resolved at request time.
+internal data class RelaySelection(
+    val config: ConversationConfig,
+    val books: Set<Uuid>,
+    val skippedBooks: Int,
+    val skippedSkills: Int,
+) {
+    fun applyTo(target: Conversation) = target.copy(config = config, lorebookIds = books)
+
+    fun summary(): String {
+        fun count(kept: Int, skipped: Int) = if (kept + skipped == 0) "全关"
+            else "保留 $kept" + if (skipped == 0) "" else "，不可用 $skipped"
+        val restricted = config.enabledSkills.isNotEmpty() && config.dispatchToolLimit?.contains("use_skill") == false
+        return "世界书 ${count(books.size, skippedBooks)} · 技能 ${count(config.enabledSkills.size, skippedSkills)}" +
+            if (restricted) "（派发限制禁止调用）" else ""
+    }
+}
+
+internal fun Conversation.relaySelection(settings: Settings, catalog: () -> List<String>): RelaySelection {
+    val isolated = relayModelConfig(settings)
+    // Match loadConversation/bindConfig, including legacy per-chat lorebooks. Never
+    // use ifEmpty on a bound chat: an empty selection overrides assistant defaults.
+    val bound = if (config == null) bindConfig(settings) else this
+    val books = bound.lorebookIds.filterTo(linkedSetOf()) { id ->
+        settings.lorebooks.singleOrNull { it.id == id }?.enabled == true
+    }
+    val requested = checkNotNull(bound.config).enabledSkills
+    val counts = if (requested.isEmpty()) emptyMap() else catalog().groupingBy { it }.eachCount()
+    val skills = requested.filterTo(linkedSetOf()) { it.isNotBlank() && counts[it] == 1 }
+    return RelaySelection(isolated.copy(enabledSkills = skills), books,
+        bound.lorebookIds.size - books.size, requested.size - skills.size)
+}

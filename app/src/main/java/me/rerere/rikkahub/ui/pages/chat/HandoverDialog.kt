@@ -29,7 +29,7 @@ import me.rerere.rikkahub.data.ai.tools.HandoverCandidates
 
 @Composable
 internal fun HandoverDialog(conversation: Conversation, assistantName: String, blocked: Boolean,
-    createRelay: suspend (Conversation, String, Boolean, String) -> kotlin.uuid.Uuid,
+    createRelay: suspend (Conversation, String, Boolean, String, RelaySelection) -> kotlin.uuid.Uuid,
     preparedNote: List<String>?,
     verifyPrior: suspend (kotlin.uuid.Uuid, kotlin.uuid.Uuid) -> Boolean,
     findRelay: suspend (kotlin.uuid.Uuid) -> kotlin.uuid.Uuid?,
@@ -174,9 +174,12 @@ internal fun HandoverDialog(conversation: Conversation, assistantName: String, b
     val filled = fields.count { it.isNotBlank() }
     val stale = tasksFrom != null && tasksFrom != conversation.todos
     val oversized = remember(body) { body != null && body.encodeToByteArray().size > 131072 }
+    val extensions = if (body != null) relayPreview(baseline) else null
+    LaunchedEffect(extensions) { armed = false }
     val issue = when {
         body == null -> null
         uncertain -> if (unresolvedTarget != null) "结果待核实，请核对本次目标，勿重复创建" else "暂时无法确认，请先检查会话列表"
+        extensions?.selection == null -> extensions?.label ?: "等待核对扩展"
         stale -> "清单已变更，请返回编辑，重新填入或手动核对未做栏。"
         oversized -> "正文超过 128 KiB，请缩短后接力。仍可导出。"
         !relayReady(conversation, baseline, blocked, false) -> "会话已变化或有生成、审批、排队或引导。处理后请重新预览。"
@@ -387,6 +390,8 @@ internal fun HandoverDialog(conversation: Conversation, assistantName: String, b
                             if (extra.isNotBlank()) Text(extra.lines().joinToString("\n") { it.removePrefix("## ").replaceFirst(Regex("^- "), "• ") })
                         }
                         HorizontalDivider()
+                        Text(extensions?.label.orEmpty(), color = colors.primary)
+                        Text("仅沿用选择，世界书按原规则匹配新上下文，技能按需加载；不可用项跳过。")
                         Text("沿用当前助手、可核实的模型及有效原文件夹。保留有效 MCP 勾选（含全关）和派发限制。仅保存草稿，不复制历史、附件、凭据、工作区或单次审批。")
                     }
                 }
@@ -452,7 +457,7 @@ internal fun HandoverDialog(conversation: Conversation, assistantName: String, b
                                     scope.launch {
                                         try {
                                             notice = ""
-                                            val id = createRelay(baseline, body, copyPlan, successor)
+                                            val id = createRelay(baseline, body, copyPlan, successor, checkNotNull(extensions?.selection))
                                             created = id
                                             onCreated(id)
                                         } catch (e: CancellationException) { throw e }
