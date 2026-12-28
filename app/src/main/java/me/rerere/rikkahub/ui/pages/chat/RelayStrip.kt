@@ -125,7 +125,7 @@ internal fun RelayStrip(source: Conversation, tokens: Int?, capacity: Int?, assi
                     paused && eligible -> "已暂停 · 恢复后重新计时 5 秒"
                     proposal.fields.last().isNotBlank() -> "在途栏有内容 · 请先核对"
                     proposal.requested && mode == 2 -> "无有效预约 · 仅手动确认"
-                    else -> "AI 候选 · 默认不带清单，不继承审批"
+                    else -> "AI 候选 · 保留有效 MCP 选择及派发限制，默认不带清单，不继承审批"
                 }, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             if (auto) TextButton(onClick = { proposal.pause() }) { Text("暂停") }
@@ -194,7 +194,7 @@ internal fun RelayOptions(close: () -> Unit) {
                                 }
                         }
                     }
-                    Text("只创建未发送的草稿，不继承单次审批。请先核实外部任务已结束。", style = MaterialTheme.typography.bodySmall)
+                    Text("保留有效 MCP 勾选（含全关）和派发限制。只创建未发送的草稿，不复制凭据、工作区或单次审批。请先核实外部任务已结束。", style = MaterialTheme.typography.bodySmall)
                     Text("上下文提醒", color = MaterialTheme.colorScheme.primary)
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text("接近模型上限时提醒", Modifier.weight(1f))

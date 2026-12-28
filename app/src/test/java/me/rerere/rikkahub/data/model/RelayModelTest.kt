@@ -22,6 +22,24 @@ class RelayModelTest {
         mcpServers = setOf(Uuid.random()), enabledSkills = setOf("private"), builtInSearch = true, enableWebSearch = true,
     ))
 
+    @Test fun relayFreezesEffectiveServersAndDispatchCeiling() {
+        val on = me.rerere.rikkahub.data.ai.mcp.McpServerConfig.StreamableHTTPServer()
+        val off = on.copy(id = Uuid.random(), commonOptions = on.commonOptions.copy(enable = false))
+        val defaults = settings.copy(assistants = listOf(owner.copy(mcpServers = setOf(on.id))),
+            mcpServers = listOf(on, off))
+        assertEquals(setOf(on.id), source.copy(config = null).relayModelConfig(defaults).mcpServers)
+        val closed = source.copy(config = ConversationConfig(dispatchToolLimit = emptySet()))
+        val target = closed.relayModelConfig(defaults)
+        assertTrue(target.mcpServers.isEmpty())
+        assertEquals(emptySet<String>(), target.dispatchToolLimit)
+        val limit = setOf("todo_read")
+        val mixed = source.copy(config = source.config!!.copy(
+            mcpServers = setOf(on.id, off.id, Uuid.random()), dispatchToolLimit = limit))
+        assertEquals(target.copy(chatModelId = chosen.id, modelRoute = defaults.modelRouteFor(chosen.id),
+            mcpServers = setOf(on.id), dispatchToolLimit = limit), mixed.relayModelConfig(defaults))
+        assertTrue(mixed.relayModelConfig(defaults.copy(mcpServers = listOf(on, on))).mcpServers.isEmpty())
+    }
+
     @Test fun relayPinsOnlyTheActualSelection() {
         val config = source.relayModelConfig(settings)
         assertEquals(ConversationConfig(chatModelId = chosen.id, modelRoute = settings.modelRouteFor(chosen.id),

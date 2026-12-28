@@ -147,7 +147,8 @@ class ChatRequestFactory(
         workspaceRepository.getById(it.toString())?.copy(lastAccessAt = null)
     }
 
-    internal suspend fun scopeFailure(scope: ToolScope, chat: Conversation, name: String, fallback: Boolean): String? {
+    internal suspend fun scopeFailure(scope: ToolScope, chat: Conversation, name: String, fallback: Boolean,
+        independent: Boolean = false): String? {
         if (chat.id != scope.chatId || chat.parentConversationId != scope.parent || chat.subAgentTask != scope.task ||
             chat.customSystemPrompt != scope.prompt || chat.currentMessages.lastOrNull {
                 it.role == me.rerere.ai.core.MessageRole.USER
@@ -155,13 +156,19 @@ class ChatRequestFactory(
         val binding = folderRepository.workspaceBindingOf(chat)
         if (scope.folder != chat.folderId || scope.binding != binding) return "工作区绑定变化"
         val assistant = scope.settings.getAssistantOf(chat).withWorkspaceBinding(binding)
-        if (assistant != scope.assistant || assistant.allWorkspaceIds.toList() != scope.assistant.allWorkspaceIds.toList() ||
+        val checked = if (independent) assistant.copy(mcpServers = scope.assistant.mcpServers) else assistant
+        if (checked != scope.assistant || assistant.allWorkspaceIds.toList() != scope.assistant.allWorkspaceIds.toList() ||
             scope.settings.getChatModelOf(chat) != scope.model || scope.config?.copy(
                 liveGuidance = null, liveGuidances = emptyList(), liveGuidanceArchive = emptyList()
-            ) != chat.config?.copy(liveGuidance = null, liveGuidances = emptyList(), liveGuidanceArchive = emptyList())
+            ) != chat.config?.let { current -> current.copy(
+                mcpServers = if (independent) scope.config?.mcpServers.orEmpty() else current.mcpServers,
+                liveGuidance = null, liveGuidances = emptyList(), liveGuidanceArchive = emptyList()) }
         ) return "会话权限变化"
         if (chat.effectiveWorkspaceCwds(assistant) != scope.cwd) return "工作目录变化"
-        val count = chatToolFactory.createTools(settings = scope.settings, assistant = assistant,
+        // Rebuild the local registration without discovering/validating unrelated MCP tools.
+        val count = chatToolFactory.createTools(
+            settings = if (independent) scope.settings.copy(mcpServers = emptyList()) else scope.settings,
+            assistant = assistant,
             model = scope.model, workspaceCwds = scope.cwd, conversationId = chat.id,
             isSubAgentConversation = chat.parentConversationId != null, backupRun = scope.backupRun
         ).count { it.name == name }

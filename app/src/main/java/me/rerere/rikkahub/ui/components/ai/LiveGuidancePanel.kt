@@ -70,6 +70,14 @@ internal fun guidanceRows(images: Boolean, text: Boolean) = when {
     else -> 1.5f
 }
 
+internal fun guidanceSummary(entries: List<LiveGuidance>): String = buildString {
+    append("展开引导 ${entries.size}")
+    val waiting = entries.count { it.delivery == LiveGuidanceDelivery.WAITING }
+    val missed = entries.count { it.delivery == LiveGuidanceDelivery.NOT_USED }
+    if (waiting > 0) append(" · 等待送达 $waiting")
+    if (missed > 0) append(" · 未送达 $missed")
+}
+
 internal fun guidanceAnchor(entries: List<LiveGuidance>) =
     entries.indexOfFirst { it.delivery == LiveGuidanceDelivery.NOT_USED }.takeIf { it >= 0 }
         ?: entries.indexOfFirst { it.delivery == LiveGuidanceDelivery.WAITING }.coerceAtLeast(0)
@@ -98,7 +106,7 @@ fun LiveGuidanceRows(
         var folded by remember { mutableStateOf(false) }
         if (folded) {
             TextButton(onClick = { folded = false }, modifier = modifier.fillMaxWidth()) {
-                Text("展开引导 ${entries.size} · 未送达 $missed")
+                Text(guidanceSummary(entries), style = MaterialTheme.typography.labelMedium)
             }
         } else {
             LaunchedEffect(entries[anchor].id, anchor, missed, visibleRows, density) {

@@ -1971,14 +1971,15 @@ class ChatService(
     // ---- 处理工具调用审批 ----
 
     private suspend fun permissionFailure(scope: ToolScope, chat: Conversation, name: String,
-        fallback: Boolean = false): String? = try {
+        fallback: Boolean = false, auto: Boolean = false): String? = try {
+        val independent = independentAuto(name, auto, fallback)
         when {
             chat.assistantId != scope.assistant.id -> "助手身份变化"
             chat.config?.dispatchToolLimit?.contains(name) == false -> "超出授权范围"
             else -> kotlinx.coroutines.withContext(Dispatchers.IO) {
-                requestFactory.scopeFailure(scope, chat, name, fallback)
+                requestFactory.scopeFailure(scope, chat, name, fallback, independent)
             }
-                ?: approvalSettingsFailure(scope.settings, settingsStore.settingsFlow.value, scope.assistant, name)
+                ?: approvalSettingsFailure(scope.settings, settingsStore.settingsFlow.value, scope.assistant, name, auto, fallback)
         }
     } catch (e: CancellationException) {
         throw e
@@ -2246,7 +2247,7 @@ class ChatService(
                             !fallback && turn.tools.count { it.name == call.toolName } != 1 -> "工具不可用或不唯一"
                             live.id != conversationId || live.parentConversationId != conversation.parentConversationId ||
                                 live.assistantId != conversation.assistantId || live.subAgentTask != conversation.subAgentTask -> "执行身份变化"
-                            call.approvalState == ToolApprovalState.Auto -> permissionFailure(turn.scope, live, call.toolName, fallback)
+                            call.approvalState == ToolApprovalState.Auto -> permissionFailure(turn.scope, live, call.toolName, fallback, auto = true)
                             permit == null -> "缺少一次性许可"
                             fallback || permit.node != replyNodeId || permit.reply != message.id ||
                                 !permit.matches(live, ToolApprovalState.Approved) || !permit.sameCall(call) -> "任务或调用变化"
@@ -2257,11 +2258,12 @@ class ChatService(
                                 ?: if (!permit.live()) "许可过期" else null
                         } ?: session.state.value.let { latest ->
                             // Parallel starts update timestamps while scope checks suspend.
-                            if (!live.sameExecutionContext(latest) ||
+                            if (!live.sameExecutionContext(latest, independentAuto(call.toolName,
+                                    call.approvalState == ToolApprovalState.Auto, fallback)) ||
                                 (permit != null && !permit.matches(latest, ToolApprovalState.Approved))
                             ) "执行会话变化" else null
                         }
-                        failure?.also { reviewError(conversationId, it) }
+                        failure
                     })
                     runAgent(guarded, hooks).flowOn(Dispatchers.IO).collect { event ->
                         when (event) {
@@ -2368,7 +2370,7 @@ class ChatService(
             session.noteGenerationFailure(currentCoroutineContext()[Job], e)
             session.inbox.pause()
             DevelopmentBackup.abandon(context, runId, "工具需重新审批")
-            reviewError(conversationId, "工具执行受阻")
+            reviewError(conversationId, e.reason)
             return TurnResult.Failed
         } catch (e: InvalidMcpServerNamesException) {
             session.noteGenerationFailure(currentCoroutineContext()[Job], e)
@@ -3727,13 +3729,28 @@ internal fun matchesStopTurn(expected: Job, current: Job?): Boolean =
     expected === current && expected.isActive
 
 // In-memory only. The model can nominate a pending ticket, never mint or consume a permit.
-// Normalize only known presentation fields. Unknown settings stay in the comparison.
-internal fun approvalSettingsFailure(base: Settings, live: Settings, assistant: Assistant, name: String): String? {
+// Closed set of native registrations. No prefix inference, executor fallback or delegated authority.
+private val independentTools = setOf(
+    "get_time_info", "eval_javascript", "chart_display", "recent_chats", "conversation_search", "conversation_read",
+    "memory_read", "memory_list", "memory_write", "memory_str_replace", "memory_append", "memory_delete",
+    "todo_read", "todo_write", "todo_update", "todo_append", "todo_edit", "use_skill", "search_web", "scrape_web",
+    "workspace_read_file", "workspace_write_file", "workspace_edit_file", "workspace_apply_patch",
+    "workspace_list", "workspace_glob", "workspace_grep", "workspace_repo_map", "workspace_git", "workspace_test",
+    "workspace_shell", "workspace_shell_output", "workspace_shell_kill",
+)
+
+internal fun independentAuto(name: String, auto: Boolean, fallback: Boolean) =
+    auto && !fallback && name in independentTools
+
+internal fun approvalSettingsFailure(base: Settings, live: Settings, assistant: Assistant, name: String,
+    auto: Boolean = false, fallback: Boolean = false): String? {
+    val independent = independentAuto(name, auto, fallback)
     val owner = base.assistants.singleOrNull { it.id == assistant.id } ?: return "助手身份失效"
-    if (live.assistants.singleOrNull { it.id == assistant.id } != owner) return "助手权限变化"
+    val current = live.assistants.singleOrNull { it.id == assistant.id } ?: return "助手身份失效"
+    if ((if (independent) current.copy(mcpServers = owner.mcpServers) else current) != owner) return "助手权限变化"
     if (name in setOf("dispatch_sub_agent", "await_sub_agent", "request_child_review") &&
         live.assistants != base.assistants) return "派发权限变化"
-    for (id in assistant.mcpServers + owner.mcpServers) {
+    if (!independent) for (id in assistant.mcpServers + owner.mcpServers) {
         val server = base.mcpServers.singleOrNull { it.id == id } ?: return "MCP 配置失效"
         if (live.mcpServers.singleOrNull { it.id == id } != server) return "MCP 权限变化"
     }
@@ -3745,9 +3762,10 @@ internal fun approvalSettingsFailure(base: Settings, live: Settings, assistant: 
     return if (normalized == base) null else "配置变化"
 }
 
-private fun Conversation.sameExecutionContext(other: Conversation) =
+private fun Conversation.sameExecutionContext(other: Conversation, independent: Boolean = false) =
     id == other.id && assistantId == other.assistantId && parentConversationId == other.parentConversationId &&
-        subAgentTask == other.subAgentTask && config == other.config && folderId == other.folderId &&
+        subAgentTask == other.subAgentTask && folderId == other.folderId &&
+        config == (if (independent) other.config?.copy(mcpServers = config?.mcpServers.orEmpty()) else other.config) &&
         customSystemPrompt == other.customSystemPrompt && modeInjectionIds == other.modeInjectionIds &&
         lorebookIds == other.lorebookIds && workspaceCwd == other.workspaceCwd && workspaceCwds == other.workspaceCwds &&
         currentMessages.lastOrNull { it.role == MessageRole.USER }?.id ==

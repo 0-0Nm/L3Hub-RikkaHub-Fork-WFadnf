@@ -46,5 +46,12 @@ internal fun Conversation.relayModelConfig(settings: Settings): ConversationConf
     check((config?.modelRoute == null || config.modelRoute == route) && settings.getChatModelOf(this)?.id == selected) {
         "模型或提供商已变化，请重新选择模型后再接力"
     }
-    return ConversationConfig(chatModelId = selected, modelRoute = route, relayIsolated = true)
+    // A bound empty selection is intentional. Never inherit server objects or grants.
+    val servers = (config?.mcpServers ?: assistant.mcpServers).filterTo(linkedSetOf()) { id ->
+        settings.mcpServers.singleOrNull { it.id == id }?.commonOptions?.enable == true
+    }
+    return ConversationConfig(
+        chatModelId = selected, modelRoute = route, relayIsolated = true,
+        mcpServers = servers, dispatchToolLimit = config?.dispatchToolLimit?.toSet(),
+    )
 }

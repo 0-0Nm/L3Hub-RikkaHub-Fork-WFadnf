@@ -14,6 +14,24 @@ import org.junit.Test
 import kotlin.uuid.Uuid
 
 class ConversationMessagesTest {
+    @Test fun onlyKnownNativeAutoIgnoresMcpChurn() {
+        val server = me.rerere.rikkahub.data.ai.mcp.McpServerConfig.SseTransportServer()
+        val owner = Assistant(mcpServers = setOf(server.id))
+        val base = me.rerere.rikkahub.data.datastore.Settings(assistants = listOf(owner), mcpServers = listOf(server))
+        val next = base.copy(mcpServers = emptyList())
+        fun failure(name: String, auto: Boolean = true, fallback: Boolean = false, current: Assistant = owner) =
+            me.rerere.rikkahub.service.approvalSettingsFailure(base, next.copy(assistants = listOf(current)),
+                owner, name, auto, fallback)
+        assertNull(failure("todo_write"))
+        assertNull(failure("workspace_read_file", current = owner.copy(mcpServers = emptySet())))
+        assertEquals("助手权限变化", failure("todo_write", current = owner.copy(planMode = !owner.planMode)))
+        assertEquals("MCP 权限变化", failure("todo_write", auto = false))
+        assertEquals("MCP 权限变化", failure("todo_write", fallback = true))
+        for (name in listOf("mcp__x__todo_write", "dispatch_sub_agent", "workspace_unknown", "request_child_review")) {
+            assertEquals("MCP 权限变化", failure(name))
+        }
+    }
+
     @Test
     fun `approval tolerates only known cosmetic and unrelated changes`() {
         val owner = Assistant()

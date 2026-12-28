@@ -30,18 +30,31 @@ private const val EMPTY_TOOL_OUTPUT = "(no output)"
 
 private class StreamChunkHandlingException(override val cause: Throwable) : RuntimeException(cause)
 
-class ToolReviewRequired : IllegalStateException("工具授权失效，需重新审批")
+private val reviewReasons = setOf(
+    "工具不可用", "参数无效", "调用标识不唯一", "缺少用户许可", "工具不可用或不唯一", "执行身份变化",
+    "缺少一次性许可", "任务或调用变化", "执行范围变化", "许可过期", "执行会话变化", "助手身份变化",
+    "超出授权范围", "权限无法核实", "任务变化", "工作区绑定变化", "会话权限变化", "工作目录变化",
+    "工作区权限变化", "助手身份失效", "助手权限变化", "派发权限变化", "MCP 配置失效", "MCP 权限变化",
+    "配置变化", "许可失效",
+)
+
+private fun safeReviewReason(value: String) = value.takeIf { it in reviewReasons } ?: "工具授权失效"
+
+class ToolReviewRequired(detail: String = "工具授权失效") : IllegalStateException("${safeReviewReason(detail)}，需重新审批") {
+    val reason = safeReviewReason(detail)
+}
 
 internal class AgentLoop(
     private val request: AgentRequest,
     private val hooks: AgentHooks,
     private val events: FlowCollector<AgentEvent>,
 ) {
-    private val reviewBlocked = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val reviewBlocked = java.util.concurrent.atomic.AtomicReference<String?>(null)
 
     private fun requireReview(reason: String): List<UIMessagePart> {
-        reviewBlocked.set(true)
-        return errorOutput("$reason，需重新审批；请勿自动重试")
+        val safe = safeReviewReason(reason)
+        reviewBlocked.compareAndSet(null, safe)
+        return errorOutput("$safe，需重新审批；请勿自动重试")
     }
 
     private val history: List<UIMessage>
@@ -89,13 +102,13 @@ internal class AgentLoop(
             if (current != null && current.getTools().any { !it.isExecuted }) {
                 if (request.admitCall != null) {
                     val ids = current.getTools().map { it.toolCallId }
-                    check(ids.none { it.isBlank() } && ids.distinct().size == ids.size) { "调用标识不唯一，需重新审批" }
+                    if (ids.any { it.isBlank() } || ids.distinct().size != ids.size) throw ToolReviewRequired("调用标识不唯一")
                 }
                 val pending = requestApprovals(current)
                 if (pending.isNotEmpty()) return finish(AgentFinishReason.AwaitingApproval(pending))
                 executeTools()
                 checkpoint()
-                if (reviewBlocked.get()) throw ToolReviewRequired()
+                reviewBlocked.get()?.let { throw ToolReviewRequired(it) }
                 toolsExecuted = true
             } else if (current != null && steps > 0) {
                 return finish(AgentFinishReason.Completed)
