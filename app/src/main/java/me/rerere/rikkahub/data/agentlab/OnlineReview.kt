@@ -180,6 +180,126 @@ internal class OnlineReview(
         }
     }
 
+    // These messages never pass through generic bridge exchange. Each RPC binds the live E2 connection.
+    private fun firstRpc(method: String, params: JsonObject, live: () -> Boolean): JsonObject = synchronized(this) {
+        check(live() && instant())
+        attest()
+        val reply = rpc(method, params, fence = live)
+        check(live() && instant() && reply["ok"] == JsonPrimitive(true))
+        reply.obj("result")
+    }
+
+    private fun requestStream(live: () -> Boolean): Boolean {
+        val paged = "bridge.health_page" in methods
+        var cursor: String? = null
+        val seen = mutableSetOf<String>()
+        var last = ""
+        var readyStream = false
+        do {
+            val page = if (paged) firstRpc("bridge.health_page", buildJsonObject {
+                put("limit", 32); cursor?.let { put("cursor", it) }
+            }, live) else firstRpc("bridge.health", buildJsonObject {}, live)
+            if (page.text("state") != "READY") return false
+            for (item in page.getValue("streams").jsonArray) {
+                val row = item.jsonObject
+                val id = row.text("stream_id")
+                if (paged && id <= last) return false
+                last = id
+                if (row.text("state") == "OPEN" && JsonPrimitive("workspace.requested") in row.getValue("event_types").jsonArray &&
+                    row.number("high_water") < AlbpSchema.LAST_SEQUENCE) readyStream = true
+            }
+            cursor = page["next_cursor"]?.jsonPrimitive?.content
+            if (cursor != null && (!seen.add(cursor) || seen.size > 64)) return false
+        } while (cursor != null)
+        return readyStream
+    }
+
+    private fun emptyNow(slot: AlbpInbox.Slot, live: () -> Boolean): Boolean {
+        val run = slot.run
+        if (slot.connection != connection || run.phase != LocalPhase.REGISTERED || run.scope.principalType != "WORKER") return false
+        val c = firstRpc("context.status", buildJsonObject { put("context_id", slot.ctx.text("context_id")) }, live)
+        val b = firstRpc("context.binding_status", buildJsonObject { put("task_id", run.attempt.task) }, live)
+        return c["identity"] == registeredIdentity(run) && c["ctx"] == slot.ctx && c.text("state") == "REGISTERED" &&
+            c.getValue("request_ids").jsonArray.isEmpty() && c.getValue("grant_ids").jsonArray.isEmpty() &&
+            emptyWorkspace(b, slot.ctx, run.attempt.task, run.taskGeneration)
+    }
+
+    fun offer(db: AlbpInbox, input: WorkspaceInput, current: () -> Boolean): WorkspaceOffer? {
+        val run = input.run
+        if (run.scope.principalType != "WORKER" || input.route != route || input.hash != digest ||
+            !current() || !instant() || !health()) return null
+        val slot = db.firstSlotFor(run) ?: return null
+        fun live() = current() && instant() && db.firstSlotFor(run) == slot
+        if (slot.operation != null) return WorkspaceOffer(this, input, slot, emptySet())
+        if (!methods.containsAll(setOf("call.issue", "operation.status", "receipt.get", "request.status",
+                "context.status", "context.binding_status", "bridge.capabilities")) || !emptyNow(slot, ::live)) return null
+        val caps = firstRpc("bridge.capabilities", buildJsonObject {}, ::live)
+        val options = AlbpMcp.requestScope(input.policy, caps)
+        if (options.isEmpty() || !requestStream(::live) || !live()) return null
+        return WorkspaceOffer(this, input, slot, options)
+    }
+
+    fun submitFirst(db: AlbpInbox, offer: WorkspaceOffer, request: AlbpMcp.Action.Request?,
+                    current: () -> Boolean, refresh: () -> Boolean): Boolean {
+        val input = offer.input
+        val slot = offer.slot
+        val expected = slot.run
+        fun active() = current() && instant()
+        if (offer.session !== this || input.route != route || input.hash != digest || expected != input.run ||
+            !active() || !refresh() || !health() || db.firstSlotFor(expected) != slot) return false
+        var pending = slot
+        if (request != null) {
+            if (slot.operation != null || !offer.options.containsAll(request.requested) || request.requested.isEmpty() ||
+                !AlbpMcp.validInput(request.reason, request.duration)) return false
+            val permit = object : AlbpMcp.FirstLease {
+                override val profile = AlbpSchema.PROFILE
+                override val studio = route.studio
+                override val lab = route.peer.instance
+                override val pairing = route.pairing
+                override val generation = route.peer.generation
+                override fun authorizedBridge(method: String, params: JsonObject, operation: String?) = null
+                override fun local(run: StudioRun, ctx: JsonObject) = input.policy
+                override fun online(run: StudioRun, route: PairRoute, ctx: JsonObject) =
+                    active() && run == expected && route == input.route && ctx == slot.ctx
+                override fun permits(run: StudioRun, ctx: JsonObject, action: AlbpMcp.Action, grant: JsonObject?) =
+                    action === request && grant == null
+                override fun request(run: StudioRun, ref: UUID): String? = null
+                override fun current(run: StudioRun, claim: AlbpInbox.Operation?) =
+                    active() && pending.operation == claim && db.firstSlotFor(run) == pending
+                override fun take(run: StudioRun, revision: AlbpInbox.Revision): AlbpInbox.Operation? {
+                    if (run != expected || revision.ref != request.ref || !active() || !refresh()) return null
+                    var op: AlbpInbox.Operation? = null
+                    if (!pin(input.route, input.hash) {
+                            if (active()) op = db.claimFirst(slot, revision)
+                            op != null
+                        }) return null
+                    pending = slot.copy(operation = op)
+                    return op
+                }
+                override fun checked(method: String, params: JsonObject, live: () -> Boolean): JsonObject {
+                    check(method in setOf("bridge.capabilities", "context.status", "call.issue"))
+                    if (method == "call.issue") {
+                        val tool = params.text("tool")
+                        check(params["ctx"] == slot.ctx && tool in setOf("initialize", "notifications/initialized", "tools/list", "workspace_request"))
+                        check(if (tool == "workspace_request") params.text("business_operation_id") == pending.operation?.id
+                            else pending.operation == null)
+                        check(refresh() && requestStream(live) && emptyNow(slot, live) && live())
+                    }
+                    return firstRpc(method, params, live)
+                }
+            }
+            val response = AlbpMcp.first(expected, input.route, permit, slot.ctx, request)
+            if (response.status == AlbpMcp.Status.ACCEPTED && response.result?.text("state") != "PENDING") return false
+        }
+        // Reopening an uncertain operation can reach only these Binder reads, never a ticket or POST.
+        if (pending.operation == null || !active() || !refresh()) return false
+        fun live() = active() && db.firstSlotFor(expected) == pending
+        val proof = PendingWorkspace.verify(pending, input.route) { method, key, id ->
+            firstRpc(method, buildJsonObject { put(key, id) }, ::live)
+        } ?: return false
+        return live() && refresh() && pin(input.route, input.hash) { db.parkFirst(pending, proof, ::active) }
+    }
+
     @Synchronized fun inspectBinding(target: LocalReview.Target, current: () -> Boolean): String? {
         val run = target.row.run ?: return null
         if (target.row.kind != "RECOVERY" || target.row.key != run.attempt.task || target.row.stale || target.row.stopped ||
@@ -308,6 +428,65 @@ internal class OnlineReview(
                 outcome = AlbpClient.Outcome.Reply(response)
             }
             if (ok && instant()) outcome else AlbpClient.Outcome.Unknown
+        }
+    }
+}
+
+internal data class WorkspaceInput(val run: StudioRun, val route: PairRoute, val hash: String, val policy: AlbpMcp.Local)
+internal class WorkspaceOffer(val session: OnlineReview, val input: WorkspaceInput, val slot: AlbpInbox.Slot, val options: Set<String>)
+
+internal fun emptyWorkspace(b: JsonObject, ctx: JsonObject, task: String, generation: Long) =
+    generation > 0 && b.text("task_id") == task && b["latest"] == ctx && b.number("latest_task_generation") == generation &&
+        b.text("state") == "EMPTY" && b.number("binding_generation") == 0L && "owner" !in b &&
+        "unresolved_operation_id" !in b && listOf("grants", "pending", "unbound_attempts").all { b.getValue(it).jsonArray.isEmpty() }
+
+internal fun registeredIdentity(run: StudioRun) = buildJsonObject {
+    put("assistant_id", run.scope.owner.agent.toString()); put("conversation_id", run.scope.owner.conversation.toString())
+    run.scope.parent?.let { put("parent_conversation_id", it.toString()) }
+    put("task_id", run.attempt.task); put("run_id", run.attempt.run); put("principal_type", run.scope.principalType)
+    put("task_generation", run.taskGeneration); put("policy_generation", run.policyGeneration)
+}
+
+internal class PendingWorkspace private constructor(val slot: AlbpInbox.Slot, val binding: JsonObject,
+                                                    val receipt: String, val until: Long) {
+    companion object {
+        fun verify(slot: AlbpInbox.Slot, route: PairRoute, read: (String, String, String) -> JsonObject): PendingWorkspace? {
+            val op = slot.operation ?: return null
+            val id = op.request ?: return null
+            val run = slot.run
+            val ctx = slot.ctx
+            val status = read("operation.status", "operation_id", op.id)
+            if (status.text("state") != "COMMITTED" || "error_code" in status) return null
+            val rid = status.text("receipt_id")
+            val rc = read("receipt.get", "receipt_id", rid)
+            if (rc.text("receipt_id") != rid || rc.text("operation_id") != op.id || rc["request_id"] != JsonPrimitive(id) ||
+                ("context_id" in rc && rc["context_id"] != ctx["context_id"])) return null
+            val r = read("request.status", "request_id", id)
+            if (r.text("request_id") != id || r.number("request_version") != 1L || r.text("state") != "PENDING" ||
+                r["requester"] != ctx || r["beneficiary"] != ctx || (r["effective_beneficiary"] ?: ctx) != ctx ||
+                listOf("grant_id", "decision_id", "project_id", "workspace_id").any { it in r }) return null
+            val intent = r.obj("intent")
+            val ordered = buildJsonObject {
+                for (key in listOf("workspace_type", "reason", "duration_ms", "allow_rebind", "requested_operations", "requested_capabilities"))
+                    put(key, intent.getValue(key))
+            }
+            val semantic = buildJsonArray {
+                add(route.studio); add(route.peer.instance); add(route.pairing); add(route.peer.generation)
+                add(registeredIdentity(run)); add(ctx); add("workspace_request"); add(buildJsonObject { put("intent", ordered) })
+            }
+            if (intent != ordered || PairProof.digest(semantic.toString()) != op.revision.digest) return null
+            fun binding() = read("context.binding_status", "task_id", run.attempt.task)
+            val b = binding()
+            val row = buildJsonObject { put("request_id", id); put("request_version", 1) }
+            if (b.text("task_id") != run.attempt.task || b.number("latest_task_generation") != run.taskGeneration ||
+                b["owner"] != ctx || b["latest"] != ctx || b.number("binding_generation") != 1L || b.text("state") != "BOUND" ||
+                "unresolved_operation_id" in b || b.getValue("pending").jsonArray.singleOrNull() != row ||
+                listOf("grants", "unbound_attempts").any { b.getValue(it).jsonArray.isNotEmpty() }) return null
+            val c = read("context.status", "context_id", ctx.text("context_id"))
+            if (c["ctx"] != ctx || c["identity"] != registeredIdentity(run) || c.text("state") != "REGISTERED" ||
+                c.getValue("grant_ids").jsonArray.isNotEmpty() || c.getValue("request_ids").jsonArray.singleOrNull() != JsonPrimitive(id) ||
+                r.number("expires_at") <= System.currentTimeMillis() || binding() != b) return null
+            return PendingWorkspace(slot, b, rid, r.number("expires_at"))
         }
     }
 }

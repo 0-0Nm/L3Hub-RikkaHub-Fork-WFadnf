@@ -2,6 +2,10 @@ package me.rerere.rikkahub.service
 
 import me.rerere.rikkahub.data.chat.QuestionDrafts
 import android.app.Application
+import me.rerere.rikkahub.data.agentlab.AlbpMcp
+import me.rerere.rikkahub.data.agentlab.WorkspaceInput
+import me.rerere.rikkahub.data.agentlab.WorkspaceOffer
+import me.rerere.rikkahub.data.agentlab.ReadOwner
 import me.rerere.rikkahub.data.agentlab.AlbpClient
 import me.rerere.rikkahub.data.agentlab.PairRoute
 import me.rerere.rikkahub.data.agentlab.StudioScope
@@ -3415,6 +3419,44 @@ class ChatService(
         } ?: "会话身份、配对或任务状态未核实。"
     }
 
+    private suspend fun workspaceInput(id: Uuid): WorkspaceInput? = withStudioDetails(id) { scope, route, hash, chain ->
+        if (scope.principalType != "WORKER") return@withStudioDetails null
+        val run = taskLedger.boundTask(scope.owner.conversation) ?: return@withStudioDetails null
+        if (run.scope != scope) return@withStudioDetails null
+        // Intent policy only. No project adapter or grant is exposed to this path.
+        val policy = AlbpMcp.Local.from(chain, run.policyGeneration, null, null,
+            setOf("source.read", "source.create", "source.edit"))
+        WorkspaceInput(run, route, hash, policy)
+    }
+
+    internal suspend fun workspaceOffer(id: Uuid): WorkspaceOffer? = withContext(Dispatchers.IO) {
+        val reader = ReadOwner.current() ?: return@withContext null
+        val job = currentCoroutineContext()[Job]
+        val epoch = stopEpoch.get()
+        val input = workspaceInput(id) ?: return@withContext null
+        reader.offer(taskLedger, input) {
+            job?.isActive == true && epoch == stopEpoch.get() && stoppingTasks.get() == 0 &&
+                sessionManager.get(id)?.hasGenerationWork != true && ReadOwner.current() === reader
+        }
+    }
+
+    internal suspend fun sendWorkspace(id: Uuid, offer: WorkspaceOffer, request: AlbpMcp.Action.Request?): String =
+        withContext(Dispatchers.IO) {
+            val job = currentCoroutineContext()[Job]
+            val epoch = stopEpoch.get()
+            val settings = settingsStore.awaitLoaded()
+            fun active() = job?.isActive == true && stopEpoch.get() == epoch && stoppingTasks.get() == 0 &&
+                sessionManager.get(id)?.hasGenerationWork != true && settingsStore.settingsFlow.value == settings &&
+                ReadOwner.current() === offer.session
+            val verified = try {
+                offer.session.submitFirst(taskLedger, offer, request, ::active) {
+                    active() && kotlinx.coroutines.runBlocking { workspaceInput(id) == offer.input } && active()
+                }
+            } catch (e: CancellationException) { throw e } catch (_: Exception) { false }
+            if (verified) "已核实本人待办，等待审批。未授权、未执行工程操作。"
+            else "未确认提交结果。请刷新资格；如有未决记录，仅核对原申请，不重发。"
+        }
+
     internal suspend fun registerStudioTask(id: Uuid): StudioRun? = withContext(Dispatchers.IO) {
         val epoch = stopEpoch.get()
         val job = currentCoroutineContext()[Job]
@@ -3482,7 +3524,11 @@ class ChatService(
             if (scope == run.scope) taskLedger.reconcile(run, operation, route, lease) else null
         }
 
-    private suspend fun <T : Any> withStudioScope(id: Uuid, action: (StudioScope, PairRoute) -> T?): T? {
+    private suspend fun <T : Any> withStudioScope(id: Uuid, action: (StudioScope, PairRoute) -> T?): T? =
+        withStudioDetails(id) { scope, route, _, _ -> action(scope, route) }
+
+    private suspend fun <T : Any> withStudioDetails(id: Uuid,
+        action: (StudioScope, PairRoute, String, List<Pair<Conversation, Assistant>>) -> T?): T? {
         val epoch = stopEpoch.get()
         if (stoppingTasks.get() != 0) return null
         return withContext(Dispatchers.IO) {
@@ -3512,7 +3558,7 @@ class ChatService(
                         if (!session.isInitialized || !session.existsInDatabase || !live.sameExecutionContext(row) ||
                             live.subAgentState != row.subAgentState) return@withTaskPair null
                     }
-                    val recorded = action(scope, route)
+                    val recorded = action(scope, route, digest, chain)
                     recorded?.takeIf { epoch == stopEpoch.get() && stoppingTasks.get() == 0 }
                 }
             }

@@ -414,6 +414,59 @@ internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpe
     }
 
     // Never exempt other pending work or a claim from a previous run.
+    // This path never changes current()/matches(): REGISTERED remains fenced for every other tool.
+    data class Slot(val run: StudioRun, val ctx: JsonObject, val connection: String, val operation: Operation?)
+
+    private fun SQLiteDatabase.firstSlot(run: StudioRun): Slot? {
+        if (run.scope.principalType != "WORKER" || run.phase !in setOf(LocalPhase.REGISTERED, LocalPhase.INTERRUPTED) ||
+            run.taskGeneration < 1 || !activeIdentity(run) || stopping.get() != 0) return null
+        val history = inventory(run)
+        if (history.any { it.revision.change !in setOf(Change.REGISTER, Change.REQUEST) }) return null
+        val requests = history.filter { it.revision.change == Change.REQUEST }
+        if (requests.size > 1) return null
+        val op = requests.singleOrNull()
+        if (pending(run.attempt.task, ownOp = op?.id)) return null
+        if (op != null && (op.phase != Phase.UNKNOWN || op.request == null || op.request == op.id ||
+                !rows("SELECT 1 FROM operations WHERE run=? AND operation=?", run.attempt.run, op.id)
+                    .use { it.moveToFirst() })) return null
+        return rows("""SELECT c.ctx,c.connection,r.authority FROM context_proofs c JOIN runs USING(run)
+            JOIN recovery r USING(task) WHERE run=? AND task=? AND r.token IS NULL AND r.prior IS NULL""",
+            run.attempt.run, run.attempt.task).use { c ->
+            if (!c.moveToFirst() || c.isNull(1) || c.isNull(2)) return@use null
+            val ctx = AlbpJson.read(c.getString(0).toByteArray())
+            val b = AlbpJson.read(c.getString(2).toByteArray())
+            if (!emptyWorkspace(b, ctx, run.attempt.task, run.taskGeneration)) return@use null
+            Slot(run, ctx, c.getString(1), op)
+        }
+    }
+
+    fun firstSlotFor(run: StudioRun) = committed { firstSlot(run) }
+
+    // A single transaction allocates both identifiers and burns the only send permit.
+    fun claimFirst(slot: Slot, revision: Revision): Operation? = committed {
+        val run = slot.run
+        if (slot.operation != null || revision.change != Change.REQUEST || run.phase != LocalPhase.REGISTERED ||
+            firstSlot(run) != slot) return@committed null
+        val id = UUID.randomUUID().toString()
+        val request = UUID.randomUUID().toString()
+        check(id != request)
+        execSQL("INSERT INTO operations VALUES(?,?,?,?,?,?,NULL,'UNKNOWN',NULL)", arrayOf(id, run.attempt.run,
+            revision.ref.toString(), revision.change.wire, revision.digest, request))
+        Operation(id, revision, request, null, Phase.UNKNOWN, null)
+    }
+
+    fun parkFirst(slot: Slot, proof: PendingWorkspace, live: () -> Boolean) = committed {
+        val op = slot.operation ?: return@committed false
+        if (!live() || firstSlot(slot.run) != slot || proof.slot != slot || proof.until <= System.currentTimeMillis())
+            return@committed false
+        execSQL("UPDATE operations SET phase='COMMITTED',receipt=? WHERE operation=? AND phase='UNKNOWN'",
+            arrayOf(proof.receipt, op.id))
+        execSQL("UPDATE recovery SET authority=? WHERE task=?", arrayOf(proof.binding.toString(), slot.run.attempt.task))
+        execSQL("UPDATE native_tasks SET phase='WAITING_WORKSPACE' WHERE task=?", arrayOf(slot.run.attempt.task))
+        check(live() && proof.until > System.currentTimeMillis())
+        true
+    }
+
     fun mcpCurrent(run: StudioRun, claim: Operation?): Boolean = committed {
         matches(run) && !pending(run.attempt.task, ownOp = claim?.id) &&
             (claim == null || (claim.phase == Phase.UNKNOWN && claim.receipt == null &&
@@ -617,7 +670,7 @@ internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpe
                     val old = AlbpJson.read(c.getString(0).toByteArray())
                     // First resource association must independently prove a unique owner (verified below by BindingRecovery).
                     if (old.text("state") == "EMPTY") {
-                        binding.text("state") == "BOUND" && binding["owner"] == old["latest"] &&
+                        old == binding || binding.text("state") == "BOUND" && binding["owner"] == old["latest"] &&
                             binding["latest"] == old["latest"] && binding["latest_task_generation"] == old["latest_task_generation"]
                     } else old["owner"] == binding["owner"] && old["latest"] == binding["latest"] &&
                         old["unbound_attempts"] == binding["unbound_attempts"] &&
@@ -688,20 +741,20 @@ internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpe
             run = next
         }
         override fun finish(phase: LocalPhase): StudioRun? {
-            if (phase != LocalPhase.CREATED) return complete(phase)
+            if (phase !in setOf(LocalPhase.CREATED, LocalPhase.REGISTERED)) return complete(phase)
             var result: StudioRun? = null
             if (!publish { result = complete(phase); result != null }) return null
             return result
         }
         private fun complete(phase: LocalPhase): StudioRun? = committed {
             if (!owns()) return@committed null
-            if (phase == LocalPhase.CREATED) {
+            if (phase in setOf(LocalPhase.CREATED, LocalPhase.REGISTERED)) {
                 if (!safe()) return@committed null
                 check(rows("SELECT 1 FROM recovery WHERE task=? AND prior IS NULL AND authority IS NOT NULL", task)
                     .use { it.moveToFirst() })
             }
             execSQL("UPDATE native_tasks SET phase=? WHERE task=?", arrayOf(phase.name, task))
-            if (phase == LocalPhase.CREATED) {
+            if (phase in setOf(LocalPhase.CREATED, LocalPhase.REGISTERED)) {
                 execSQL("UPDATE recovery_edges SET unpublished=0 WHERE token=?", arrayOf(claim))
                 check(authorized() && stopping.get() == 0 && System.currentTimeMillis() < expires)
                 snapshot(task)

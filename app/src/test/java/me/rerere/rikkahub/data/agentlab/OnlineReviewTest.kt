@@ -62,6 +62,21 @@ class OnlineReviewTest {
         assertEquals(1, writes)
     }
 
+    @Test fun secondEmptyRegistrationIsNotAnUnboundCandidate() {
+        val ctx = buildJsonObject { put("context_id", "second"); put("context_generation", 1) }
+        val b = buildJsonObject {
+            put("task_id", "task"); put("latest", ctx); put("latest_task_generation", 2)
+            put("binding_generation", 0); put("state", "EMPTY")
+            for (key in listOf("grants", "pending", "unbound_attempts")) putJsonArray(key) {}
+        }
+        assertTrue(emptyWorkspace(b, ctx, "task", 2))
+        assertFalse(emptyWorkspace(b, ctx, "task", 1))
+        for (key in listOf("owner", "unresolved_operation_id", "grants", "pending", "unbound_attempts")) {
+            val bad = JsonObject(b + (key to JsonArray(listOf(ctx))))
+            assertFalse(emptyWorkspace(bad, ctx, "task", 2))
+        }
+    }
+
     @Test fun recoveryIsNotASelection() {
         val session = reader(); assertTrue(session.health())
         val t = target(); val run = checkNotNull(t.row.run).copy(phase = LocalPhase.INTERRUPTED)

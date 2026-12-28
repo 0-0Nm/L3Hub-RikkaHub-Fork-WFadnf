@@ -55,6 +55,8 @@ import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.LocalMinimumInteractiveComponentSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import me.rerere.rikkahub.data.agentlab.AlbpMcp
+import me.rerere.rikkahub.data.agentlab.WorkspaceOffer
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SheetValue
@@ -582,6 +584,7 @@ private fun ChatPageContent(
         var busy by remember { mutableStateOf(false) }
         var result by remember { mutableStateOf("") }
         val id = conversation.id
+        var offer by remember { mutableStateOf<WorkspaceOffer?>(null) }
         var preview by remember { mutableStateOf("") }
         var refresh by remember { mutableStateOf(0) }
         LaunchedEffect(id, busy, refresh) {
@@ -593,6 +596,7 @@ private fun ChatPageContent(
         fun action(block: suspend () -> String) {
             if (busy) return
             busy = true
+            offer = null
             result = "正在核对…"
             labScope.launch {
                 try { result = block() }
@@ -606,10 +610,52 @@ private fun ChatPageContent(
             title = { Text(if (conversation.parentConversationId == null) "Lab · 主会话" else "Lab · 子会话") },
             text = { Column(Modifier.verticalScroll(rememberScrollState())) {
                 Text("源码工作区申请 · 只读预检")
-                Text("首次申请资格未决，入口关闭。预检不发起申请、不签票、不启动模型。")
+                Text("预检不签票。登记后由 WORKER 本人手动申请；不代办、不启动模型。")
                 Text(preview.ifEmpty { "正在核对本机状态…" })
-                TextButton(enabled = !busy, onClick = { refresh++ }) { Text("刷新预检快照") }
-                Text("会话 $id\n需先在设置中连接。仅发送身份和任务标识，不发送聊天内容。登记后暂停本会话生成，不授权、不自动运行。未决时只查原操作。")
+                TextButton(enabled = !busy, onClick = { offer = null; refresh++ }) { Text("刷新预检快照") }
+                if (conversation.parentConversationId != null) {
+                    TextButton(enabled = !busy, onClick = { action {
+                        val checked = labService.workspaceOffer(id)
+                        offer = checked
+                        when {
+                            checked == null -> "请核对当前连接、登记、任务策略、事件流及未决记录。旧连接请先中断，再到设置手动接续。"
+                            checked.slot.operation != null -> "已有未决申请，只能通过 Binder 核对。"
+                            else -> "可申请 TEXT 源码工作区。申请不代表已获权限。"
+                        }
+                    } }) { Text("核对首次申请资格 / 查找未决") }
+                    offer?.let { checked ->
+                        if (checked.slot.operation != null) {
+                            TextButton(enabled = !busy, onClick = { action { labService.sendWorkspace(id, checked, null) } }) {
+                                Text("仅核对原申请（不重发）")
+                            }
+                        } else androidx.compose.runtime.key(checked) {
+                            var selected by remember { mutableStateOf(emptySet<String>()) }
+                            var reason by remember { mutableStateOf("") }
+                            var duration by remember { mutableStateOf("") }
+                            var migrate by remember { mutableStateOf(false) }
+                            Text("本人新建 TEXT · 只申请以下勾选范围，理由将发送至 Lab")
+                            val labels = mapOf("lab_list" to "列目录", "lab_read" to "读取", "lab_write" to "写入", "lab_edit" to "编辑")
+                            for (name in checked.options.sorted()) {
+                                TextButton(onClick = { selected = if (name in selected) selected - name else selected + name }) {
+                                    Text((if (name in selected) "☑ " else "☐ ") + labels.getValue(name) + " · " + name)
+                                }
+                            }
+                            OutlinedTextField(value = duration, onValueChange = { duration = it }, singleLine = true,
+                                label = { Text("时长（毫秒，1–28800000）") })
+                            OutlinedTextField(value = reason, onValueChange = { reason = it },
+                                label = { Text("理由（必填，${reason.toByteArray().size}/1024 字节）") })
+                            TextButton(onClick = { migrate = !migrate }) {
+                                Text(if (migrate) "☑ 允许后续手动迁移" else "☐ 允许后续手动迁移")
+                            }
+                            val ms = duration.toLongOrNull() ?: 0L
+                            TextButton(enabled = !busy && selected.isNotEmpty() && AlbpMcp.validInput(reason, ms), onClick = {
+                                val request = AlbpMcp.Action.Request(java.util.UUID.randomUUID(), reason, ms, selected, migrate)
+                                action { labService.sendWorkspace(id, checked, request) }
+                            }) { Text("确认范围与时长，提交本人申请") }
+                        }
+                    }
+                }
+                Text("会话 $id\n需先在设置中连接。登记仅发送身份和任务标识，不发送聊天内容。登记后暂停本会话生成，不授权、不自动运行。未决时只查原操作。")
                 Text(result)
                 TextButton(onClick = { action {
                     if (labService.registerStudioTask(id) != null) "登记已核实，未取得资源。"

@@ -13,7 +13,7 @@ import java.util.UUID
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
-// One serialized native owner per run. No production lease provider before E2.
+// One serialized native owner per run. Only the first-request path has a production lease.
 internal class AlbpMcp private constructor(
     private val run: StudioRun, private val route: PairRoute, private val lease: Lease,
     private val journal: Journal, private val post: Post?, private val nano: () -> Long,
@@ -47,6 +47,10 @@ internal class AlbpMcp private constructor(
         fun permits(run: StudioRun, ctx: JsonObject, action: Action, grant: JsonObject?): Boolean
     }
 
+    interface FirstLease : Lease, Journal {
+        fun checked(method: String, params: JsonObject, live: () -> Boolean): JsonObject
+    }
+
     interface Journal {
         fun request(run: StudioRun, ref: UUID): String?
         fun current(run: StudioRun, claim: AlbpInbox.Operation?): Boolean
@@ -54,7 +58,8 @@ internal class AlbpMcp private constructor(
     }
 
     sealed class Action(val name: String, val ref: UUID?, val project: String?, val grant: String?, val generation: Long?) {
-        class Request(ref: UUID, val reason: String, val duration: Long, operations: Set<String> = setOf("lab_list")) :
+        class Request(ref: UUID, val reason: String, val duration: Long, operations: Set<String> = setOf("lab_list"),
+                      val migrate: Boolean = false) :
             Action("workspace_request", ref, null, null, null) {
             val requested = java.util.Collections.unmodifiableList(operations.sorted())
         }
@@ -78,6 +83,7 @@ internal class AlbpMcp private constructor(
     // Deliberately private: even an authorized ordinary exchange cannot mint a ticket.
     private fun issue(binding: JsonObject, live: () -> Boolean): JsonObject {
         valid(live())
+        if (lease is FirstLease) return lease.checked("call.issue", binding, live)
         val bytes = AlbpWire.encodeRequest(buildJsonObject {
             put("protocol_version", "ALBP/1"); put("profile", AlbpSchema.PROFILE)
             put("source", "STUDIO"); put("source_instance_id", route.studio)
@@ -103,6 +109,21 @@ internal class AlbpMcp private constructor(
         private val resources = mapOf("lab_list" to "source.read", "lab_read" to "source.read",
             "lab_write" to "source.create", "lab_edit" to "source.edit")
         private const val MAX = 512 * 1024
+
+        fun requestScope(local: Local, caps: JsonObject): Set<String> {
+            if (!local.allows("workspace_request") || JsonPrimitive("workspace_request") !in caps.getValue("tools").jsonArray)
+                return emptySet()
+            return resources.filter { (name, cap) -> local.allows(name) && cap in local.capabilities &&
+                JsonPrimitive(cap) in caps.getValue("capabilities").jsonArray }.keys
+        }
+
+        fun validInput(reason: String, duration: Long) = duration in 1L..28_800_000L &&
+            reason.isNotBlank() && reason.any { it > ' ' } && '\u0000' !in reason && reason.length <= 1024 &&
+            Charsets.UTF_8.newEncoder().canEncode(reason) && reason.toByteArray().size <= 1024
+
+        // No directory, read or project mutation handle escapes this one-shot entry point.
+        fun first(run: StudioRun, route: PairRoute, lease: FirstLease, ctx: JsonObject, action: Action.Request) =
+            AlbpMcp(run, route, lease, lease, null, System::nanoTime).execute(ctx, action)
 
         // An advertised method alone cannot enable the native adapter.
         private const val E2_AVAILABLE = false
@@ -186,11 +207,11 @@ internal class AlbpMcp private constructor(
                 put("filename", action.filename); put("version", action.version); put("text", action.text)
             }
             is Action.Request -> {
-                valid(action.reason.isNotBlank() && action.duration in 1L..9007199254740991L)
+                valid(validInput(action.reason, action.duration))
                 AlbpSchema.string(JsonPrimitive(action.reason))
                 putJsonObject("intent") {
                     put("workspace_type", "TEXT"); put("reason", action.reason); put("duration_ms", action.duration)
-                    put("allow_rebind", false)
+                    put("allow_rebind", action.migrate)
                     valid(action.requested.isNotEmpty() && action.requested.all { it in resources })
                     putJsonArray("requested_operations") { action.requested.forEach { add(it) } }
                     putJsonArray("requested_capabilities") {
@@ -254,7 +275,9 @@ internal class AlbpMcp private constructor(
         val worker = run.scope.principalType == "WORKER"
         if (!worker && action != null && action !is Action.RequestStatus) return denied
         var claim: AlbpInbox.Operation? = null
-        fun connected() = run.phase == LocalPhase.CREATED && route.peer == run.scope.owner.peer &&
+        val first = lease is FirstLease
+        if (first && (action !is Action.Request || run.phase != LocalPhase.REGISTERED)) return denied
+        fun connected() = (first || run.phase == LocalPhase.CREATED) && route.peer == run.scope.owner.peer &&
             route.accepts(lease) && lease.online(run, route, ctx) && journal.current(run, claim)
         if (!connected() || (bound != null && bound != ctx)) {
             if (initialized) stopped = true
@@ -266,6 +289,7 @@ internal class AlbpMcp private constructor(
         val args = action?.let { typed(it) } ?: empty
         fun lookup(method: String, params: JsonObject): JsonObject {
             valid(current())
+            if (lease is FirstLease) return lease.checked(method, params, ::current)
             val reply = AlbpClient.exchange(lease, method, params) as AlbpClient.Outcome.Reply
             valid(current())
             return reply.body.obj("result")
@@ -294,14 +318,14 @@ internal class AlbpMcp private constructor(
         } else null
         fun supported(name: String) = local.allows(name) && JsonPrimitive(name) in caps.getValue("tools").jsonArray
         fun capable(name: String) = name in local.capabilities && JsonPrimitive(name) in caps.getValue("capabilities").jsonArray
-        val requestable = resources.filter { (name, cap) -> supported(name) && capable(cap) }.keys
+        val requestable = requestScope(local, caps)
         val candidates = buildSet<String> {
             if (worker && supported("workspace_request") && requestable.isNotEmpty()) add("workspace_request")
             if (own != null && supported("workspace_request_status")) add("workspace_request_status")
             if (grant != null) {
                 val allowed = grant.getValue("allowed_operations").jsonArray
-                for (tool in requestable) {
-                    if (JsonPrimitive(tool) in allowed) add(tool)
+                for ((tool, cap) in resources) {
+                    if (supported(tool) && capable(cap) && JsonPrimitive(tool) in allowed) add(tool)
                 }
             }
         }
@@ -398,9 +422,7 @@ internal class AlbpMcp private constructor(
         }
         valid(names.distinct().size == names.size)
         val available = candidates.intersect(names.toSet()).toMutableSet()
-        val negotiated = requestable.intersect(names.toSet())
-        if (negotiated.isEmpty()) available.remove("workspace_request")
-        if (action is Action.Request && !negotiated.containsAll(action.requested)) return denied
+        if (action is Action.Request && !requestable.containsAll(action.requested)) return denied
         if (!confirmed()) return denied
         if (action == null) {
             publish(available)

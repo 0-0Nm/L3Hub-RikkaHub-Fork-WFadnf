@@ -284,11 +284,28 @@ class AlbpMcpTest {
         assertEquals(AlbpMcp.Status.ACCEPTED, f.client.execute(ctx, request).status)
         val intent = f.messages.last().obj("params").obj("arguments").obj("intent")
         assertEquals(buildJsonArray { add("source.create"); add("source.read") }, intent["requested_capabilities"])
-        for (limited in listOf(Fake().apply { tools = tools - "lab_write" },
+        for (limited in listOf(Fake().apply { local = local.copy(capabilities = setOf("source.read")) },
             Fake().apply { local = local.copy(limit = setOf("workspace_request", "lab_read")) })) {
             assertEquals(AlbpMcp.Status.DENIED, limited.client.execute(ctx, request).status)
             assertNull(limited.taken)
         }
+    }
+
+    @Test fun firstDirectoryIsNotAResourceGrant() {
+        val f = Fake().apply {
+            own = null
+            local = local.copy(target = null, requestRef = null)
+            tools = listOf("workspace_request", "workspace_request_status")
+            advertised = tools
+        }
+        assertEquals(setOf("workspace_request"), f.client.directory(ctx))
+        val action = AlbpMcp.Action.Request(UUID.randomUUID(), "界".repeat(341), 28800000, setOf("lab_read"), true)
+        assertEquals(AlbpMcp.Status.ACCEPTED, f.client.execute(ctx, action).status)
+        assertEquals(JsonPrimitive(true), f.messages.last().obj("params").obj("arguments").obj("intent")["allow_rebind"])
+        assertTrue(f.bindings.none { "grant_id" in it })
+        assertTrue(AlbpMcp.validInput("a".repeat(1024), 1))
+        for (bad in listOf(" ", "\u0000x", "界".repeat(342), "\ud800")) assertFalse(AlbpMcp.validInput(bad, 1))
+        for (bad in listOf(0L, 28800001L)) assertFalse(AlbpMcp.validInput("x", bad))
     }
 
     @Test fun writeConsumesOneClaim() {

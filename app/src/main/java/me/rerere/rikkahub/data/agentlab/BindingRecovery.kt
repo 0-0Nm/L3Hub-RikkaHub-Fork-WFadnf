@@ -46,8 +46,7 @@ internal class BindingRecovery(private val store: Store, private val rpc: Recove
     }
     private fun binding() = request("context.binding_status", param("task_id", task)).also {
         require(it.text("task_id") == task)
-        if (it.text("state") == "EMPTY") throw Offline()
-        require(it.text("state") in setOf("BOUND", "RECOVERING"))
+        require(it.text("state") in setOf("EMPTY", "BOUND", "RECOVERING"))
     }
     private fun identity(run: String, generation: Long) = buildJsonObject {
         val scope = store.run.scope
@@ -71,6 +70,14 @@ internal class BindingRecovery(private val store: Store, private val rpc: Recove
     private fun verify(b: JsonObject, latest: JsonObject, freshCandidate: Boolean = false) {
         require("unresolved_operation_id" !in b && b["latest_task_generation"] == latest["task_generation"])
         val chain = b.items("unbound_attempts")
+        if (b.text("state") == "EMPTY") {
+            val ctx = b.obj("latest")
+            require(emptyWorkspace(b, ctx, task, latest.number("task_generation")))
+            val record = status(ctx)
+            require(record["identity"] == latest && record.text("state") == "REGISTERED" &&
+                record.items("grant_ids").isEmpty() && record.items("request_ids").isEmpty())
+            return
+        }
         val owner = b.obj("owner")
         require((chain.lastOrNull() ?: owner) == b["latest"] && b.number("binding_generation") > 0)
         require((chain.isEmpty() && b.text("state") == "BOUND") || (chain.isNotEmpty() && b.text("state") == "RECOVERING"))
@@ -103,7 +110,10 @@ internal class BindingRecovery(private val store: Store, private val rpc: Recove
     private fun registered(op: Intent, ctx: JsonObject, receipt: JsonObject?): JsonObject {
         val b = binding()
         sameResources(op.before, b)
-        require(b.obj("latest") == ctx && b.items("unbound_attempts") == op.before.items("unbound_attempts") + listOf(ctx))
+        require(b.obj("latest") == ctx && ctx != op.before["latest"])
+        if (op.before.text("state") == "EMPTY") {
+            require(b.text("state") == "EMPTY" && receipt?.get("context_id") == ctx["context_id"])
+        } else require(b.items("unbound_attempts") == op.before.items("unbound_attempts") + listOf(ctx))
         verify(b, op.params, true)
         store.confirm(op, b, receipt)
         return b
@@ -158,7 +168,7 @@ internal class BindingRecovery(private val store: Store, private val rpc: Recove
         // E2.1 §1 fences old submissions before registration. Only Lab can serialize
         // resolution and check dead intermediates (§2). Never downgrade to legacy RPCs.
         if (!store.labFenceReady() || !store.methods.containsAll(required)) throw Offline()
-        permits(before)
+        if (before.text("state") == "EMPTY") require(name == "context.register") else permits(before)
         if (binding() != before || !live()) throw Offline()
         return Intent(fresh(), name, p, before, store.connection).also { store.record(it) }
     }
@@ -241,6 +251,14 @@ internal class BindingRecovery(private val store: Store, private val rpc: Recove
             require(binding() == start)
             val reg = intent("context.register", next, start)
             val candidate = request(reg.method, next, reg.id)
+            if (start.text("state") == "EMPTY") {
+                // No owner or resources to transfer. Prove this registration on Binder only.
+                val state = request("operation.status", param("operation_id", reg.id))
+                if (state.text("state") != "COMMITTED" || "error_code" in state) throw Offline()
+                val b = registered(reg, candidate, receipt(state.text("receipt_id"), reg.id))
+                if (binding() != b || !live()) throw Offline()
+                return store.finish(LocalPhase.REGISTERED)
+            }
             val b = registered(reg, candidate, null)
             val gap = b.items("unbound_attempts").dropLast(1)
             val params = buildJsonObject {
