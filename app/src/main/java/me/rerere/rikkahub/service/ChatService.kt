@@ -3556,7 +3556,7 @@ class ChatService(
     // The UI projects assistantId to the chat owner. Pin the underlying store, not that copy.
     internal fun directorySettings(chat: Conversation, projected: Settings): Settings? =
         settingsStore.settingsFlow.value.takeIf {
-            it.copy(assistantId = chat.assistantId) == projected && it.providerProxies.isEmpty() && it.proxyUrl.isBlank()
+            it.copy(assistantId = chat.assistantId) == projected && it.providerProxies.isEmpty() && it.networkSetting.proxyUrl.isBlank()
         }
 
     // Dedicated foreground turn. Never release WAITING_WORKSPACE or resume the agent loop.
