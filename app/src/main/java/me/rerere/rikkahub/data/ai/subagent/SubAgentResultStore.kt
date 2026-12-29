@@ -18,6 +18,7 @@ private const val RESULT_TEMP_SUFFIX = ".json.tmp"
 
 /** 一段还没回传给父会话的子代理正文：哪条子会话产出的、正文是什么 */
 private data class PendingSubAgentResult(
+    val id: String,
     val conversationId: String,
     val text: String,
 )
@@ -40,6 +41,8 @@ internal data class SubAgentWakeIntent(
     val recoveryAttempts: Int = 0,
     // Pre-372 queues have no owner. A missing owner must never grant early continuation.
     val childConversationId: String? = null,
+    val success: Boolean = false,
+    val attempted: Boolean = false,
 )
 
 /** 一条无人接走的已知失败回执：不进欠账，恢复后照样要投给父会话 */
@@ -69,6 +72,8 @@ class SubAgentResultBatch internal constructor(
     val texts: List<String>,
     internal val snapshotSize: Int,
     internal val settledChildren: Set<String>,
+    internal val ids: List<String> = emptyList(),
+    internal val debts: Map<String, Int> = emptyMap(),
 ) {
     val isEmpty: Boolean get() = texts.isEmpty()
 }
@@ -100,6 +105,7 @@ internal class SubAgentWakeBatch(
 @Serializable
 internal data class PendingSubAgentResults(
     val results: List<String> = emptyList(),
+    val resultIds: List<String> = emptyList(),
     val conversationIds: List<String> = emptyList(),
     val holds: Map<String, Int> = emptyMap(),
     /** 无回执的已知失败：始终可投递，投完就清，不改变正常结果的欠账 */
@@ -149,10 +155,13 @@ class SubAgentResultStore(
         parentConversationId: Uuid,
         childConversationId: Uuid,
         result: String,
+        receipt: Uuid = Uuid.random(),
     ): Boolean = withContext(dispatcher) {
         fileMutex.withLock {
-            val queue = read(parentConversationId)
-            queue.entries += PendingSubAgentResult(childConversationId.toString(), result)
+            val queue = read(parentConversationId, strict = true)
+            val id = receipt.toString()
+            if (queue.entries.any { it.id == id } || queue.wakeIntents.any { it.id == id }) return@withLock true
+            queue.entries += PendingSubAgentResult(id, childConversationId.toString(), result)
             write(parentConversationId, queue)
         }
     }
@@ -226,15 +235,15 @@ class SubAgentResultStore(
     suspend fun take(
         parentConversationId: Uuid,
         childConversationId: Uuid,
+        excluded: Set<String> = emptySet(),
     ): String? = withContext(dispatcher) {
         fileMutex.withLock {
             val queue = read(parentConversationId)
             val child = childConversationId.toString()
-            val index = queue.entries.indexOfFirst { it.conversationId == child }
+            val index = queue.entries.indexOfFirst { it.conversationId == child && it.id !in excluded }
             if (index < 0) return@withLock null
             val taken = queue.entries.removeAt(index)
-            write(parentConversationId, queue)
-            taken.text
+            if (write(parentConversationId, queue)) taken.text else null
         }
     }
 
@@ -242,35 +251,59 @@ class SubAgentResultStore(
     suspend fun peekDeliverable(parentConversationId: Uuid): SubAgentResultBatch =
         withContext(dispatcher) {
             fileMutex.withLock {
-                val queue = read(parentConversationId)
+                val queue = read(parentConversationId, strict = true)
                 val counts = queue.entries.groupingBy { it.conversationId }.eachCount()
                 // 账 > 0 的子会话才回传：排队的结果比欠账多，说明至少有一段是欠父会话的
                 val settled = counts.filter { (child, count) -> count - (queue.holds[child] ?: 0) > 0 }.keys
+                val ready = queue.entries.filter { it.conversationId in settled }
                 SubAgentResultBatch(
-                    texts = queue.entries.filter { it.conversationId in settled }.map { it.text },
+                    ids = ready.map { it.id },
+                    debts = queue.holds.toMap(),
+                    texts = ready.map { it.text },
                     snapshotSize = queue.entries.size,
                     settledChildren = settled,
                 )
             }
         }
 
-    /**
-     * 投递完成：把这批送出去的清掉，涉及到的子会话欠账归零。
-     *
-     * 按条数而不是整个文件清空：投递期间新到的结果追加在队尾，不能跟着一起删掉。
-     * 这一批里没被选中的子会话（账 <= 0，正被欠账压着）保持原样，留到下一次。
-     */
-    suspend fun commit(parentConversationId: Uuid, batch: SubAgentResultBatch) = withContext(dispatcher) {
+    suspend fun commit(parentConversationId: Uuid, batch: SubAgentResultBatch) {
+        acknowledge(parentConversationId, batch, batch.ids.toSet(), emptySet())
+    }
+
+    // Match immutable receipt IDs, never positions after an await or a concurrent append.
+    internal suspend fun acknowledge(parent: Uuid, batch: SubAgentResultBatch, durable: Set<String>,
+        wake: Set<String>) = withContext(dispatcher) {
         fileMutex.withLock {
-            val queue = read(parentConversationId)
-            val count = minOf(batch.snapshotSize, queue.entries.size)
-            val kept = queue.entries.take(count).filterNot { it.conversationId in batch.settledChildren } +
-                queue.entries.drop(count)
-            batch.settledChildren.forEach { queue.holds.remove(it) }
-            queue.entries.clear()
-            queue.entries += kept
-            write(parentConversationId, queue)
-            Unit
+            val queue = read(parent, strict = true)
+            val selected = batch.ids.toSet().intersect(durable)
+            val delivered = if (batch.ids.isEmpty()) {
+                queue.entries.take(batch.snapshotSize).filter { it.conversationId in batch.settledChildren }
+            } else queue.entries.filter { it.id in selected }
+            if (delivered.isEmpty()) return@withLock
+            queue.entries.removeAll(delivered.toSet())
+            delivered.groupingBy { it.conversationId }.eachCount().forEach { (child, count) ->
+                val left = (queue.holds[child] ?: 0) - minOf(count, batch.debts[child] ?: 0)
+                if (left > 0) queue.holds[child] = left else queue.holds.remove(child)
+            }
+            for (entry in delivered) {
+                if (entry.id in wake && queue.wakeIntents.none { it.id == entry.id }) {
+                    queue.wakeIntents += SubAgentWakeIntent(entry.id, success = true,
+                        childConversationId = entry.conversationId)
+                }
+            }
+            check(write(parent, queue)) { "Receipt acknowledgement failed" }
+        }
+    }
+
+    // Consume only the permission to auto-start, never the provider acknowledgement.
+    internal suspend fun beginSuccessTurn(parent: Uuid, ids: Set<String>): Boolean = withContext(dispatcher) {
+        fileMutex.withLock {
+            val queue = read(parent, strict = true)
+            val ready = queue.wakeIntents.filter { it.success && !it.attempted &&
+                it.state == SubAgentWakeState.PENDING && it.id in ids }
+            if (ready.isEmpty()) return@withLock false
+            queue.wakeIntents.replaceAll { if (it in ready) it.copy(attempted = true) else it }
+            write(parent, queue)
         }
     }
 
@@ -347,7 +380,7 @@ class SubAgentResultStore(
             fileMutex.withLock {
                 val queue = read(parentConversationId)
                 val recoverableIds = queue.wakeIntents.filter {
-                    it.state == SubAgentWakeState.PENDING && it.recoveryAttempts == 0
+                    !it.success && it.state == SubAgentWakeState.PENDING && it.recoveryAttempts == 0
                 }.mapTo(HashSet()) { it.id }
                 val recovered = queue.wakeIntents.map { intent ->
                     if (intent.id in recoverableIds) {
@@ -400,6 +433,8 @@ class SubAgentResultStore(
 
         val entries = stored.results.mapIndexed { index, text ->
             PendingSubAgentResult(
+                id = stored.resultIds.getOrNull(index) ?: java.util.UUID.nameUUIDFromBytes(
+                    "legacy:$conversationId:$index:$text".toByteArray()).toString(),
                 conversationId = stored.conversationIds.getOrNull(index).orEmpty(),
                 text = text,
             )
@@ -416,9 +451,9 @@ class SubAgentResultStore(
 
     private fun write(conversationId: Uuid, queue: QueuedResults): Boolean {
         if (queue.entries.isEmpty() && queue.holds.isEmpty() && queue.failureNotices.isEmpty() && queue.wakeIntents.isEmpty()) {
-            file(conversationId).delete()
+            val target = file(conversationId)
             tempFile(conversationId).delete()
-            return true
+            return !target.exists() || target.delete()
         }
         val target = file(conversationId)
         return runCatching {
@@ -429,6 +464,7 @@ class SubAgentResultStore(
                 JsonInstant.encodeToString(
                     PendingSubAgentResults.serializer(),
                     PendingSubAgentResults(
+                        resultIds = queue.entries.map { it.id },
                         results = queue.entries.map { it.text },
                         conversationIds = queue.entries.map { it.conversationId },
                         holds = queue.holds.toMap(),
@@ -438,10 +474,7 @@ class SubAgentResultStore(
                 )
             )
             // rename 是原子的：要么还是旧的一份完整结果，要么已经是新的
-            if (!temp.renameTo(target)) {
-                temp.copyTo(target, overwrite = true)
-                temp.delete()
-            }
+            check(temp.renameTo(target)) { "Receipt rename failed" }
         }.onFailure {
             Log.e(TAG, "write: failed for $conversationId, ${queue.entries.size} result(s) not persisted", it)
         }.isSuccess
