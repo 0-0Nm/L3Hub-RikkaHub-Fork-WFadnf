@@ -83,6 +83,7 @@ import me.rerere.rikkahub.data.ai.subagent.SUB_AGENT_STATE_RUNNING
 import me.rerere.rikkahub.data.ai.subagent.SUB_AGENT_STATE_STOPPED
 import me.rerere.rikkahub.data.ai.subagent.SUB_AGENT_STATE_WAITING_APPROVAL
 import me.rerere.rikkahub.data.ai.subagent.PendingSubAgentFailureNotice
+import me.rerere.rikkahub.data.ai.subagent.ReceiptEvidence
 import me.rerere.rikkahub.data.ai.subagent.SubAgentClaim
 import me.rerere.rikkahub.data.ai.subagent.SubAgentFailureNoticeBatch
 import me.rerere.rikkahub.data.ai.subagent.SubAgentResultBatch
@@ -517,6 +518,27 @@ class ChatService(
     fun getConversationFlow(conversationId: Uuid): StateFlow<Conversation> =
         sessionManager.getConversationFlow(conversationId)
 
+    internal fun residentChat(id: Uuid) = sessionManager.get(id)?.takeIf { it.isInitialized }?.state?.value
+    internal val receiptRevisions get() = subAgentResultStore.revisions
+
+    internal suspend fun deliveryLabel(chat: Conversation): String {
+        val parent = chat.parentConversationId ?: return ""
+        val reply = chat.currentMessages.lastOrNull()?.takeIf { it.role == MessageRole.ASSISTANT }
+        val evidence = if (chat.subAgentState == SUB_AGENT_STATE_COMPLETED && reply != null)
+            subAgentResultStore.evidence(parent, chat.id, resultReceipt(chat.id, reply.id))
+        else ReceiptEvidence.UNKNOWN
+        val holder = sessionManager.get(parent)
+        val waiting = holder?.state?.value?.isAwaitingToolApproval == true
+        val childPaused = stopped(chat.id) || sessionManager.get(chat.id)?.inbox?.state?.value?.paused == true
+        val paused = stopped(parent) || holder?.inbox?.state?.value?.paused == true
+        val status = if (childPaused) "子任务暂停 · " else ""
+        return status + receiptLabel(evidence) + when {
+            waiting -> " · 父会话等待回答或审批"
+            paused -> " · 父会话暂停"
+            else -> ""
+        }
+    }
+
     internal fun getLiveGuidanceClaims(conversationId: Uuid): StateFlow<LiveGuidanceClaims?> =
         sessionManager.getOrCreate(conversationId).liveGuidanceClaims
 
@@ -859,6 +881,7 @@ class ChatService(
         ) return@withLoadedSession false
         synchronized(session) {
             val current = session.state.value
+            if (stopped(childId) || stopped(parentId) || session.inbox.state.value.paused) return@synchronized false
             val accepted = admitContinuation(
                 expectedParent = parentId,
                 expectedAssistant = assistantId,
@@ -1053,12 +1076,9 @@ class ChatService(
         }
         val assistantName = subAgentLabel(settingsStore.awaitLoaded().getStoredAssistantOf(conversation))
         val result = formatSubAgentRoundResult(assistantName, session.id, round, answer)
+        val receipt = resultReceipt(session.id, messages.last { it.role == MessageRole.ASSISTANT }.id)
         val awaited = subAgentWaits.complete(session.id, result)
-        val handedOver = awaited && rememberClaim(parentConversationId, session.id, result)
-        if (!handedOver) {
-            val replyId = messages.last { it.role == MessageRole.ASSISTANT }.id
-            val receipt = Uuid.parse(java.util.UUID.nameUUIDFromBytes(
-                "result:${session.id}:$replyId".toByteArray()).toString())
+        if (!awaited || !rememberClaim(parentConversationId, session.id, result, resultId = receipt)) {
             deliverSubAgentResult(parentConversationId, session.id, result, receipt)
         }
     }
@@ -1179,13 +1199,16 @@ class ChatService(
         childConversationId: Uuid,
     ): String? = receiptLock(parentConversationId).withLock {
         withContext(NonCancellable) {
-            val taken = subAgentResultStore.take(parentConversationId, childConversationId,
-                injecting[parentConversationId].orEmpty()) ?: return@withContext null
-            if (!rememberClaim(parentConversationId, childConversationId, taken)) {
-                subAgentResultStore.append(parentConversationId, childConversationId, taken)
+            val excluded = injecting[parentConversationId].orEmpty() +
+                residentChat(parentConversationId)?.receiptIds().orEmpty()
+            val taken = subAgentResultStore.takeReceipt(parentConversationId, childConversationId, excluded)
+                ?: return@withContext null
+            val id = Uuid.parse(taken.id)
+            if (!rememberClaim(parentConversationId, childConversationId, taken.text, resultId = id)) {
+                subAgentResultStore.append(parentConversationId, childConversationId, taken.text, id)
                 return@withContext null
             }
-            taken
+            taken.text
         }
     }
 
@@ -1204,12 +1227,14 @@ class ChatService(
         childConversationId: Uuid,
         text: String,
         noticeId: Uuid? = null,
+        resultId: Uuid = Uuid.random(),
     ): Boolean = synchronized(claimedInRound) {
             if (sessionManager.get(parentConversationId)?.isGenerating != true) {
                 return@synchronized false
             }
             claimedInRound.getOrPut(parentConversationId) { mutableSetOf() }
-                .add(SubAgentClaim(childConversationId, text, noticeId))
+                .add(SubAgentClaim(childConversationId, text, noticeId, resultId,
+                    residentChat(parentConversationId)?.executedHandoffs().orEmpty()))
             true
         }
 
@@ -1634,8 +1659,8 @@ class ChatService(
             val ids = injecting[session.id] ?: return@withLock
             val present = session.state.value.receiptIds().intersect(ids)
             if (present.isEmpty()) return@withLock
-            val durable = session.flush().receiptIds().intersect(present)
-            subAgentResultStore.acknowledge(session.id, subAgentResultStore.peekDeliverable(session.id), durable, emptySet())
+            val durable = session.flush().receiptIds(noticesOnly = true).intersect(present)
+            subAgentResultStore.acknowledge(session.id, subAgentResultStore.peekDeliverable(session.id), durable, emptySet(), recordWritten = true)
             val left = ids - durable
             if (left.isEmpty()) injecting.remove(session.id) else injecting[session.id] = left
         }
@@ -2174,7 +2199,9 @@ class ChatService(
                     ?.let { nodeId -> latest.messageNodes.indexOfFirst { it.id == nodeId } }
                     ?.takeIf { it != -1 }
                     ?: latest.messageNodes.size
-                latest.copy(chatSuggestions = emptyList()).withoutUnresumableToolCalls(untilNode)
+                latest.copy(chatSuggestions = emptyList(),
+                    subAgentState = if (latest.parentConversationId != null) SUB_AGENT_STATE_RUNNING else latest.subAgentState,
+                ).withoutUnresumableToolCalls(untilNode)
             }
 
             var target = replyTargetOf(conversation, regenerateNodeId)
@@ -2345,6 +2372,16 @@ class ChatService(
                     injecting.remove(conversationId)
                     val finished = session.finishGeneration()
                     savedTurn = finished
+                    // A later provider error must not turn a flushed await into a second notice.
+                    val claims = synchronized(claimedInRound) { claimedInRound[conversationId]?.toList().orEmpty() }
+                    for (claim in claims) if (finished.containsHandoff(claim)) {
+                        synchronized(claimedInRound) { claimedInRound[conversationId]?.remove(claim) }
+                        try {
+                            subAgentResultStore.finishAwait(conversationId, claim)
+                        } catch (e: Exception) {
+                            Log.w(TAG, "Cannot persist await receipt: $conversationId")
+                        }
+                    }
                     // 成功、失败、取消都走这里：内容已经落库，草稿留着只会被下次打开当成更新的一份恢复出来
                     draftStore.clear(conversationId)
                     // 生成结束：取消 Live Update 通知，后台时发送完成通知
@@ -3656,6 +3693,33 @@ class ChatService(
     }
 }
 
+internal fun resultReceipt(child: Uuid, reply: Uuid): Uuid = Uuid.parse(
+    java.util.UUID.nameUUIDFromBytes("result:$child:$reply".toByteArray()).toString())
+
+internal fun receiptLabel(evidence: ReceiptEvidence): String = when (evidence) {
+    ReceiptEvidence.UNKNOWN -> "本轮回传未核实 · 请求输出未核实"
+    ReceiptEvidence.QUEUED -> "待回传 · 请求输出未核实"
+    ReceiptEvidence.WRITTEN -> "已写入父会话 · 请求输出未核实"
+    ReceiptEvidence.OUTPUT -> "已写入父会话 · 携带本回执的模型请求已获有效输出"
+}
+
+private fun Conversation.handoffs() = currentMessages.asSequence().filter { it.role == MessageRole.ASSISTANT }
+    .flatMap { message -> message.getTools().asSequence().filter { tool ->
+        tool.isExecuted && tool.toolCallId.isNotBlank() &&
+            (tool.toolName == "dispatch_sub_agent" || tool.toolName == "await_sub_agent")
+    }.map { (message.id to it.toolCallId) to it } }
+
+internal fun Conversation.executedHandoffs() = handoffs().map { it.first }.toSet()
+
+internal fun Conversation.containsHandoff(claim: SubAgentClaim): Boolean = handoffs().any { (key, tool) ->
+    val output = (tool.output.singleOrNull() as? UIMessagePart.Text)?.text
+    key !in claim.previousTools && (output == claim.text ||
+        (tool.toolName == "await_sub_agent" && output == earlierResult(claim.text)))
+}
+
+internal fun earlierResult(text: String) =
+    "This result was produced before the wait started and has not been delivered yet; it is from an earlier round, not a new one.\n\n$text"
+
 internal fun Conversation.receiptBlocked(): Boolean = isAwaitingToolApproval ||
     currentMessages.lastOrNull()?.getTools()?.any { !it.isExecuted } == true
 
@@ -3665,9 +3729,9 @@ internal fun ConversationSession.readyForReceipts(): Boolean = existsInDatabase 
 internal fun successTurnAllowed(chat: Conversation, interactive: Boolean, recovering: Boolean): Boolean =
     chat.parentConversationId != null || (interactive && !recovering)
 
-internal fun Conversation.receiptIds(): Set<String> = buildSet {
+internal fun Conversation.receiptIds(noticesOnly: Boolean = false): Set<String> = buildSet {
     for (node in messageNodes) for (message in node.messages) {
-        add(message.id.toString())
+        if (!noticesOnly || message.isSubAgentNotice) add(message.id.toString())
         for (part in message.parts) if (part is UIMessagePart.Notice) part.id?.let { add(it.toString()) }
     }
 }
@@ -3686,7 +3750,7 @@ internal suspend fun persistSuccessReceipts(session: ConversationSession, store:
     } ?: return
     val saved = session.flush()
     val standalone = saved.currentMessages.filter { it.isSubAgentNotice }.mapTo(hashSetOf()) { it.id.toString() }
-    store.acknowledge(session.id, pending, saved.receiptIds(), standalone)
+    store.acknowledge(session.id, pending, saved.receiptIds(noticesOnly = true), standalone, recordWritten = true)
 }
 
 /** 活动轮次注入用：与持久 Notice 节点相同正文，不能省略或改成普通结果。 */

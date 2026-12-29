@@ -341,14 +341,17 @@ class SubAgentRunner(
             if (waiter.isCompleted) return waiter.await()
             val latest = chatService.getConversation(childConversationId)
                 ?: return "Sub-agent conversation $childConversationId no longer exists, so there is nothing to wait for."
+            if (latest.parentConversationId != parentConversationId) return "The child no longer belongs to this conversation."
+            if (waiter.isCompleted) return waiter.await()
             val state = latest.subAgentState
             // 还在跑就先等这一轮：队列里可能压着上一轮没投递的结果，但那是旧轮次，不能当成
             // 「下一轮」返回；它会在本轮结束后照常当通知送到
             if (state != SUB_AGENT_STATE_RUNNING) {
                 val pending = chatService.takePendingSubAgentResult(parentConversationId, childConversationId)
                 if (pending != null) {
-                    return "This result was produced before the wait started and has not been delivered yet; it is from an earlier round, not a new one.\n\n$pending"
+                    return me.rerere.rikkahub.service.earlierResult(pending)
                 }
+                if (waiter.isCompleted) return waiter.await()
                 if (state == SUB_AGENT_STATE_FAILED) {
                     return "Sub-agent \"$name\" (conversation $childConversationId) ended without a result. Do not wait for it again."
                 }

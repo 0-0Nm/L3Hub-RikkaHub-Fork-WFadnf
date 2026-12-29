@@ -100,6 +100,7 @@ import me.rerere.rikkahub.data.ai.subagent.SUB_AGENT_STATE_COMPLETED
 import me.rerere.rikkahub.data.ai.subagent.SUB_AGENT_STATE_FAILED
 import me.rerere.rikkahub.data.ai.subagent.SUB_AGENT_STATE_RUNNING
 import me.rerere.rikkahub.data.ai.subagent.SUB_AGENT_STATE_STOPPED
+import me.rerere.rikkahub.data.ai.subagent.SUB_AGENT_STATE_WAITING_APPROVAL
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.datastore.TaskRippleSetting
 import me.rerere.rikkahub.data.model.Conversation
@@ -335,9 +336,11 @@ internal fun SubAgentTaskTree(
         }
     }
     // 主会话还在生成时随时可能派发新的子代理；它停了我们才有理由停轮询
-    val generating by chatService.getGenerationJobStateFlow(conversationId).collectAsState(initial = null)
+    val jobs by remember(chatService) { chatService.getConversationJobs() }.collectAsState(initial = emptyMap())
+    val revision by chatService.receiptRevisions.collectAsState()
+    val generating = jobs[conversationId]
 
-    LaunchedEffect(conversationId) {
+    LaunchedEffect(conversationId, jobs, revision) {
         var attempts = 0
         while (true) {
             val loaded = runCatching { loadTree(repository, chatService, conversationId) }.getOrNull()
@@ -380,19 +383,29 @@ internal fun SubAgentTaskTree(
     val selected = flat.firstOrNull { it.node.conversation.id == selectedId } ?: flat.firstOrNull()
     // 工具明细只为选中的会话加载：树里存的是不带消息的摘要
     val selectedConversationId = selected?.node?.conversation?.id
-    var detail by remember(selectedConversationId) { mutableStateOf<Conversation?>(null) }
-    LaunchedEffect(selectedConversationId) {
+    val phase = selected?.node?.conversation?.subAgentState
+    var detail by remember(selectedConversationId, phase) { mutableStateOf<Conversation?>(null) }
+    LaunchedEffect(selectedConversationId, phase, selectedConversationId?.let { jobs[it] }) {
         val id = selectedConversationId ?: return@LaunchedEffect
-        while (true) {
-            val loaded = runCatching { chatService.getConversation(id) }.getOrNull()
-            detail = loaded
-            // 主会话的 subAgentState 恒为 null，生成期间要靠 generating 继续刷新工具明细
-            val stillRunning = loaded?.subAgentState == SUB_AGENT_STATE_RUNNING ||
-                (id == conversationId && generating != null)
-            if (!stillRunning) break
+        detail = runCatching { chatService.getConversation(id) }.getOrNull()
+        while (jobs[id] != null) {
             delay(1000)
+            chatService.residentChat(id)?.let { detail = it }
         }
     }
+    val current = detail
+    val selectedJob = selectedConversationId?.let { jobs[it] }
+    var delivery by remember(selectedConversationId, phase, current?.messageNodes?.lastOrNull(), revision, selectedJob) {
+        mutableStateOf("回传未核实")
+    }
+    LaunchedEffect(current, revision, jobs, phase) {
+        if (current?.parentConversationId != null && current.subAgentState == phase &&
+            (selectedJob == null || phase != SUB_AGENT_STATE_COMPLETED)) {
+            delivery = runCatching { withContext(Dispatchers.IO) { chatService.deliveryLabel(current) } }
+                .getOrDefault("回传未核实")
+        }
+    }
+
     Column(modifier = modifier) {
         if (showTitle) {
             Row(
@@ -514,6 +527,7 @@ internal fun SubAgentTaskTree(
                         AgentDetail(
                             item = selected,
                             conversation = detail ?: selected.node.conversation,
+                            delivery = delivery,
                             assistantName = assistantNames[selected.node.conversation.assistantId].orEmpty(),
                             onOpen = { previewId = it },
                             modifier = Modifier.weight(0.7f),
@@ -594,7 +608,7 @@ private suspend fun loadTree(
     // 摘要不读消息：树每秒刷新时不再为每个子会话 loadMessageNodes。
     // 根会话优先用内存里的那份（当前聊天页就是它），保证标题/状态最新。
     val conversation = (summary ?: if (depth == 0) {
-        chatService.getConversation(id) ?: repository.getConversationSummary(id)
+        chatService.residentChat(id) ?: repository.getConversationSummary(id)
     } else {
         repository.getConversationSummary(id)
     })?.copy(messageNodes = emptyList()) ?: return@withContext null
@@ -605,7 +619,8 @@ private suspend fun loadTree(
             loadTree(repository, chatService, child.id, depth + 1, summary = child)
         }
     }
-    TaskNode(conversation = conversation, children = children)
+    TaskNode(conversation = chatService.residentChat(id)?.copy(messageNodes = emptyList()) ?: conversation,
+        children = children)
 }
 
 /** 树里还有没有在跑的任务，决定要不要继续轮询 */
@@ -675,6 +690,7 @@ private fun AgentRow(
 private fun AgentDetail(
     item: FlatAgent,
     conversation: Conversation,
+    delivery: String,
     assistantName: String,
     onOpen: (Uuid) -> Unit,
     modifier: Modifier = Modifier,
@@ -717,6 +733,8 @@ private fun AgentDetail(
                     overflow = TextOverflow.Ellipsis,
                 )
                 if (isSubAgent) {
+                    Text(delivery, style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary)
                     Text(
                         text = stringResource(R.string.task_tree_open),
                         style = MaterialTheme.typography.labelMedium,
@@ -993,6 +1011,8 @@ private fun StateBadge(state: String?) {
         SUB_AGENT_STATE_RUNNING -> stringResource(R.string.task_tree_state_running) to MaterialTheme.colorScheme.primary
         SUB_AGENT_STATE_COMPLETED -> stringResource(R.string.task_tree_state_completed) to MaterialTheme.colorScheme.tertiary
         SUB_AGENT_STATE_FAILED -> stringResource(R.string.task_tree_state_failed) to MaterialTheme.colorScheme.error
+        SUB_AGENT_STATE_WAITING_APPROVAL -> "等待回答或审批" to MaterialTheme.colorScheme.primary
+        SUB_AGENT_STATE_STOPPED -> "已停止" to MaterialTheme.colorScheme.outline
         else -> return
     }
     Text(

@@ -6,7 +6,7 @@ import me.rerere.ai.core.MessageRole
 import me.rerere.ai.ui.ToolApprovalState
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
-import me.rerere.rikkahub.data.ai.subagent.SubAgentResultStore
+import me.rerere.rikkahub.data.ai.subagent.*
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.toMessageNode
 import org.junit.Assert.*
@@ -116,5 +116,83 @@ class SuccessReceipt455Test {
         assertTrue(store().peekWakeIntents(parent).isEmpty)
         assertTrue(store().peekDeliverable(parent).isEmpty)
         assertEquals(initial, db.persisted)
+        assertEquals(ReceiptEvidence.WRITTEN, store().evidence(parent, child, id))
+        store().append(parent, child, "done", id)
+        assertTrue(store().peekDeliverable(parent).isEmpty)
+    }
+
+    @Test fun awaitedFailureClosesOnlyItsOwnWake() = runTest {
+        val notice = PendingSubAgentFailureNotice(child.toString(), "failure")
+        store().appendFailureNotice(parent, notice)
+        val other = Uuid.random()
+        store().appendFailureNotice(parent, other, "other")
+        store().finishAwait(parent, SubAgentClaim(child, notice.text, Uuid.parse(notice.id)))
+        assertFalse(store().hasUnsettledContinuationReceipt(parent, child))
+        assertTrue(store().hasUnsettledContinuationReceipt(parent, other))
+        assertEquals(ReceiptEvidence.UNKNOWN, store().evidence(parent, child, Uuid.parse(notice.id)))
+    }
+
+    @Test fun evidenceRequiresExactReplyAndBoundOutput() = runTest {
+        val id = resultReceipt(child, Uuid.random())
+        val db = FakeConversationStore(Conversation.ofId(parent))
+        val session = ConversationSession(parent, Conversation.ofId(parent), backgroundScope, db, {})
+        session.initialize(load = { db.persisted })
+        suspend fun status() = store().evidence(parent, child, id)
+        assertEquals(ReceiptEvidence.UNKNOWN, status())
+        store().append(parent, child, "private payload", id)
+        assertEquals(ReceiptEvidence.QUEUED, status())
+        persistSuccessReceipts(session, store(), store().peekDeliverable(parent))
+        assertTrue(store().beginSuccessTurn(parent, setOf(id.toString())))
+        assertEquals(ReceiptEvidence.WRITTEN, status())
+        val pending = store().peekWakeIntents(parent)
+        assertTrue(subAgentWakeIdsForRequest(pending, emptyList()).isEmpty())
+        val included = subAgentWakeIdsForRequest(pending, db.persisted!!.currentMessages)
+        assertEquals(ReceiptEvidence.WRITTEN, status())
+        store().commitWakeIntentIds(parent, included.toSet())
+        assertEquals(ReceiptEvidence.OUTPUT, status())
+        assertEquals(ReceiptEvidence.UNKNOWN, store().evidence(parent, Uuid.random(), id))
+        assertEquals(ReceiptEvidence.UNKNOWN, store().evidence(parent, child, resultReceipt(child, Uuid.random())))
+        assertFalse(receiptLabel(status()).contains("private payload"))
+    }
+
+    @Test fun awaitRollbackKeepsIdAndWrittenHandoffNeverWakes() = runTest {
+        val id = Uuid.random()
+        store().append(parent, child, "result", id)
+        val taken = store().takeReceipt(parent, child, emptySet())!!
+        val claim = SubAgentClaim(child, taken.text, resultId = Uuid.parse(taken.id))
+        settleSubAgentClaims(store(), parent, setOf(claim), Exception())
+        assertEquals(listOf(id.toString()), store().peekDeliverable(parent).ids)
+        val tool = UIMessagePart.Tool("a", "await_sub_agent", "{}", listOf(UIMessagePart.Text(earlierResult(taken.text))))
+        val saved = Conversation.ofId(parent, messages = listOf(
+            UIMessage(role = MessageRole.ASSISTANT, parts = listOf(tool)).toMessageNode()))
+        assertTrue(saved.containsHandoff(claim))
+        assertFalse(saved.containsHandoff(claim.copy(previousTools = saved.executedHandoffs())))
+        store().finishAwait(parent, claim)
+        store().append(parent, child, "result", id)
+        assertEquals(ReceiptEvidence.WRITTEN, store().evidence(parent, child, id))
+        assertTrue(store().peekDeliverable(parent).isEmpty)
+        assertTrue(store().peekWakeIntents(parent).isEmpty)
+        assertFalse(store().hasUnsettledContinuationReceipt(parent, child))
+    }
+
+    @Test fun answeredTurnWithTrailingReceiptKeepsOneNode() = runTest {
+        val id = Uuid.random()
+        val tool = UIMessagePart.Tool("q", "ask_user", "{}", approvalState = ToolApprovalState.Pending)
+        val chat = Conversation.ofId(parent, messages = listOf(
+            UIMessage(role = MessageRole.ASSISTANT, parts = listOf(tool)).toMessageNode(),
+            UIMessage(id = id, role = MessageRole.USER, isSubAgentNotice = true,
+                parts = listOf(UIMessagePart.Text("receipt"))).toMessageNode()))
+        assertTrue(chat.receiptBlocked())
+        val answered = chat.askTurns().single().change(chat, "answer", "")!!
+        assertFalse(answered.receiptBlocked())
+        val db = FakeConversationStore(answered)
+        val session = ConversationSession(parent, answered, backgroundScope, db, {})
+        session.initialize(load = { db.persisted })
+        store().append(parent, child, "receipt", id)
+        repeat(2) { persistSuccessReceipts(session, store(), store().peekDeliverable(parent)) }
+        assertEquals(1, db.persisted!!.currentMessages.count { it.id == id })
+        store().discardWakeIntentIds(parent, setOf(id))
+        assertEquals(ReceiptEvidence.WRITTEN, store().evidence(parent, child, id))
+        assertFalse(store().hasUnsettledContinuationReceipt(parent, child))
     }
 }

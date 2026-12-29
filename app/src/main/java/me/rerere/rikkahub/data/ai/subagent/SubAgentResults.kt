@@ -60,6 +60,8 @@ internal data class SubAgentClaim(
     val conversationId: Uuid,
     val text: String,
     val noticeId: Uuid? = null,
+    val resultId: Uuid = Uuid.random(),
+    val previousTools: Set<Pair<Uuid, String>> = emptySet(),
 )
 
 /**
@@ -73,10 +75,10 @@ internal suspend fun settleSubAgentClaims(
     generationCause: Throwable?,
 ) {
     if (generationCause == null) {
-        store.commitFailureNoticeIds(parentConversationId, claims.mapNotNull { it.noticeId }.toSet())
+        claims.filter { it.noticeId != null }.forEach { store.finishAwait(parentConversationId, it) }
     } else {
         claims.filter { it.noticeId == null }.forEach { claim ->
-            store.append(parentConversationId, claim.conversationId, claim.text)
+            store.append(parentConversationId, claim.conversationId, claim.text, claim.resultId)
         }
     }
 }

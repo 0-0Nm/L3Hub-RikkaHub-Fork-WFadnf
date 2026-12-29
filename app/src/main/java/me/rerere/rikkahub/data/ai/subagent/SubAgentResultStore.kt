@@ -13,11 +13,13 @@ import kotlin.uuid.Uuid
 
 private const val TAG = "SubAgentResultStore"
 
+internal enum class ReceiptEvidence { UNKNOWN, QUEUED, WRITTEN, OUTPUT }
+
 private const val RESULT_SUFFIX = ".json"
 private const val RESULT_TEMP_SUFFIX = ".json.tmp"
 
 /** 一段还没回传给父会话的子代理正文：哪条子会话产出的、正文是什么 */
-private data class PendingSubAgentResult(
+internal data class PendingSubAgentResult(
     val id: String,
     val conversationId: String,
     val text: String,
@@ -143,6 +145,49 @@ class SubAgentResultStore(
     private val dispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) {
     private val fileMutex = Mutex()
+    private val changes = kotlinx.coroutines.flow.MutableStateFlow(0L)
+    internal val revisions: kotlinx.coroutines.flow.StateFlow<Long> get() = changes
+
+    // Exact parent + child + reply. Never infer the newest round from file order.
+    internal suspend fun evidence(parent: Uuid, child: Uuid, receipt: Uuid): ReceiptEvidence =
+        withContext(dispatcher) {
+            fileMutex.withLock {
+                val q = read(parent, strict = true)
+                val id = receipt.toString()
+                val owner = child.toString()
+                val entries = q.entries.filter { it.id == id }
+                val wakes = q.wakeIntents.filter { it.id == id }
+                val wake = wakes.singleOrNull()
+                when {
+                    entries.size + wakes.size != 1 -> ReceiptEvidence.UNKNOWN
+                    entries.singleOrNull()?.conversationId == owner -> ReceiptEvidence.QUEUED
+                    wake == null || !wake.success || wake.childConversationId != owner -> ReceiptEvidence.UNKNOWN
+                    wake.state == SubAgentWakeState.ACKNOWLEDGED -> ReceiptEvidence.OUTPUT
+                    else -> ReceiptEvidence.WRITTEN
+                }
+            }
+        }
+
+    // Tool output was flushed. CLOSED is a deduplication tombstone, never a provider ACK.
+    internal suspend fun finishAwait(parent: Uuid, claim: SubAgentClaim) = withContext(dispatcher) {
+        fileMutex.withLock {
+            val q = read(parent, strict = true)
+            val owner = claim.conversationId.toString()
+            val id = (claim.noticeId ?: claim.resultId).toString()
+            if (claim.noticeId != null) {
+                q.failureNotices.removeAll { it.id == id && it.conversationId == owner }
+                q.wakeIntents.replaceAll {
+                    if (it.id == id && it.childConversationId == owner && !it.success &&
+                        it.state == SubAgentWakeState.PENDING) it.copy(state = SubAgentWakeState.CLOSED) else it
+                }
+            } else {
+                q.entries.removeAll { it.id == id && it.conversationId == owner }
+                if (q.wakeIntents.none { it.id == id }) q.wakeIntents += SubAgentWakeIntent(
+                    id, SubAgentWakeState.CLOSED, childConversationId = owner, success = true)
+            }
+            check(write(parent, q)) { "Await settlement failed" }
+        }
+    }
 
     /**
      * 记下一段正常结尾；父会话的多条结果按到达顺序排队，投递时合并成一条消息。
@@ -236,14 +281,18 @@ class SubAgentResultStore(
         parentConversationId: Uuid,
         childConversationId: Uuid,
         excluded: Set<String> = emptySet(),
-    ): String? = withContext(dispatcher) {
+    ): String? = takeReceipt(parentConversationId, childConversationId, excluded)?.text
+
+    internal suspend fun takeReceipt(parentConversationId: Uuid, childConversationId: Uuid,
+        excluded: Set<String>): PendingSubAgentResult? = withContext(dispatcher) {
         fileMutex.withLock {
-            val queue = read(parentConversationId)
+            val queue = read(parentConversationId, strict = true)
             val child = childConversationId.toString()
             val index = queue.entries.indexOfFirst { it.conversationId == child && it.id !in excluded }
             if (index < 0) return@withLock null
             val taken = queue.entries.removeAt(index)
-            if (write(parentConversationId, queue)) taken.text else null
+            Uuid.parse(taken.id) // reject malformed IDs before removing anything on disk
+            if (write(parentConversationId, queue)) taken else null
         }
     }
 
@@ -272,7 +321,7 @@ class SubAgentResultStore(
 
     // Match immutable receipt IDs, never positions after an await or a concurrent append.
     internal suspend fun acknowledge(parent: Uuid, batch: SubAgentResultBatch, durable: Set<String>,
-        wake: Set<String>) = withContext(dispatcher) {
+        wake: Set<String>, recordWritten: Boolean = false) = withContext(dispatcher) {
         fileMutex.withLock {
             val queue = read(parent, strict = true)
             val selected = batch.ids.toSet().intersect(durable)
@@ -286,8 +335,9 @@ class SubAgentResultStore(
                 if (left > 0) queue.holds[child] = left else queue.holds.remove(child)
             }
             for (entry in delivered) {
-                if (entry.id in wake && queue.wakeIntents.none { it.id == entry.id }) {
+                if ((recordWritten || entry.id in wake) && queue.wakeIntents.none { it.id == entry.id }) {
                     queue.wakeIntents += SubAgentWakeIntent(entry.id, success = true,
+                        state = if (entry.id in wake) SubAgentWakeState.PENDING else SubAgentWakeState.CLOSED,
                         childConversationId = entry.conversationId)
                 }
             }
@@ -404,6 +454,7 @@ class SubAgentResultStore(
     suspend fun clear(conversationId: Uuid) = withContext(dispatcher) {
         fileMutex.withLock {
             file(conversationId).delete()
+            changes.value++
             tempFile(conversationId).delete()
             Unit
         }
@@ -453,7 +504,7 @@ class SubAgentResultStore(
         if (queue.entries.isEmpty() && queue.holds.isEmpty() && queue.failureNotices.isEmpty() && queue.wakeIntents.isEmpty()) {
             val target = file(conversationId)
             tempFile(conversationId).delete()
-            return !target.exists() || target.delete()
+            return (!target.exists() || target.delete()).also { if (it) changes.value++ }
         }
         val target = file(conversationId)
         return runCatching {
@@ -475,6 +526,7 @@ class SubAgentResultStore(
             )
             // rename 是原子的：要么还是旧的一份完整结果，要么已经是新的
             check(temp.renameTo(target)) { "Receipt rename failed" }
+            changes.value++
         }.onFailure {
             Log.e(TAG, "write: failed for $conversationId, ${queue.entries.size} result(s) not persisted", it)
         }.isSuccess
