@@ -87,7 +87,7 @@ internal class AlbpMcp private constructor(
                 check(live() && params["grant_id"] == authority["grant_id"])
                 if (method == "call.issue") check(params["ctx"] == base.context &&
                     params["grant_generation"] == authority["grant_generation"] &&
-                    ("business_operation_id" in params) == (selected is Action.Write))
+                    ("business_operation_id" in params) == (selected is Action.Write || selected is Action.Edit))
                 return base.exchange(method, params, live).also { check(live()) }
             }
             return base.checked(method, params, live)
@@ -188,10 +188,12 @@ internal class AlbpMcp private constructor(
         fun sourceCall(run: StudioRun, route: PairRoute, ctx: JsonObject, policy: Local,
                        grant: JsonObject, project: JsonObject, action: Action, journal: Journal,
                        active: () -> Boolean, exchange: (String, JsonObject, () -> Boolean) -> JsonObject,
-                       post: Post? = null, consume: (String) -> Unit): Response {
+                       post: Post? = null, preview: EditPreview? = null, consume: (String) -> Unit): Response {
             val version = project.number("revision")
             val target = Target(project.text("project_id"), grant.text("grant_id"), grant.number("grant_generation"))
             val ok = when (action) {
+                is Action.Edit -> action.version == version && preview != null && preview.matches(action) &&
+                    project.text("state") == "ACTIVE" && "pause_fence" !in project
                 is Action.Files -> true
                 is Action.Read -> action.version == version && pathAllowed(action.filename)
                 is Action.Write -> action.version == version && pathAllowed(action.filename) && validDraft(action.text) &&
@@ -536,6 +538,7 @@ internal class AlbpMcp private constructor(
             publish(if (catalog) names.toSet() else available)
             return Response(Status.ACCEPTED)
         }
+        if (ready != null && action is Action.Edit && "lab_read" !in available) return denied
         if (action.name !in available) return denied
         val args = preparedArgs ?: typed(action)
         action.ref?.let { ref ->
@@ -615,5 +618,28 @@ internal class AlbpMcp private constructor(
         valid(if (action is Action.Files) confirmed() else live())
         // Not a ledger transition: mutations still require independent reconciliation.
         return Response(Status.ACCEPTED, value)
+    }
+}
+
+// Ephemeral UI value. No generated toString/copy or durable source text.
+internal class EditPreview private constructor(val filename: String, val version: Long, val page: RestrictedPage,
+    val anchor: String, val replacement: String, val after: String, val position: Int) {
+    fun matches(action: AlbpMcp.Action.Edit) = action.filename == filename && action.version == version &&
+        action.anchor == anchor && action.replacement == replacement
+
+    fun verified(revision: Long, read: RestrictedPage) = revision == version + 1 && read.files == null &&
+        read.filename == filename && read.offset == 0L && read.next == null && read.body == after
+
+    companion object {
+        fun prepare(page: RestrictedPage, revision: Long, anchor: String, replacement: String): EditPreview? {
+            if (page.files != null || page.offset != 0L || page.next != null || !AlbpMcp.pathAllowed(page.filename) ||
+                revision !in 1L until 2147483647L || anchor.isEmpty() || anchor == replacement ||
+                !AlbpMcp.validDraft(page.body) || !AlbpMcp.validDraft(anchor) || !AlbpMcp.validDraft(replacement)) return null
+            val start = page.body.indexOf(anchor)
+            if (start < 0 || page.body.indexOf(anchor, start + 1) >= 0) return null
+            val after = page.body.replaceRange(start, start + anchor.length, replacement)
+            if (!AlbpMcp.validDraft(after)) return null
+            return EditPreview(page.filename, revision, page, anchor, replacement, after, page.body.codePointCount(0, start))
+        }
     }
 }

@@ -326,7 +326,9 @@ internal class OnlineReview(
     // No generic write lease: the only write is assembled here from a user-confirmed snapshot.
     fun reviewWorkspace(db: AlbpInbox, target: LocalReview.Target, choice: LocalReview.UserChoice?,
                         live: () -> Boolean, refresh: () -> Boolean,
-                        catalogOnly: Boolean = false, source: SourceGesture? = null, publish: (CatalogSnapshot) -> Unit): Pair<String, ApprovalOffer?> {
+                        catalogOnly: Boolean = false, source: SourceGesture? = null,
+                        editReceipt: JsonObject? = null, publish: (CatalogSnapshot) -> Unit): Pair<String, ApprovalOffer?> {
+        if (editReceipt != null) check(catalogOnly && source == null)
         val stamp = if (source == null) AlbpInbox.catalogEpoch.incrementAndGet() else {
             check(catalogOnly && source.snapshot.session === this && source.snapshot.valid())
             source.snapshot.consumeStamp()
@@ -423,22 +425,25 @@ internal class OnlineReview(
                     val status = read("operation.status", "operation_id", op.id)
                     check(status.text("state") == "COMMITTED" && "error_code" !in status && active())
                     val receiptId = status.text("receipt_id")
-                    db.noteCreate(committed, op, receiptId, false)
+                    db.noteSource(committed, op, receiptId, false)
                     val rc = read("receipt.get", "receipt_id", receiptId)
                     check(rc.text("operation_id") == op.id && rc.text("receipt_id") == receiptId &&
                         rc.text("project_id") == projectId && rc.text("request_id") == id &&
                         rc.number("revision") == version && rc["revision_id"] == project["revision_id"] && confirmed())
-                    db.noteCreate(committed, op.copy(receipt = receiptId), receiptId, true)
+                    if (editReceipt != null) check(rc == editReceipt)
+                    db.noteSource(committed, op.copy(receipt = receiptId), receiptId, true)
                     return rc
                 }
-                var recovered = false
                 if (catalogOnly && source == null) {
-                    val unknown = db.operations(run).filter { it.revision.change == AlbpInbox.Change.WRITE && it.phase == AlbpInbox.Phase.UNKNOWN }
+                    val unknown = db.operations(run).filter { it.revision.change in setOf(AlbpInbox.Change.WRITE, AlbpInbox.Change.EDIT) && it.phase == AlbpInbox.Phase.UNKNOWN }
                     if (unknown.isNotEmpty()) {
                         check(confirmed())
-                        settle(unknown.single())
-                        recovered = true
-                    }
+                        val original = unknown.single()
+                        if (editReceipt != null) check(original.id == editReceipt.text("operation_id") &&
+                            original.revision.change == AlbpInbox.Change.EDIT && editReceipt.number("revision") == version)
+                        settle(original)
+                        if (editReceipt == null) return "原操作回执与当前版本一致，未比对正文。请重新核对 READY 后读取，勿重发。" to null
+                    } else check(editReceipt == null)
                 }
                 check(listing.compareAndSet(false, true))
                 val names = try {
@@ -455,8 +460,10 @@ internal class OnlineReview(
                 } finally { listing.set(false) }
                 val scope = AlbpMcp.projectScope(policy, caps, grant, project, ctx, names, System.currentTimeMillis())
                 check(active() && refresh() && db.approval(run, route) == committed && active())
-                val safe = scope.intersect(setOf("lab_list", "lab_read", "lab_write"))
+                val safe = scope.intersect(setOf("lab_list", "lab_read", "lab_write", "lab_edit"))
                 if (source != null) {
+                    if (source.tool == "lab_edit") check("lab_read" in safe &&
+                        JsonPrimitive("source.edit") in resources && JsonPrimitive("source.read") in resources)
                     check(source.tool in safe && confirmed() && db.sourceCurrent(committed, null))
                     val action = source.action(projectId, grant.text("grant_id"), generation, version)
                     var claim: AlbpInbox.Operation? = null
@@ -464,8 +471,8 @@ internal class OnlineReview(
                         override fun request(run: StudioRun, ref: UUID): String? = null
                         override fun current(run: StudioRun, claim: AlbpInbox.Operation?) = active() && db.sourceCurrent(committed, claim)
                         override fun take(run: StudioRun, revision: AlbpInbox.Revision): AlbpInbox.Operation {
-                            check(action is AlbpMcp.Action.Write && confirmed())
-                            return db.claimCreate(committed, revision).also { claim = it }
+                            check((action is AlbpMcp.Action.Write || action is AlbpMcp.Action.Edit) && confirmed())
+                            return db.claimSource(committed, revision).also { claim = it }
                         }
                     }
                     var page: String? = null
@@ -483,8 +490,35 @@ internal class OnlineReview(
                                         else -> error("Unexpected source method")
                                     }
                                 }
-                            }) { page = it }
+                            }, preview = source.preview) { page = it }
                     } finally { listing.set(false) }
+                    if (claim != null && action is AlbpMcp.Action.Edit) {
+                        if (reply.status != AlbpMcp.Status.ACCEPTED || !active())
+                            return "编辑结果未核实；仅核对原操作，禁止重发。" to null
+                        val op = requireNotNull(claim)
+                        val rc = requireNotNull(reply.result)
+                        val preview = requireNotNull(source.preview)
+                        // Rebuild READY and independently settle the exact original operation before a fresh read ticket.
+                        var refreshed: CatalogSnapshot? = null
+                        reviewWorkspace(db, target, null, ::current, refresh, catalogOnly = true, editReceipt = rc) { refreshed = it }
+                        val fresh = requireNotNull(refreshed)
+                        check(fresh.valid() && fresh.version == version + 1 && fresh.projectId == projectId &&
+                            fresh.pin.run == run && fresh.pin.policy == policy && fresh.pin.ctx == ctx && fresh.pin.grant == grant &&
+                            fresh.pin.project["workspace_id"] == project["workspace_id"] &&
+                            fresh.pin.project["revision_id"] != project["revision_id"] &&
+                            fresh.pin.binding["binding_generation"] == b["binding_generation"] &&
+                            fresh.scope.containsAll(setOf("lab_read", "lab_edit")) &&
+                            rc.number("revision") == fresh.version && rc["revision_id"] == fresh.pin.project["revision_id"] &&
+                            db.operations(run).contains(op.copy(phase = AlbpInbox.Phase.COMMITTED, receipt = rc.text("receipt_id"))))
+                        var readback: CatalogSnapshot? = null
+                        reviewWorkspace(db, target, null, ::current, refresh, catalogOnly = true,
+                            source = SourceGesture(fresh, "lab_read", action.filename)) { readback = it }
+                        val result = requireNotNull(readback)
+                        check(result.valid() && result.pin == fresh.pin && "lab_edit" in result.scope)
+                        return (if (preview.verified(result.version, requireNotNull(result.page)))
+                            "编辑回执已核实，v${result.version} 读回与预览逐字一致"
+                            else "编辑回执已核实，但读回不一致或不完整；请人工核对，勿重发。") to null
+                    }
                     if (claim != null) {
                         // Version changed or response lost: never reuse the old authority or repeat the write.
                         return "新建已登记，点核对 READY 查原操作和回执；未核实前请勿重建。" to null
@@ -504,7 +538,7 @@ internal class OnlineReview(
                     "PROJECT $projectId · ${project.text("state")} · v${project.number("revision")}\n" +
                     "授权第 $generation 代 · 工程范围：${scope.sorted().joinToString().ifEmpty { "无" }}\n" +
                     "仅本次核实快照，不是执行许可；未调用工程工具或模型。", pin, safe))
-                return (if (recovered) "原新建回执与当前版本一致，可读回核对" else "已核对审批回执 · READY") to null
+                return "已核对审批回执 · READY" to null
             } else {
                 check(state in setOf("REJECTED", "CANCELLED", "PROVISIONING_FAILED", "APPROVED", "PROVISIONING", "EXPIRED"))
                 "已核对审批回执 · $state · 未确认工程授权，不重发"
@@ -885,12 +919,18 @@ internal class RestrictedPage(val body: String, val filename: String, val offset
 internal data class SourcePin(val run: StudioRun, val policy: AlbpMcp.Local, val ctx: JsonObject,
                               val grant: JsonObject, val project: JsonObject, val binding: JsonObject)
 internal class SourceGesture(val snapshot: CatalogSnapshot, val tool: String, val filename: String = "",
-                             val offset: Long = 0, val draft: String? = null) {
+                             val offset: Long = 0, val draft: String? = null, val preview: EditPreview? = null) {
     fun action(project: String, grant: String, generation: Long, version: Long): AlbpMcp.Action = when (tool) {
         "lab_list" -> AlbpMcp.Action.Files(project, grant, generation)
         "lab_read" -> {
             if (offset != 0L) check(snapshot.page?.next == offset && snapshot.page.filename == filename)
             AlbpMcp.Action.Read(project, grant, generation, filename, offset, 4096, version)
+        }
+        "lab_edit" -> {
+            val edit = requireNotNull(preview)
+            check(snapshot.scope.containsAll(setOf("lab_read", "lab_edit")) && offset == 0L &&
+                snapshot.page === edit.page && edit.filename == filename && version == edit.version)
+            AlbpMcp.Action.Edit(UUID.randomUUID(), project, grant, generation, filename, version, edit.anchor, edit.replacement)
         }
         "lab_write" -> {
             val files = requireNotNull(snapshot.page?.files)
@@ -912,7 +952,8 @@ internal class CatalogSnapshot(val session: OnlineReview, private val stamp: Lon
     }
     private val created = SystemClock.elapsedRealtime()
     fun valid() = stamp == AlbpInbox.catalogEpoch.get() && epoch == AlbpInbox.stopEpoch.get() && AlbpInbox.stopping.get() == 0 &&
-            System.currentTimeMillis() < until && SystemClock.elapsedRealtime() - created in 0L until 15000L &&
+            System.currentTimeMillis() < until && SystemClock.elapsedRealtime() - created in 0L until
+                (if (page != null && page.files == null && "lab_edit" in scope) 120000L else 15000L) &&
             ReadOwner.current() === session
     fun display() = if (valid()) text else "目录快照已失效，请重新核对。"
 }

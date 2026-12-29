@@ -687,28 +687,28 @@ internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpe
         Operation(id, rev, rev.forRequest, decision, Phase.UNKNOWN, null)
     }
 
-    // Same operations journal, but only the verified READY owner can consume a create.
+    // Same operations journal, but only the verified READY owner can consume a source mutation.
     private fun SQLiteDatabase.sourceFence(proof: ApprovalProof, op: Operation?) =
         stopping.get() == 0 && proof.decision?.phase == Phase.COMMITTED &&
             approvalProof(proof.run, proof.route) == proof &&
             !pending(proof.run.attempt.task, selfHint(proof.run.attempt.task, proof.route), op?.id) &&
-            (op == null || op.revision.change == Change.WRITE && op.phase == Phase.UNKNOWN &&
+            (op == null || op.revision.change in setOf(Change.WRITE, Change.EDIT) && op.phase == Phase.UNKNOWN &&
                 op in inventory(proof.run) && rows("SELECT 1 FROM operations WHERE run=? AND operation=?",
                     proof.run.attempt.run, op.id).use { it.moveToFirst() })
 
     fun sourceCurrent(proof: ApprovalProof, op: Operation?) = committed { sourceFence(proof, op) }
 
-    fun claimCreate(proof: ApprovalProof, rev: Revision) = committed {
-        check(rev.change == Change.WRITE && sourceFence(proof, null))
+    fun claimSource(proof: ApprovalProof, rev: Revision) = committed {
+        check(rev.change in setOf(Change.WRITE, Change.EDIT) && sourceFence(proof, null))
         val id = UUID.randomUUID().toString()
         check(!rows("SELECT 1 FROM operations WHERE local_ref=? UNION ALL SELECT 1 FROM unresolved WHERE operation=?",
             rev.ref, id).use { it.moveToFirst() })
-        execSQL("INSERT INTO operations VALUES(?,?,?,'lab_write',?,NULL,NULL,'UNKNOWN',NULL)",
-            arrayOf(id, proof.run.attempt.run, rev.ref.toString(), rev.digest))
+        execSQL("INSERT INTO operations VALUES(?,?,?,?,?,NULL,NULL,'UNKNOWN',NULL)",
+            arrayOf(id, proof.run.attempt.run, rev.ref.toString(), rev.change.wire, rev.digest))
         Operation(id, rev, null, null, Phase.UNKNOWN, null)
     }
 
-    fun noteCreate(proof: ApprovalProof, op: Operation, receipt: String, verified: Boolean) = committed {
+    fun noteSource(proof: ApprovalProof, op: Operation, receipt: String, verified: Boolean) = committed {
         check(sourceFence(proof, op) && (op.receipt == null || op.receipt == receipt))
         if (verified) check(op.receipt == receipt)
         execSQL("UPDATE operations SET phase=?,receipt=? WHERE operation=? AND phase='UNKNOWN'",

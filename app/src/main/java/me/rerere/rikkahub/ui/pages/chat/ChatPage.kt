@@ -123,6 +123,7 @@ import dev.chrisbanes.haze.hazeSource
 import dev.chrisbanes.haze.rememberHazeState
 import kotlinx.coroutines.CancellationException
 import me.rerere.rikkahub.data.agentlab.SourceGesture
+import me.rerere.rikkahub.data.agentlab.EditPreview
 import me.rerere.rikkahub.data.agentlab.AlbpMcp as SourceMcp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.collectLatest
@@ -610,7 +611,7 @@ private fun ChatPageContent(
             labScope.launch {
                 try { result = block() }
                 catch (e: kotlinx.coroutines.CancellationException) { throw e }
-                catch (_: Exception) { result = "未核实，请检查身份或未决操作。新建结果未知时仅点核对 READY 查原操作，不重发。" }
+                catch (_: Exception) { result = "未核实，请检查身份或未决操作。新建或编辑结果未知时仅点核对 READY 查原操作，不重发。" }
                 finally { busy = false }
             }
         }
@@ -686,6 +687,35 @@ private fun ChatPageContent(
                                 if (files == null && page.offset == 0L && verify == Triple(snapshot.projectId, snapshot.version, page.filename))
                                     Text(if (page.next == null && page.body == draft) "读回与新建稿逐字一致" else "读回不一致")
                                 Text(page.body)
+                                if (files == null && page.filename == path && page.offset == 0L && page.next == null &&
+                                    "lab_read" in snapshot.scope && "lab_edit" in snapshot.scope) {
+                                    var anchor by remember { mutableStateOf("") }
+                                    var replacement by remember { mutableStateOf("") }
+                                    var edit by remember { mutableStateOf<EditPreview?>(null) }
+                                    Text("仅替换唯一非空原文 · 修改前后均限 4096 码点。授权或页面失效即清空。")
+                                    OutlinedTextField(anchor, { anchor = it; edit = null }, maxLines = 5,
+                                        label = { Text("原文锚点（精确匹配）") })
+                                    OutlinedTextField(replacement, { replacement = it; edit = null }, maxLines = 5,
+                                        label = { Text("替换为（留空即删除）") })
+                                    val candidate = remember(anchor, replacement) {
+                                        EditPreview.prepare(page, snapshot.version, anchor, replacement)
+                                    }
+                                    if (candidate == null) Text("需唯一匹配且内容有变化，不接受重叠匹配或超限。")
+                                    else if (edit !== candidate) TextButton(onClick = { edit = candidate }) { Text("预览编辑差异") }
+                                    else {
+                                        Text("${snapshot.projectId} v${snapshot.version} · $path · 起始码点 ${candidate.position}（从 0 起）")
+                                        Text("− 旧：${kotlinx.serialization.json.JsonPrimitive(candidate.anchor)}")
+                                        Text("＋ 新：${kotlinx.serialization.json.JsonPrimitive(candidate.replacement)}")
+                                        Text("修改后全文：\n${candidate.after}")
+                                        TextButton(onClick = {
+                                            if (snapshot.valid() && edit === candidate && anchor == candidate.anchor &&
+                                                replacement == candidate.replacement && path == candidate.filename) {
+                                                edit = null
+                                                send(SourceGesture(snapshot, "lab_edit", path, preview = candidate))
+                                            }
+                                        }) { Text("确认此处替换并核对回执、读回") }
+                                    }
+                                }
                                 page.next?.let { next -> TextButton(onClick = {
                                     send(SourceGesture(snapshot, "lab_read", page.filename, next))
                                 }) { Text("下一页 · $next") } }
@@ -712,7 +742,7 @@ private fun ChatPageContent(
                             var duration by remember { mutableStateOf("") }
                             var migrate by remember { mutableStateOf(false) }
                             Text("本人新建 TEXT · 只申请以下勾选范围，理由将发送至 Lab")
-                            val labels = mapOf("lab_list" to "列目录", "lab_read" to "读取", "lab_write" to "写入", "lab_edit" to "编辑")
+                            val labels = mapOf("lab_list" to "列目录", "lab_read" to "读取", "lab_write" to "仅新建", "lab_edit" to "编辑")
                             for (name in checked.options.sorted()) {
                                 TextButton(onClick = { selected = if (name in selected) selected - name else selected + name }) {
                                     Text((if (name in selected) "☑ " else "☐ ") + labels.getValue(name) + " · " + name)

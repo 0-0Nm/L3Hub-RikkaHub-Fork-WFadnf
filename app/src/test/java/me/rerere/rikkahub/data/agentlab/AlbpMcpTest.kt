@@ -130,14 +130,30 @@ class AlbpMcpTest {
         val client = AlbpMcp.fixture(subject, route, this, this, post) { clock }
     }
 
+    @Test fun editRequiresCompleteBoundedSourceAndOneExactOccurrence() {
+        fun plan(body: String, old: String, new: String = "", offset: Long = 0, next: Long? = null) =
+            EditPreview.prepare(RestrictedPage(body, "a.kt", offset, next, null) { true }, 1, old, new)
+        assertEquals("", plan("甲", "甲")?.after)
+        assertNull(plan("aaa", "aa"))
+        assertNull(plan("a a", "a"))
+        assertNull(plan("a", "b"))
+        assertNull(plan("a", ""))
+        assertNull(plan("a", "a", "a"))
+        assertNull(plan("a", "a", offset = 2))
+        assertNull(plan("a", "a", next = 1))
+        assertNull(plan("a" + "b".repeat(4096), "a"))
+        assertNull(plan("ab", "a", "🌱".repeat(4096)))
+        assertNotNull(plan("a", "a", "🌱".repeat(4096)))
+    }
+
     @Test fun readyProjectUsesDedicatedTicketsAndVersionedPages() {
-        fun call(f: Fake, action: AlbpMcp.Action, receive: (String) -> Unit = {}): AlbpMcp.Response {
+        fun call(f: Fake, action: AlbpMcp.Action, preview: EditPreview? = null, receive: (String) -> Unit = {}): AlbpMcp.Response {
             val waiting = run.copy(phase = LocalPhase.WAITING_WORKSPACE)
             val grant = json("""{"grant_id":"g","grant_generation":2,"request_id":"a","resource_type":"PROJECT","resource_id":"p","allowed_operations":${f.allowed},"state":"ACTIVE","valid_until":9007199254740991,"binding":$ctx}""")
             return AlbpMcp.sourceCall(waiting, route, ctx, f.local, grant,
                 json("""{"project_id":"p","revision":1,"state":"ACTIVE"}"""), action, f,
                 { f.online && f.state == "ACTIVE" }, { method, params, _ -> when (method) {
-                    "bridge.capabilities" -> json("""{"methods":["call.issue","context.status","grant.status"],"tools":${JsonArray(f.advertised.map { JsonPrimitive(it) })},"capabilities":["source.read","source.create"],"mcp_port":51823,"mcp_path":"/albp/v1/mcp"}""")
+                    "bridge.capabilities" -> json("""{"methods":["call.issue","context.status","grant.status"],"tools":${JsonArray(f.advertised.map { JsonPrimitive(it) })},"capabilities":["source.read","source.create","source.edit"],"mcp_port":51823,"mcp_path":"/albp/v1/mcp"}""")
                     "context.status" -> json("""{"ctx":$ctx,"identity":${registeredIdentity(waiting)},"state":"BOUND","request_ids":[],"grant_ids":["g"]}""")
                     "grant.status" -> grant
                     "call.issue" -> {
@@ -145,7 +161,34 @@ class AlbpMcpTest {
                         json("""{"ticket":"freshTicketNumber${f.bindings.size}","ttl_ms":30000}""")
                     }
                     else -> error(method)
-                } }, f.post, receive)
+                } }, f.post, preview, receive)
+        }
+        val file = "src/a.kt"
+        fun whole(text: String, next: Long? = null) = RestrictedPage(text, file, 0, next, null) { true }
+        val edit = requireNotNull(EditPreview.prepare(whole("🌱甲乙"), 1, "甲", "丙"))
+        val change = AlbpMcp.Action.Edit(UUID.randomUUID(), "p", "g", 2, file, 1, "甲", "丙")
+        assertEquals(1, edit.position)
+        assertTrue(edit.verified(2, whole("🌱丙乙")))
+        assertFalse(edit.verified(2, whole("🌱丙乙 ")))
+        assertFalse(edit.verified(3, whole(edit.after)))
+        assertFalse(edit.verified(2, whole(edit.after, 3)))
+        assertEquals(AlbpMcp.Status.DENIED, call(Fake(), change).status)
+        assertEquals(AlbpMcp.Status.DENIED, call(Fake(), change, EditPreview.prepare(edit.page, 2, "甲", "丙")).status)
+        for (blocked in listOf(Fake().apply { allowed = "[\"lab_write\",\"lab_read\"]" },
+            Fake().apply { tools = tools - "lab_read" }, Fake().apply { tools = tools - "lab_edit" },
+            Fake().apply { local = local.copy(capabilities = setOf("source.create", "source.read")) },
+            Fake().apply { fault = "revoke" })) {
+            assertNotEquals(AlbpMcp.Status.ACCEPTED, call(blocked, change, edit).status)
+            assertNull(blocked.taken)
+        }
+        for (lost in listOf(false, true)) {
+            val fake = Fake().apply { if (lost) fault = "lost" }
+            assertEquals(if (lost) AlbpMcp.Status.UNKNOWN else AlbpMcp.Status.ACCEPTED, call(fake, change, edit).status)
+            assertEquals(AlbpInbox.Change.EDIT, fake.taken?.revision?.change)
+            assertEquals("op", fake.bindings.last().text("business_operation_id"))
+            assertEquals("lab_edit", fake.bindings.last().text("tool"))
+            assertEquals(AlbpMcp.Status.DENIED, call(fake, change, edit).status)
+            assertEquals(2, fake.messages.size)
         }
         assertEquals(AlbpMcp.Status.ACCEPTED, call(Fake(), files).status)
         val read = AlbpMcp.Action.Read("p", "g", 2, "src/a.kt", 4, 2, 1)
