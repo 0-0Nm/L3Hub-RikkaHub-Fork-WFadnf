@@ -464,7 +464,7 @@ internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpe
             return@committed false
         execSQL("UPDATE operations SET phase='COMMITTED',receipt=? WHERE operation=? AND phase='UNKNOWN'",
             arrayOf(proof.receipt, op.id))
-        execSQL("INSERT INTO workspace_owner VALUES(?,?,?)", arrayOf(op.id, slot.run.attempt.run, proof.until))
+        execSQL("INSERT INTO workspace_owner VALUES(?,?,?)", arrayOf<Any>(op.id, slot.run.attempt.run, proof.until))
         execSQL("UPDATE recovery SET authority=? WHERE task=?", arrayOf(proof.binding.toString(), slot.run.attempt.task))
         execSQL("UPDATE native_tasks SET phase='WAITING_WORKSPACE' WHERE task=?", arrayOf(slot.run.attempt.task))
         check(live() && proof.until > System.currentTimeMillis())
@@ -752,7 +752,7 @@ internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpe
             verifiedOrigin?.let { src ->
                 if (src.until == null) {
                     check(expires < Long.MAX_VALUE)
-                    execSQL("INSERT OR IGNORE INTO workspace_owner VALUES(?,?,?)", arrayOf(src.operation, src.run.attempt.run, expires))
+                    execSQL("INSERT OR IGNORE INTO workspace_owner VALUES(?,?,?)", arrayOf<Any>(src.operation, src.run.attempt.run, expires))
                 }
             }
             execSQL("INSERT INTO recovery_log VALUES(?,?,?,?,?,?,?,NULL,NULL)", arrayOf(op, task, claim,
@@ -797,7 +797,7 @@ internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpe
                     if (binding.getValue("grants").jsonArray.isEmpty()) {
                         val src = checkNotNull(verifiedOrigin)
                         check(expires < Long.MAX_VALUE && expires > System.currentTimeMillis())
-                        execSQL("INSERT OR REPLACE INTO workspace_owner VALUES(?,?,?)", arrayOf(src.operation, run.attempt.run, expires))
+                        execSQL("INSERT OR REPLACE INTO workspace_owner VALUES(?,?,?)", arrayOf<Any>(src.operation, run.attempt.run, expires))
                     }
                     // A crash before publication must not turn success into a second migration.
                     // Reconciled history is not a new publication on this lease.
