@@ -36,7 +36,7 @@ class BindingRecoveryTest {
         var fault = ""
         override val waiting get() = pendingOnly
         private val first = buildJsonObject { put("context_id", "ctx1"); put("context_generation", 1) }
-        private fun application(bad: String) = buildJsonObject {
+        fun application(bad: String) = buildJsonObject {
             put("request_id", "rq"); put("request_version", if (bad == "version") 2 else 1)
             put("requester", first); put("beneficiary", if (bad == "beneficiary") ctx(9) else first)
             put("effective_beneficiary", if (bad == "effective" || bad == "post" && transfers > 0) ctx(9) else ctx(active))
@@ -193,6 +193,43 @@ class BindingRecoveryTest {
             assertTrue(run.phase.fenced)
             assertEquals(skip, "intermediate" in move.params)
             assertEquals(skip, "claim_id" in move.params)
+            val r = application("")
+            val args = userDecision(r, true, true, 50000L, 10L)
+            assertEquals(move.params["previous"], args["beneficiary"])
+            assertNotEquals(r["effective_beneficiary"], args["beneficiary"])
+            assertEquals(JsonPrimitive(true), args["allow_rebind"])
+            AlbpSchema.method("approval.decide").params(args)
+            val ctx = r.obj("effective_beneficiary")
+            val ready = JsonObject(r + buildJsonObject {
+                put("state", "READY"); put("grant_id", "g"); put("project_id", "p"); put("workspace_id", "w")
+                put("decision_id", args.getValue("decision_id"))
+            })
+            val b = buildJsonObject {
+                put("owner", ctx); put("latest", ctx); put("state", "BOUND")
+                putJsonArray("pending") {}; putJsonArray("unbound_attempts") {}
+                putJsonArray("grants") { addJsonObject { put("grant_id", "g"); put("expected_grant_generation", 7) } }
+            }
+            val g = buildJsonObject {
+                put("grant_generation", 7); put("resource_type", "PROJECT"); put("resource_id", "p")
+                put("binding", ctx); put("state", "ACTIVE"); put("grant_id", "g")
+                for (key in listOf("request_id", "decision_id", "allow_rebind", "valid_until", "allowed_operations"))
+                    put(key, args.getValue(key))
+            }
+            assertEquals(7L, verifiedProject(ready, args, ctx, b, g, 20L))
+            for ((key, value) in listOf("binding" to r.obj("beneficiary"), "grant_generation" to JsonPrimitive(1),
+                "resource_type" to JsonPrimitive("WORKSPACE"), "valid_until" to JsonPrimitive(20),
+                "allowed_operations" to buildJsonArray { add("lab_write") })) {
+                assertTrue(runCatching { verifiedProject(ready, args, ctx, b, JsonObject(g + (key to value)), 20L) }.isFailure)
+            }
+            for (bad in listOf("fixed", "expired", "version", "beneficiary", "CANCELLED")) {
+                assertTrue(runCatching { userDecision(application(bad), true, true, 50000L, 10L) }.isFailure)
+            }
+            assertTrue(runCatching { userDecision(r, true, false, 50000L, 10L) }.isFailure)
+            assertTrue(runCatching { userDecision(r, true, true, 60011L, 10L) }.isFailure)
+            val rejected = userDecision(r, false, false, 0L, 10L)
+            assertEquals(0L, rejected.number("valid_until"))
+            assertTrue(rejected.getValue("allowed_operations").jsonArray.isEmpty())
+            assertEquals(JsonPrimitive(false), rejected["allow_rebind"])
             assertTrue(move.params.getValue("grants").jsonArray.isEmpty())
             assertTrue(log.count { it == "request.status" } >= 3)
             assertFalse(log.any { it in setOf("call.issue", "grant.status", "workspace_request_status") })

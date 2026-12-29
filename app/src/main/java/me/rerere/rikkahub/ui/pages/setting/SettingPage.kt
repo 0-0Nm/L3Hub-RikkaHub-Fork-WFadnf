@@ -133,6 +133,10 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
     var reviewing by remember { mutableStateOf(false) }
     val inspection = androidx.compose.ui.platform.LocalInspectionMode.current
     var recovery by remember(review, connection, reviewing) { mutableStateOf<Pair<Int, LocalReview.Consent>?>(null) }
+    var reviewIndex by remember { mutableStateOf(-1) }
+    val offer = review.workspace
+    var migrate by remember(review, reviewing) { mutableStateOf(false) }
+    var verdict by remember(review, reviewing) { mutableStateOf<Boolean?>(null) }
     val ask = recovery
     if (reviewing && ask != null) {
         val (index, consent) = ask
@@ -147,6 +151,32 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
             }) { Text("确认核对并恢复一次") } },
             dismissButton = { TextButton(onClick = { recovery = null }) { Text("取消") } },
         )
+    } else if (reviewing && offer != null && reviewIndex in review.waiting) {
+        val answer = verdict
+        AnimatedAlertDialog(
+            onDismissRequest = { LocalReview.refresh() },
+            title = { Text(when (answer) { true -> "确认批准一次？"; false -> "确认拒绝？"; null -> "本人工作区申请" }) },
+            text = {
+                Column(Modifier.heightIn(max = 380.dp).verticalScroll(rememberScrollState())) {
+                    Text(offer.summary())
+                    if (answer == null) {
+                        if (offer.canMove) {
+                            androidx.compose.material3.Checkbox(checked = migrate, onCheckedChange = { migrate = it })
+                            Text("我同意向当前归属授权，并允许后续符合条件的迁移")
+                        }
+                        TextButton(onClick = { verdict = false }) { Text("拒绝申请…") }
+                    } else Text(if (!answer) "拒绝后不发权，不回退旧实例。" else if (migrate) "允许迁移授权" else "仅限当前绑定，禁止迁移")
+                }
+            },
+            confirmButton = { TextButton(enabled = answer == false || !offer.moved || migrate, onClick = {
+                if (answer == null) verdict = true
+                else if (!inspection) {
+                    val choice = LocalReview.UserChoice.from(review, answer, answer && migrate)
+                    if (choice == null) LocalReview.refresh() else LocalReview.workspace(review, reviewIndex, choice)
+                }
+            }) { Text(if (answer == null) "批准…" else if (answer) "确认批准" else "确认拒绝") } },
+            dismissButton = { TextButton(onClick = { LocalReview.refresh() }) { Text("不提交") } },
+        )
     } else if (reviewing) {
         AnimatedAlertDialog(
             onDismissRequest = { reviewing = false },
@@ -160,6 +190,14 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
                     val displayed = review
                     displayed.lines.forEachIndexed { index, line ->
                         Text("${index + 1}. 本机 · $line")
+                        if (index in displayed.waiting) {
+                            TextButton(enabled = connection.active, onClick = {
+                                if (!inspection) {
+                                    reviewIndex = index
+                                    LocalReview.workspace(displayed, index)
+                                }
+                            }) { Text("核对本人申请 / 审批回执") }
+                        }
                         if (index in displayed.recovery) {
                             TextButton(enabled = connection.active, onClick = {
                                 if (!inspection) recovery = LocalReview.Consent.issue(displayed, index)?.let { index to it }

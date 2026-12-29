@@ -95,6 +95,15 @@ class ManualRecoveryTest {
                 assertTrue(ledger.effectiveRequest(second, "rq", ctx("one"), ctx("two", 2)))
                 assertFalse(ledger.effectiveRequest(second, "rq", ctx("two", 2), ctx("two", 2)))
                 assertNull(ledger.firstSlotFor(second))
+                val proof = ledger.approval(second, route)
+                proof.verifyRequest(request())
+                val args = userDecision(request(), true, true, System.currentTimeMillis() + 30000, System.currentTimeMillis())
+                val winner = ledger.claimApproval(proof, args)
+                assertEquals(AlbpInbox.Phase.UNKNOWN, winner.phase)
+                assertTrue(runCatching { ledger.claimApproval(proof, args) }.isFailure)
+                assertEquals(proof.copy(decision = winner, params = args), ledger.approval(second, route))
+                ledger.writableDatabase.execSQL("UPDATE recovery_log SET evidence=NULL WHERE method='context.rebind'")
+                assertTrue(runCatching { ledger.approval(second, route) }.isFailure)
             }
         } finally { app.deleteDatabase(java.io.File(app.noBackupFilesDir, "albp-$db.db").absolutePath) }
     }

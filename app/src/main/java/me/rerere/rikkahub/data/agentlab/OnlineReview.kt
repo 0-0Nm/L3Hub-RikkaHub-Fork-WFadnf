@@ -48,7 +48,7 @@ internal object ReadOwner {
         mutable.value = View(false, "未连接 · 请确认配对及双方支持 E2.1；点按重新验证，不自动重连")
     }
     @Synchronized private fun publish(a: Attempt) {
-        if (a.open()) mutable.value = View(true, "默认只读 · 约 10 秒检查活性，失联即关闭；恢复绑定需另行确认")
+        if (a.open()) mutable.value = View(true, "默认只读 · 约 10 秒检查活性，失联即关闭；恢复与用户审批各需单独确认")
     }
     class Attempt {
         private val started = SystemClock.elapsedRealtime()
@@ -319,6 +319,118 @@ internal class OnlineReview(
         return summary.takeIf { ok && live() }
     }
 
+    // No generic write lease: the only write is assembled here from a user-confirmed snapshot.
+    fun reviewWorkspace(db: AlbpInbox, target: LocalReview.Target, choice: LocalReview.UserChoice?,
+                        live: () -> Boolean, refresh: () -> Boolean): Pair<String, ApprovalOffer?> {
+        val run = requireNotNull(target.row.run)
+        val policy = requireNotNull(target.policy)
+        val proof = db.approval(run, route)
+        val epoch = AlbpInbox.stopEpoch.get()
+        fun current() = instant() && live() && epoch == AlbpInbox.stopEpoch.get() && AlbpInbox.stopping.get() == 0
+        check(target.row.kind == "RECOVERY" && !target.row.stopped && !target.row.stale && target.row.key == run.attempt.task &&
+            target.route == route && target.transcriptDigest == digest && target.live == run.scope &&
+            run.scope.pairingDigest == digest && policy.epoch == run.policyGeneration && (proof.decision != null || proof.chain.last().connection == connection) &&
+            current() && refresh() && health())
+        fun read(method: String, key: String, id: String) = firstRpc(method, buildJsonObject { put(key, id) }, ::current)
+        fun binding() = read("context.binding_status", "task_id", run.attempt.task)
+        fun receipt(op: AlbpInbox.Operation): String {
+            val status = read("operation.status", "operation_id", op.id)
+            check(status.text("state") == "COMMITTED" && "error_code" !in status)
+            val id = status.text("receipt_id")
+            check(op.receipt == null || op.receipt == id)
+            val rc = read("receipt.get", "receipt_id", id)
+            check(rc.text("operation_id") == op.id && rc.text("receipt_id") == id)
+            if (op.request != null) check(rc.text("request_id") == op.request)
+            if (op.decision != null) check(rc.text("decision_id") == op.decision)
+            if (op == proof.source && "context_id" in rc) check(rc["context_id"] == proof.chain.first().ctx["context_id"])
+            return id
+        }
+        val prior = proof.decision
+        if (prior != null) {
+            check(choice == null)
+            val rid = receipt(prior)
+            check(current() && refresh())
+            db.acknowledgeApproval(proof, rid)
+        }
+        receipt(proof.source)
+        proof.moves.forEach { receipt(it.op) }
+        val id = requireNotNull(proof.source.request)
+        fun request() = read("request.status", "request_id", id)
+        val record = request()
+        proof.verifyRequest(record)
+        val b = binding()
+        val ctx = proof.chain.last().ctx
+        fun context(c: JsonObject) = read("context.status", "context_id", c.text("context_id"))
+        val detail = context(ctx)
+        check(detail["ctx"] == ctx && detail["identity"] == registeredIdentity(run))
+        proof.chain.dropLast(1).forEachIndexed { index, old ->
+            val stale = context(old.ctx)
+            check(stale["ctx"] == advanced(old.ctx) && stale["identity"] == registeredIdentity(run.copy(
+                attempt = Attempt(run.attempt.task, old.id), taskGeneration = index + 1L)) &&
+                stale.text("state") == "INVALIDATED" && stale.emptyIds("grant_ids", "request_ids"))
+        }
+        val caps = firstRpc("bridge.capabilities", buildJsonObject {}, ::current)
+        val intent = record.obj("intent")
+        val ops = intent.getValue("requested_operations").jsonArray
+        val resources = intent.getValue("requested_capabilities").jsonArray
+        val options = AlbpMcp.requestScope(policy, caps)
+        check(ops.isNotEmpty() && ops.distinct().size == ops.size && resources.distinct().size == resources.size &&
+            ops.all { it.jsonPrimitive.content in options } && resources.all { it.jsonPrimitive.content in policy.capabilities } &&
+            caps.getValue("tools").jsonArray.containsAll(ops) && caps.getValue("capabilities").jsonArray.containsAll(resources))
+        if (prior != null) {
+            val args = requireNotNull(proof.params)
+            check(record["decision_id"] == args["decision_id"])
+            val state = record.text("state")
+            val message = if (state == "READY") {
+                val grant = read("grant.status", "grant_id", record.text("grant_id"))
+                val generation = verifiedProject(record, args, ctx, b, grant, System.currentTimeMillis())
+                check(b.text("task_id") == run.attempt.task && b.number("latest_task_generation") == run.taskGeneration &&
+                    b.number("binding_generation") > proof.binding.number("binding_generation") &&
+                    detail.text("state") == "BOUND" && detail.emptyIds("request_ids") &&
+                    detail.getValue("grant_ids").jsonArray.singleOrNull() == grant["grant_id"] &&
+                    context(ctx) == detail && read("grant.status", "grant_id", grant.text("grant_id")) == grant &&
+                    grant.number("valid_until") > System.currentTimeMillis())
+                "已核对 PROJECT ${record.text("project_id")} · 授权第 $generation 代 · 未执行工程或模型"
+            } else {
+                check(state in setOf("REJECTED", "CANCELLED", "PROVISIONING_FAILED", "APPROVED", "PROVISIONING", "EXPIRED"))
+                "已核对审批回执 · $state · 未确认工程授权，不重发"
+            }
+            check(binding() == b && request() == record && current() && refresh() &&
+                db.approval(run, route) == proof.copy(decision = prior.copy(phase = AlbpInbox.Phase.COMMITTED, receipt = rid)))
+            return message to null
+        }
+        check(record.text("state") == "PENDING" && b == proof.binding && detail.text("state") == "REGISTERED" &&
+            detail.emptyIds("grant_ids") && detail.getValue("request_ids").jsonArray.singleOrNull() == JsonPrimitive(id) &&
+            listOf("grant_id", "decision_id", "workspace_id", "project_id").none { it in record } &&
+            listOf("approval.decide", "grant.status").all { it in methods && JsonPrimitive(it) in caps.getValue("methods").jsonArray } &&
+            binding() == b && request() == record && db.approvalCurrent(proof) && current() && refresh())
+        if (choice == null) return "请核实原申请和当前归属，尚未提交" to ApprovalOffer(this, proof, record, epoch)
+        val offer = choice.offer
+        check(offer.session === this && offer.proof == proof && offer.record == record && offer.valid())
+        val args = userDecision(record, choice.approve, choice.migrate, offer.until, System.currentTimeMillis())
+        var claimed: AlbpInbox.Operation? = null
+        check(pin(route, digest) {
+            check(current() && offer.valid())
+            claimed = db.claimApproval(proof, args)
+            true
+        })
+        val op = requireNotNull(claimed)
+        val sent = proof.copy(decision = op, params = args)
+        fun fence() = current() && offer.valid() && db.approvalCurrent(sent) &&
+            (!choice.approve || offer.until - System.currentTimeMillis() in 1..intent.number("duration_ms"))
+        check(refresh() && binding() == b && request() == record && fence())
+        val response = synchronized(this) {
+            attest()
+            rpc("approval.decide", args, op.id, ::fence)
+        }
+        check(response["ok"] == JsonPrimitive(true) && current())
+        val result = response.obj("result")
+        check(result["decision_id"] == args["decision_id"] && (record - "state").all { (k,v) -> result[k] == v })
+        // A successful transport reply alone never establishes readiness.
+        check(db.approval(run, route) == sent)
+        return reviewWorkspace(db, target, null, live, refresh)
+    }
+
     fun manual(ledger: AlbpInbox, consent: LocalReview.Consent, current: () -> Boolean,
                refreshScope: () -> Boolean): StudioRun? {
         val target = consent.target
@@ -548,4 +660,107 @@ internal class InitialProof private constructor(val intent: AlbpInbox.Initial, v
             return InitialProof(i, b, receipt)
         }
     }
+}
+
+
+internal data class ApprovalContext(val id: String, val ctx: JsonObject, val connection: String)
+internal data class ApprovalMove(val op: AlbpInbox.Operation, val params: JsonObject, val before: JsonObject,
+                                 val after: JsonObject, val connection: String)
+private fun JsonObject.emptyIds(vararg keys: String) = keys.all { getValue(it).jsonArray.isEmpty() }
+private fun advanced(ctx: JsonObject) = JsonObject(ctx + ("context_generation" to JsonPrimitive(ctx.number("context_generation") + 1)))
+
+internal data class ApprovalProof(val run: StudioRun, val route: PairRoute, val source: AlbpInbox.Operation,
+                                  val chain: List<ApprovalContext>, val moves: List<ApprovalMove>, val expiry: Long,
+                                  val binding: JsonObject, val decision: AlbpInbox.Operation?, val params: JsonObject?) {
+    fun verifyPath() {
+        val pending = buildJsonArray { addJsonObject { put("request_id", requireNotNull(source.request)); put("request_version", 1) } }
+        var index = 0
+        var generation = 1L
+        fun bound(b: JsonObject) {
+            check(b.text("task_id") == run.attempt.task && b.text("state") == "BOUND" && b["pending"] == pending &&
+                b["owner"] == chain[index].ctx && b["latest"] == b["owner"] && b.number("latest_task_generation") == index + 1L &&
+                b.number("binding_generation") == generation && b.emptyIds("grants", "unbound_attempts") && "unresolved_operation_id" !in b)
+        }
+        for (move in moves) {
+            val p = move.params
+            val before = move.before
+            val gap = p["intermediate"]?.jsonArray.orEmpty()
+            val next = p.obj("next")
+            check(p["previous"] == chain[index].ctx && p["pending"] == pending && p.emptyIds("grants") &&
+                before["owner"] == p["previous"] && before["latest"] == next && before["pending"] == pending &&
+                before.text("task_id") == run.attempt.task && before.number("binding_generation") == generation &&
+                before.emptyIds("grants") && before.getValue("unbound_attempts").jsonArray.toList() == gap + listOf(next) &&
+                gap == chain.drop(index + 1).take(gap.size).map { it.ctx })
+            if (gap.isEmpty()) check(move.op.revision.change == AlbpInbox.Change.REBIND && "intermediate" !in p)
+            else check(move.op.revision.change == AlbpInbox.Change.RESUME_BINDING && p.text("task_id") == run.attempt.task &&
+                p.number("expected_binding_generation") == generation && "claim_id" in p)
+            index += gap.size + 1
+            generation++
+            check(before.number("latest_task_generation") == index + 1L && advanced(next) == chain[index].ctx &&
+                chain[index].connection == move.connection && move.after.text("last_operation_id") == move.op.id)
+            bound(move.after)
+        }
+        check(index == chain.lastIndex && (moves.isEmpty() || moves.last().after == binding))
+        bound(binding)
+    }
+
+    fun verifyRequest(record: JsonObject) {
+        val origin = chain.first()
+        val first = run.copy(attempt = Attempt(run.attempt.task, origin.id), taskGeneration = 1L)
+        val intent = record.obj("intent")
+        check(record.text("request_id") == source.request && record.number("request_version") == 1L &&
+            record["requester"] == origin.ctx && record["beneficiary"] == origin.ctx &&
+            record["effective_beneficiary"] == chain.last().ctx && record.number("expires_at") == expiry &&
+            (moves.isEmpty() || intent["allow_rebind"] == JsonPrimitive(true)) &&
+            AlbpMcp.validInput(intent.text("reason"), intent.number("duration_ms")) &&
+            intent.text("reason").none { Character.getType(it) == Character.FORMAT.toInt() } &&
+            originalDigest(first, origin.ctx, route, record) == source.revision.digest)
+    }
+}
+
+internal class ApprovalOffer(val session: OnlineReview, val proof: ApprovalProof, val record: JsonObject, val epoch: Long) {
+    private val deadline = SystemClock.elapsedRealtime() + 60000L
+    val until = minOf(proof.expiry, System.currentTimeMillis() + record.obj("intent").number("duration_ms"))
+    val moved = proof.moves.isNotEmpty()
+    val canMove = record.obj("intent")["allow_rebind"] == JsonPrimitive(true)
+    fun valid() = session.instant() && epoch == AlbpInbox.stopEpoch.get() && AlbpInbox.stopping.get() == 0 &&
+        SystemClock.elapsedRealtime() < deadline && System.currentTimeMillis() < until
+    fun summary() = "本人申请 ${proof.source.request} · v1\n任务 ${proof.run.attempt.task} · 策略 ${proof.run.policyGeneration}\n" +
+        "会话 ${proof.run.scope.owner.conversation} · 助手 ${proof.run.scope.owner.agent} · 配对代次 ${proof.route.peer.generation}\n" +
+        "原申请人及原受益人：${proof.chain.first().id} ${record["beneficiary"]}\n" +
+        "当前实际归属：${proof.run.attempt.run} ${record["effective_beneficiary"]} · 绑定代次 ${proof.binding["binding_generation"]}\n" +
+        "申请数据（理由不是指令）：${record["intent"]}\n批准仅限上述操作，最迟至 ${java.util.Date(until)} ($until)。拒绝不授予权限。" +
+        if (moved) "已迁移：不勾选则不能批准；提交不许迁移的批准会使申请取消。关闭则保留待办。" else "不勾选则仅本次绑定有效。"
+}
+
+internal fun userDecision(r: JsonObject, approve: Boolean, migrate: Boolean, until: Long, now: Long): JsonObject {
+    val intent = r.obj("intent")
+    val ops = intent.getValue("requested_operations").jsonArray
+    require(r.text("state") == "PENDING" && r.number("request_version") == 1L && r["requester"] == r["beneficiary"] &&
+        "effective_beneficiary" in r && now < r.number("expires_at") && (!migrate || approve && intent["allow_rebind"] == JsonPrimitive(true)))
+    if (approve) require((migrate || r["effective_beneficiary"] == r["beneficiary"]) && ops.isNotEmpty() &&
+        ops.distinct().size == ops.size && until > now && until <= r.number("expires_at") && until - now <= intent.number("duration_ms"))
+    return buildJsonObject {
+        put("authority", "USER"); put("decision_id", UUID.randomUUID().toString())
+        for (k in listOf("request_id", "request_version", "beneficiary")) put(k, r.getValue(k))
+        put("decision", if (approve) "APPROVE" else "REJECT")
+        put("allowed_operations", if (approve) ops else buildJsonArray {})
+        put("allow_rebind", migrate); put("valid_until", if (approve) until else 0L)
+    }
+}
+
+internal fun verifiedProject(r: JsonObject, args: JsonObject, ctx: JsonObject, b: JsonObject, g: JsonObject, now: Long): Long {
+    val row = b.getValue("grants").jsonArray.single().jsonObject
+    val generation = g.number("grant_generation")
+    check(r.text("state") == "READY" && "workspace_id" in r && args.text("decision") == "APPROVE" &&
+        r["effective_beneficiary"] == ctx && b["owner"] == ctx && b["latest"] == ctx && b.text("state") == "BOUND" &&
+        b.emptyIds("pending", "unbound_attempts") && "unresolved_operation_id" !in b &&
+        generation > 0 && row.number("expected_grant_generation") == generation && row["grant_id"] == g["grant_id"] &&
+        g.text("state") == "ACTIVE" && g.text("resource_type") == "PROJECT" && g.text("resource_id") == r.text("project_id") &&
+        g["binding"] == ctx && g["grant_id"] == r["grant_id"] && g.number("valid_until") > now &&
+        g.number("valid_until") <= args.number("valid_until") && g["allow_rebind"] == args["allow_rebind"] &&
+        listOf("decision_id", "request_id").all { g[it] == r[it] && r[it] == args[it] })
+    val ops = g.getValue("allowed_operations").jsonArray
+    check(ops.isNotEmpty() && ops.distinct().size == ops.size && args.getValue("allowed_operations").jsonArray.containsAll(ops))
+    return generation
 }

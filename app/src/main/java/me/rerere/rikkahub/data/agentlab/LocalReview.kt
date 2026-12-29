@@ -18,15 +18,29 @@ import me.rerere.rikkahub.data.repository.ConversationRepository
 // No ChatService resolution: its initializer can resume model work.
 internal object LocalReview {
     // Reference identity makes an old click unusable even if two labels are identical.
-    class View(val summary: String, val lines: List<String> = emptyList(), val result: String? = null, val details: String? = null, val recovery: Set<Int> = emptySet())
+    class View(val summary: String, val lines: List<String> = emptyList(), val result: String? = null, val details: String? = null, val recovery: Set<Int> = emptySet(),
+               val workspace: ApprovalOffer? = null, val waiting: Set<Int> = emptySet())
     private data class Snapshot(val summary: String, val lines: List<String> = emptyList(),
                                 val targets: List<Target> = emptyList())
     data class Target(val row: AlbpInbox.Evidence, val live: StudioScope?, val route: PairRoute?,
-                      val transcriptDigest: String? = live?.pairingDigest)
+                      val transcriptDigest: String? = live?.pairingDigest, val policy: AlbpMcp.Local? = null)
     private val current = MutableStateFlow(View("等待主界面就绪"))
     val state = current.asStateFlow()
     private var launchScan: ((Target?, Int, Choice?) -> Job)? = null
-    private class Choice(val consent: Consent)
+    private class Choice(val consent: Consent? = null, val approval: UserChoice? = null)
+    class UserChoice private constructor(val offer: ApprovalOffer, val approve: Boolean, val migrate: Boolean) {
+        companion object {
+            fun from(view: View, approve: Boolean, migrate: Boolean): UserChoice? {
+                val offer = view.workspace ?: return null
+                if (view !== current.value || !offer.valid() || offer.session !== ReadOwner.current()) return null
+                return UserChoice(offer, approve, migrate)
+            }
+        }
+    }
+    @Synchronized fun workspace(view: View, index: Int, answer: UserChoice? = null) {
+        if (view !== current.value || index !in view.waiting || answer != null && answer.offer !== view.workspace) return
+        submit(targets[index], index, Choice(approval = answer))
+    }
     class Consent private constructor(val target: Target, private val session: OnlineReview, val epoch: Long,
                                       private val deadline: Long) {
         private val spent = java.util.concurrent.atomic.AtomicBoolean()
@@ -55,7 +69,7 @@ internal object LocalReview {
     private var targets = emptyList<Target>()
     private var job: Job? = null
 
-    @Synchronized private fun show(snapshot: Snapshot, result: String? = null, offer: Offer? = null, index: Int = -1) {
+    @Synchronized private fun show(snapshot: Snapshot, result: String? = null, offer: Offer? = null, index: Int = -1, workspace: ApprovalOffer? = null) {
         pendingOffer = offer?.takeIf { it.live() }
         offerIndex = index
         targets = snapshot.targets
@@ -64,6 +78,10 @@ internal object LocalReview {
                 val t = targets[i]
                 t.row.kind == "RECOVERY" && t.row.state != "BLOCKED" && !t.row.stale && !t.row.stopped &&
                     t.live != null && t.live == t.row.run?.scope && t.route != null
+            }.toSet(), workspace, targets.indices.filter { i ->
+                val t = targets[i]
+                t.row.kind == "RECOVERY" && t.row.run?.phase == LocalPhase.WAITING_WORKSPACE &&
+                    !t.row.stale && !t.row.stopped && t.live != null && t.live == t.row.run?.scope && t.policy != null
             }.toSet())
     }
 
@@ -80,8 +98,19 @@ internal object LocalReview {
                         val snapshot = read()
                         if (selected == null) show(snapshot)
                         else if (snapshot.targets.getOrNull(index) != selected) show(snapshot, "记录有变，未发送，请重新选择")
-                        else if (choice != null) {
-                            val consent = choice.consent
+                        else if (choice != null && choice.consent == null) {
+                            val worker = currentCoroutineContext()[Job]
+                            val settings = store.settingsFlow.value
+                            fun live() = worker?.isActive == true && onlineLease() === owner && store.settingsFlow.value == settings
+                            fun refreshTarget() = live() && runBlocking { read().targets.count { it == selected } == 1 } && live()
+                            val (message, offer) = requireNotNull(owner).reviewWorkspace(AlbpInbox.shared(app), selected,
+                                choice.approval, ::live, ::refreshTarget)
+                            val after = read()
+                            if (live() && after.targets.count { it == selected } == 1 &&
+                                (offer == null || after.targets.getOrNull(index) == selected)) show(after, message, workspace = offer)
+                            else show(after, UNKNOWN)
+                        } else if (choice != null) {
+                            val consent = requireNotNull(choice.consent)
                             val run = checkNotNull(selected.row.run)
                             val policy = store.settingsFlow.value
                             val worker = currentCoroutineContext()[Job]
@@ -210,7 +239,10 @@ internal object LocalReview {
                         }.sorted().joinToString()
                     }
                 } catch (_: IllegalArgumentException) { null }
-                Target(row, live, route, digest)
+                val policy = if (live == null) null else row.run?.let {
+                    AlbpMcp.Local.from(chain, it.policyGeneration, null, null, setOf("source.read", "source.create", "source.edit"))
+                }
+                Target(row, live, route, digest, policy)
             }
             val lines = items.map { describe(it.row, it.live, route, now) }
             check(store.settingsFlow.value == settings && ledger.review(includeRecovery = true) == batch)

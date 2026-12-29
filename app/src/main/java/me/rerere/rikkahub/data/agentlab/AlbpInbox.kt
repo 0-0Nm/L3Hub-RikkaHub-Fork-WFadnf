@@ -168,6 +168,8 @@ internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpe
             unpublished INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(task,connection))""")
         db.execSQL("""CREATE TABLE IF NOT EXISTS workspace_owner(operation TEXT PRIMARY KEY REFERENCES operations(operation),
             effective_run TEXT NOT NULL REFERENCES native_runs(run), expiry INTEGER NOT NULL)""")
+        db.execSQL("""CREATE TABLE IF NOT EXISTS user_decisions(operation TEXT PRIMARY KEY REFERENCES operations(operation),
+            params TEXT NOT NULL)""")
         db.execSQL("UPDATE native_tasks SET phase='CHECKING' WHERE phase='RECOVERING'")
         db.execSQL("UPDATE recovery SET token=NULL")
         db.execSQL("UPDATE operations SET phase='UNKNOWN' WHERE phase='PREPARED'")
@@ -607,6 +609,91 @@ internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpe
             AND o.receipt IS NOT NULL AND (h.operation='' OR h.operation=o.operation)""",
             task, route.peer.instance, route.peer.generation, route.studio, route.pairing, System.currentTimeMillis())
             .use { if (it.moveToFirst()) it.getString(0) else null }
+    }
+
+    // Rebuild provenance under the same SQLite fence as the one-shot claim.
+    private fun SQLiteDatabase.approvalProof(run: StudioRun, route: PairRoute): ApprovalProof {
+        val task = run.attempt.task
+        check(run.phase == LocalPhase.WAITING_WORKSPACE && run.scope.principalType == "WORKER" &&
+            activeIdentity(run) && bound(run.scope.owner.conversation) == run && route.peer == run.scope.owner.peer)
+        val history = inventory(run)
+        val source = history.single { it.revision.change == Change.REQUEST }
+        check(source.phase == Phase.COMMITTED && source.receipt != null && source.request != null)
+        val decisions = history.filter { it.revision.change == Change.DECIDE }
+        check(decisions.size <= 1)
+        val decision = decisions.singleOrNull()
+        val params = decision?.let { op ->
+            check(op.request == source.request && op.phase in setOf(Phase.UNKNOWN, Phase.COMMITTED))
+            rows("SELECT params FROM user_decisions JOIN operations USING(operation) WHERE operation=? AND run=?",
+                op.id, run.attempt.run).use {
+                check(it.moveToFirst())
+                val raw = it.getString(0)
+                check(PairProof.digest(raw) == op.revision.digest)
+                AlbpJson.read(raw.toByteArray()).also { value -> check(value.text("decision_id") == op.decision) }
+            }
+        }
+        val chain = rows("""SELECT run,task_gen,policy_gen,ctx,connection FROM runs JOIN native_runs USING(run)
+            JOIN context_proofs USING(run) WHERE task=? ORDER BY task_gen""", task).use { c ->
+            buildList {
+                while (c.moveToNext()) {
+                    check(c.getLong(1) == size + 1L && c.getLong(2) == run.policyGeneration && !c.getString(4).isNullOrBlank())
+                    add(ApprovalContext(c.getString(0), AlbpJson.read(c.getString(3).toByteArray()), c.getString(4)))
+                }
+            }
+        }
+        check(chain.size.toLong() == run.taskGeneration && chain.last().id == run.attempt.run &&
+            chain.map { it.ctx.text("context_id") }.distinct().size == chain.size)
+        val moves = history.filter { it.revision.change in setOf(Change.REBIND, Change.RESUME_BINDING) && it.phase == Phase.COMMITTED }.map { op ->
+            rows("""SELECT l.params,l.baseline,l.result,l.evidence,l.connection,o.run FROM recovery_log l
+                JOIN recovery_edges e ON e.task=l.task AND e.connection=l.connection AND e.token=l.token
+                JOIN operations o ON o.operation=l.op AND o.method=l.method
+                WHERE l.task=? AND l.op=? AND e.unpublished=0""", task, op.id).use { c ->
+                check(c.moveToFirst() && PairProof.digest(c.getString(0)) == op.revision.digest)
+                fun json(i: Int) = AlbpJson.read(c.getString(i).toByteArray())
+                check(json(3).text("operation_id") == op.id && json(3).text("receipt_id") == op.receipt)
+                check(chain.single { it.id == c.getString(5) }.ctx["context_id"] == json(0).obj("next")["context_id"])
+                ApprovalMove(op, json(0), json(1), json(2), c.getString(4))
+            }
+        }
+        return rows("""SELECT w.expiry,r.authority FROM operations o JOIN workspace_owner w USING(operation)
+            JOIN runs t ON t.run=o.run JOIN recovery r USING(task) WHERE o.operation=? AND o.run=? AND w.effective_run=?
+            AND r.prior IS NULL AND r.token IS NULL AND NOT EXISTS
+            (SELECT 1 FROM recovery_edges e WHERE e.task=t.task AND e.unpublished!=0)""",
+            source.id, chain.first().id, run.attempt.run).use {
+            check(it.moveToFirst())
+            ApprovalProof(run, route, source, chain, moves, it.getLong(0), AlbpJson.read(it.getString(1).toByteArray()),
+                decision, params).also { proof -> proof.verifyPath() }
+        }
+    }
+
+    fun approval(run: StudioRun, route: PairRoute) = committed { approvalProof(run, route) }
+
+    private fun SQLiteDatabase.clearFor(proof: ApprovalProof): Boolean {
+        val task = proof.run.attempt.task
+        return stopping.get() == 0 && proof.expiry > System.currentTimeMillis() &&
+            !pending(task, selfHint(task, proof.route), proof.decision?.id)
+    }
+
+    fun claimApproval(proof: ApprovalProof, args: JsonObject): Operation = committed {
+        check(proof.decision == null && approvalProof(proof.run, proof.route) == proof && clearFor(proof))
+        val id = UUID.randomUUID().toString()
+        val rev = Revision(UUID.randomUUID(), Change.DECIDE, PairProof.digest(args.toString()), proof.source.request)
+        val decision = args.text("decision_id")
+        check(args.text("request_id") == proof.source.request)
+        execSQL("INSERT INTO operations VALUES(?,?,?,'approval.decide',?,?,?,'UNKNOWN',NULL)", arrayOf(
+            id, proof.run.attempt.run, rev.ref.toString(), rev.digest, rev.forRequest, decision))
+        execSQL("INSERT INTO user_decisions VALUES(?,?)", arrayOf(id, args.toString()))
+        Operation(id, rev, rev.forRequest, decision, Phase.UNKNOWN, null)
+    }
+
+    fun approvalCurrent(proof: ApprovalProof) = committed {
+        approvalProof(proof.run, proof.route) == proof && clearFor(proof)
+    }
+
+    fun acknowledgeApproval(proof: ApprovalProof, receipt: String) = committed {
+        val op = requireNotNull(proof.decision)
+        check(approvalProof(proof.run, proof.route) == proof && (op.receipt == null || op.receipt == receipt))
+        execSQL("UPDATE operations SET phase='COMMITTED',receipt=? WHERE operation=? AND phase='UNKNOWN'", arrayOf(receipt, op.id))
     }
 
     fun effectiveRequest(run: StudioRun, id: String, original: JsonObject, effective: JsonObject) = committed {
