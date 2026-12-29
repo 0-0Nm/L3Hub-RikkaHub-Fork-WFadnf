@@ -203,6 +203,42 @@ class AlbpMcpTest {
             assertEquals(2, fake.messages.size)
         }
         assertEquals(AlbpMcp.Status.ACCEPTED, call(Fake(), files).status)
+        // Exercise the actual one-turn projection against both fake model and ticketed transport.
+        fun round(arg: String, tool: String = "lab_list", revoke: Boolean = false, late: Boolean = false): String {
+            val transport = Fake()
+            var sends = 0
+            return try {
+                DirectoryTurn.run("fake", { check(transport.online) }, {
+                    val reply = call(transport, files)
+                    check(reply.status == AlbpMcp.Status.ACCEPTED && reply.result?.get("files") == JsonArray(emptyList()))
+                    if (revoke) transport.online = false
+                    listOf("src/a.kt")
+                }) { request, guard ->
+                    if (late && sends == 1) transport.online = false
+                    guard()
+                    assertFalse(request.toString().contains("grant_id"))
+                    if (sends++ == 0) {
+                        assertEquals("lab_list", request.getValue("tools").jsonArray.single().jsonObject.obj("function").text("name"))
+                        assertFalse(request.toString().contains("src/a.kt"))
+                        json("""{"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":[{"type":"function","function":{"name":"$tool","arguments":${JsonPrimitive(arg)}}}]}}]}""")
+                    } else {
+                        assertFalse("tools" in request)
+                        assertTrue(request.toString().contains("src/a.kt"))
+                        json("""{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"done"}}]}""")
+                    }
+                }
+            } finally {
+                assertEquals(if (arg == "{}" && tool == "lab_list") 1 else 0,
+                    transport.messages.count { it.text("method") == "tools/call" })
+                assertEquals(if (transport.online && arg == "{}" && tool == "lab_list") 2 else 1, sends)
+                assertNull(transport.taken)
+            }
+        }
+        assertEquals("done", round("{}"))
+        for (bad in listOf("lab_write", "lab_read", "workspace_request")) assertThrows(IllegalStateException::class.java) { round("{}", bad) }
+        assertThrows(IllegalStateException::class.java) { round("""{"grant_id":"g"}""") }
+        assertThrows(IllegalStateException::class.java) { round("{}", revoke = true) }
+        assertThrows(IllegalStateException::class.java) { round("{}", late = true) }
         val read = AlbpMcp.Action.Read("p", "g", 2, "src/a.kt", 4, 2, 1)
         var body = ""
         val page = call(Fake(), read) { body = it }

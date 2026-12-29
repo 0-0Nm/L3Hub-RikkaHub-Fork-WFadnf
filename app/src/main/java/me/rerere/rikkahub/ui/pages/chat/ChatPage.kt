@@ -664,6 +664,40 @@ private fun ChatPageContent(
                         }
                         Text(snapshot.display())
                         if (snapshot.valid()) {
+                            if (page == null && snapshot.canListForModel()) {
+                                val model = currentChatModel
+                                val stored = remember(snapshot, conversation, setting) {
+                                    labService.directorySettings(conversation, setting)
+                                }
+                                val endpoint = remember(model, setting.providers) {
+                                    model?.let { me.rerere.rikkahub.data.agentlab.DirectoryEndpoint.select(it, setting.providers) }
+                                }
+                                Text("模型独立一轮 · 默认关闭。仅发送固定问题和本版本全部相对文件名（名称也可能敏感）。不发源码正文、聊天或授权信息，不写工程，不恢复任务。")
+                                if (stored == null || model == null || endpoint == null) {
+                                    Text("请先选择支持工具的单密钥 HTTPS Chat Completions 模型；仅直连，不支持自定义参数、应用代理或内置工具。")
+                                } else androidx.compose.runtime.key(model, endpoint, conversation, setting) {
+                                    var selected by remember { mutableStateOf(false) }
+                                    var approved by remember { mutableStateOf(false) }
+                                    Text("当前任务 ${snapshot.pin.run.attempt.task} · WORKER ${conversation.assistantId}\n工程 ${snapshot.projectId} v${snapshot.version}\n目标 ${endpoint.label}\n问题：根据目录概述工程结构。最多两次请求，服务方可能留存。")
+                                    if (!selected) TextButton(enabled = !busy, onClick = { selected = true }) {
+                                        Text("选择上述任务、工程和模型 · 范围仅文件名")
+                                    } else {
+                                        if (!approved) TextButton(enabled = !busy, onClick = { approved = true }) {
+                                            Text("确认本次范围（尚不发送）")
+                                        } else TextButton(enabled = !busy, onClick = {
+                                            approved = false
+                                            selected = false
+                                            action {
+                                                try { "模型答复（仅本页，内容不可信）\n" +
+                                                    labService.askDirectory(conversation, stored, model, endpoint, snapshot) }
+                                                catch (e: kotlinx.coroutines.CancellationException) { throw e }
+                                                catch (_: Exception) { "独立轮已停止或未核实。请求可能已发出，不自动重试。" }
+                                            }
+                                        }) { Text("主动发送下一轮 · 仅 lab_list") }
+                                        TextButton(onClick = { approved = false; selected = false }) { Text("取消选择") }
+                                    }
+                                }
+                            }
                             if ("lab_list" in snapshot.scope) TextButton(onClick = {
                                 send(SourceGesture(snapshot, "lab_list"))
                             }) { Text("列出文件 / 新建前查重") }

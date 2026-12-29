@@ -2,6 +2,10 @@ package me.rerere.rikkahub.service
 
 import me.rerere.rikkahub.data.chat.QuestionDrafts
 import android.app.Application
+import me.rerere.rikkahub.data.agentlab.DirectoryTurn
+import me.rerere.rikkahub.data.agentlab.DirectoryEndpoint
+import me.rerere.rikkahub.data.agentlab.CatalogSnapshot
+import me.rerere.rikkahub.data.agentlab.SourceGesture
 import me.rerere.rikkahub.data.agentlab.AlbpMcp
 import me.rerere.rikkahub.data.agentlab.WorkspaceInput
 import me.rerere.rikkahub.data.agentlab.WorkspaceOffer
@@ -3529,7 +3533,7 @@ class ChatService(
     }
 
     internal suspend fun refreshLabDirectory(id: Uuid, reader: me.rerere.rikkahub.data.agentlab.OnlineReview,
-        gesture: me.rerere.rikkahub.data.agentlab.SourceGesture? = null) = withContext(Dispatchers.IO) {
+        gesture: SourceGesture? = null, additionalFence: () -> Boolean = { true }) = withContext(Dispatchers.IO) {
         val job = currentCoroutineContext()[Job]
         val epoch = stopEpoch.get()
         val settings = settingsStore.awaitLoaded()
@@ -3538,7 +3542,7 @@ class ChatService(
         check(run.phase == LocalPhase.WAITING_WORKSPACE)
         fun live() = job != null && !job.isCancelled && stopEpoch.get() == epoch && stoppingTasks.get() == 0 &&
             sessionManager.get(id)?.hasGenerationWork != true && settingsStore.settingsFlow.value == settings &&
-            ReadOwner.current() === reader
+            ReadOwner.current() === reader && additionalFence()
         fun refresh() = live() && kotlinx.coroutines.runBlocking { workspaceInput(id) == input } && live()
         val row = AlbpInbox.Evidence(run, false, false, "RECOVERY", run.phase.name, null, null, null,
             run.attempt.task, null, null)
@@ -3547,6 +3551,55 @@ class ChatService(
         val result = reader.reviewWorkspace(taskLedger, target, null, ::live, ::refresh, catalogOnly = true, source = gesture) { snapshot = it }
         check(refresh())
         result.first to snapshot
+    }
+
+    // The UI projects assistantId to the chat owner. Pin the underlying store, not that copy.
+    internal fun directorySettings(chat: Conversation, projected: Settings): Settings? =
+        settingsStore.settingsFlow.value.takeIf {
+            it.copy(assistantId = chat.assistantId) == projected && it.providerProxies.isEmpty() && it.proxyUrl.isBlank()
+        }
+
+    // Dedicated foreground turn. Never release WAITING_WORKSPACE or resume the agent loop.
+    internal suspend fun askDirectory(chat: Conversation, settings: Settings, model: Model,
+        endpoint: DirectoryEndpoint, chosen: CatalogSnapshot): String = withContext(Dispatchers.IO) {
+        val id = chat.id
+        val session = requireNotNull(sessionManager.get(id))
+        val job = requireNotNull(currentCoroutineContext()[Job])
+        val epoch = stopEpoch.get()
+        val started = android.os.SystemClock.elapsedRealtime()
+        fun live(): Boolean {
+            val now = session.state.value
+            return job.isActive && epoch == stopEpoch.get() && stoppingTasks.get() == 0 &&
+                android.os.SystemClock.elapsedRealtime() - started in 0L until 120000L &&
+                sessionManager.get(id) === session && session.state.value === chat && now.sameExecutionContext(chat) &&
+                !session.hasGenerationWork && settingsStore.settingsFlow.value === settings &&
+                chat.parentConversationId != null && !chat.subAgentTask.isNullOrBlank() &&
+                settings.getChatModelOf(now) == model && endpoint.matches(model, settings.providers) &&
+                ReadOwner.current() === chosen.session
+        }
+        check(live() && chosen.page == null && chosen.canListForModel() &&
+            chosen.pin.run.scope.owner.conversation.toString() == id.toString())
+        var latest = chosen
+        fun refresh(list: Boolean): CatalogSnapshot {
+            check(live())
+            val gesture = if (list) SourceGesture(latest, "lab_list") else null
+            val next = requireNotNull(kotlinx.coroutines.runBlocking {
+                refreshLabDirectory(id, chosen.session, gesture, ::live).second
+            })
+            check(next.pin == chosen.pin && next.session === chosen.session && next.canListForModel() && live())
+            latest = next
+            return next
+        }
+        DirectoryTurn.run(model.modelId, checkpoint = { refresh(false) }, files = {
+            val page = requireNotNull(refresh(true).page)
+            check(page.recheck() && live())
+            requireNotNull(page.files)
+        }, send = { request, beforeWrite ->
+            endpoint.post(request) {
+                beforeWrite()
+                check(latest.canListForModel() && live())
+            }
+        }).also { check(latest.canListForModel() && live()) }
     }
 
     internal class Invitation(val offer: WorkspaceOffer, val epoch: Long, val start: Long,

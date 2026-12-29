@@ -419,7 +419,8 @@ internal class OnlineReview(
                     binding() == b && request() == record && context(ctx) == detail && projectStatus() == project &&
                     read("grant.status", "grant_id", grant.text("grant_id")) == grant && active()
                 val version = project.number("revision")
-                val pin = SourcePin(run, policy, ctx, grant, project, b)
+                val pin = SourcePin(run, policy, ctx, grant, project, b,
+                    JsonPrimitive("source.read") in resources && JsonPrimitive("lab_list") in ops)
                 if (source != null) check(source.snapshot.pin == pin && source.tool in source.snapshot.scope)
                 fun settle(op: AlbpInbox.Operation): JsonObject {
                     val status = read("operation.status", "operation_id", op.id)
@@ -917,7 +918,8 @@ internal fun verifiedProject(r: JsonObject, args: JsonObject, ctx: JsonObject, b
 internal class RestrictedPage(val body: String, val filename: String, val offset: Long, val next: Long?,
                               val files: List<String>?, val recheck: () -> Boolean)
 internal data class SourcePin(val run: StudioRun, val policy: AlbpMcp.Local, val ctx: JsonObject,
-                              val grant: JsonObject, val project: JsonObject, val binding: JsonObject)
+                              val grant: JsonObject, val project: JsonObject, val binding: JsonObject,
+                              val requestedList: Boolean = false)
 internal class SourceGesture(val snapshot: CatalogSnapshot, val tool: String, val filename: String = "",
                              val offset: Long = 0, val draft: String? = null, val preview: EditPreview? = null) {
     fun action(project: String, grant: String, generation: Long, version: Long): AlbpMcp.Action = when (tool) {
@@ -944,6 +946,9 @@ internal class SourceGesture(val snapshot: CatalogSnapshot, val tool: String, va
 internal class CatalogSnapshot(val session: OnlineReview, private val stamp: Long, private val epoch: Long,
                                private val until: Long, private val text: String, val pin: SourcePin,
                                val scope: Set<String>, val page: RestrictedPage? = null) {
+    fun canListForModel() = valid() && pin.requestedList && pin.run.scope.principalType == "WORKER" &&
+        pin.run.phase == LocalPhase.WAITING_WORKSPACE && pin.project.text("state") == "ACTIVE" &&
+        "pause_fence" !in pin.project && "lab_list" in scope && pin.policy.allows("lab_list")
     val projectId = pin.project.text("project_id")
     val version = pin.project.number("revision")
     fun consumeStamp(): Long {
