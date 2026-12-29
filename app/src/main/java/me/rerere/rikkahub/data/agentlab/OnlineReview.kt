@@ -346,11 +346,12 @@ internal class OnlineReview(
             return id
         }
         val prior = proof.decision
-        if (prior != null) {
+        val rid = prior?.let {
             check(choice == null)
-            val rid = receipt(prior)
+            val verified = receipt(it)
             check(current() && refresh())
-            db.acknowledgeApproval(proof, rid)
+            db.acknowledgeApproval(proof, verified)
+            verified
         }
         receipt(proof.source)
         proof.moves.forEach { receipt(it.op) }
