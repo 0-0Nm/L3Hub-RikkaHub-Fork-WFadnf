@@ -49,6 +49,7 @@ class AlbpMcpTest {
         var path = "/albp/v1/mcp"
         var clock = 0L
         var fault = ""
+        var manualReply = "{}"
         var taken: AlbpInbox.Operation? = null
         val bindings = mutableListOf<JsonObject>()
         val bodies = mutableListOf<ByteArray>()
@@ -124,6 +125,7 @@ class AlbpMcpTest {
                             if (fault == "lost") error("lost")
                             val args = msg.obj("params").obj("arguments")
                             val data = when (binding.text("tool")) {
+                                "lab_search", "lab_diff", "lab_checkpoint" -> manualReply
                                 "lab_read" -> """{"version":1,"text":"🌱甲","nextOffset":${args.number("offset") + 2}}"""
                                 "workspace_request_status" -> """{"request_id":"a","request_version":1,"intent":{"workspace_type":"TEXT","reason":"x","duration_ms":1,"allow_rebind":false,"requested_operations":["lab_read"],"requested_capabilities":["source.read"]},"requester":$ctx,"beneficiary":$ctx,"expires_at":1,"state":"PENDING"}"""
                                 "lab_write", "lab_edit" -> """{"operation_id":"op","receipt_id":"rc","committed_at":1}"""
@@ -163,9 +165,9 @@ class AlbpMcpTest {
             val waiting = run.copy(phase = LocalPhase.WAITING_WORKSPACE)
             val grant = json("""{"grant_id":"g","grant_generation":2,"request_id":"a","resource_type":"PROJECT","resource_id":"p","allowed_operations":${f.allowed},"state":"ACTIVE","valid_until":9007199254740991,"binding":$ctx}""")
             return AlbpMcp.sourceCall(waiting, route, ctx, f.local, grant,
-                json("""{"project_id":"p","revision":1,"state":"ACTIVE"}"""), action, f,
+                json("""{"project_id":"p","revision":1,"revision_id":"rev","state":"ACTIVE"}"""), action, f,
                 { f.online && f.state == "ACTIVE" }, { method, params, _ -> when (method) {
-                    "bridge.capabilities" -> json("""{"methods":["call.issue","context.status","grant.status"],"tools":${JsonArray(f.advertised.map { JsonPrimitive(it) })},"capabilities":["source.read","source.create","source.edit"],"mcp_port":51823,"mcp_path":"/albp/v1/mcp"}""")
+                    "bridge.capabilities" -> json("""{"methods":["call.issue","context.status","grant.status","snapshot.status","operation.status","receipt.get"],"tools":${JsonArray(f.advertised.map { JsonPrimitive(it) })},"capabilities":["source.read","source.create","source.edit","source.search","project.snapshot"],"mcp_port":51823,"mcp_path":"/albp/v1/mcp"}""")
                     "context.status" -> json("""{"ctx":$ctx,"identity":${registeredIdentity(waiting)},"state":"BOUND","request_ids":[],"grant_ids":["g"]}""")
                     "grant.status" -> grant
                     "call.issue" -> {
@@ -176,6 +178,46 @@ class AlbpMcpTest {
                 } }, f.post, preview, receive)
         }
         val file = "src/a.kt"
+        fun manualFake(data: String) = Fake().apply {
+            manualReply = data
+            tools = tools + AlbpMcp.manual
+            advertised = tools
+            local = local.copy(capabilities = local.capabilities + setOf("source.search", "project.snapshot"))
+            allowed = JsonArray(AlbpMcp.manual.map { JsonPrimitive(it) }).toString()
+        }
+        val searchAction = AlbpMcp.Action.Search("p", "g", 2, "甲", 1)
+        val hitsJson = """{"version":1,"hits":[{"filename":"src/a.kt","line":3}]}"""
+        val searchFake = manualFake(hitsJson)
+        var visible = ""
+        val found = call(searchFake, searchAction) { visible = it }
+        assertEquals(AlbpMcp.Status.ACCEPTED, found.status)
+        assertTrue(visible.contains("src/a.kt : 3") && "hits" !in requireNotNull(found.result))
+        assertFalse("business_operation_id" in searchFake.bindings.last())
+        assertEquals(AlbpMcp.Status.ACCEPTED, call(manualFake("""{"version":1,"hits":[]}"""), searchAction) { visible = it }.status)
+        assertEquals("无匹配", visible)
+        for (bad in listOf(manualFake(hitsJson.replace(":1,", ":2,")), manualFake(hitsJson.replace(":3", ":0")),
+            manualFake(hitsJson).apply { tools = tools - "lab_search" }, manualFake(hitsJson).apply { allowed = "[]" })) {
+            assertNotEquals(AlbpMcp.Status.ACCEPTED, call(bad, searchAction).status)
+        }
+        val diffAction = AlbpMcp.Action.Read("p", "g", 2, file, 5, 2, 1, diff = true)
+        val diffJson = """{"version":1,"text":"🌱甲","nextOffset":7}"""
+        val diffFake = manualFake(diffJson)
+        assertEquals(AlbpMcp.Status.ACCEPTED, call(diffFake, diffAction) { visible = it }.status)
+        assertEquals("🌱甲", visible)
+        assertEquals("lab_diff", diffFake.bindings.last().text("tool"))
+        assertFalse("business_operation_id" in diffFake.bindings.last())
+        assertNotEquals(AlbpMcp.Status.ACCEPTED, call(manualFake(diffJson.replace(":7", ":8")), diffAction).status)
+        val checkpoint = AlbpMcp.Action.Checkpoint(UUID.randomUUID(), "p", "g", 2, 1, "rev")
+        val snapJson = """{"snapshot_id":"s","project_id":"p","revision_id":"rev","revision":1,"created_at":2}"""
+        for (lostReply in listOf(true, false)) {
+            val snapFake = manualFake(snapJson).apply { if (lostReply) fault = "lost" }
+            assertEquals(if (lostReply) AlbpMcp.Status.UNKNOWN else AlbpMcp.Status.ACCEPTED, call(snapFake, checkpoint).status)
+            assertEquals(AlbpInbox.Change.CHECKPOINT, snapFake.taken?.revision?.change)
+            assertEquals("op", snapFake.bindings.last().text("business_operation_id"))
+            assertEquals(AlbpMcp.checkpointArgs(1), snapFake.messages.last().obj("params").obj("arguments"))
+            assertEquals(AlbpMcp.Status.DENIED, call(snapFake, checkpoint).status)
+        }
+        assertNotEquals(AlbpMcp.Status.ACCEPTED, call(manualFake(snapJson.replace("rev\"", "wrong\"")), checkpoint).status)
         fun whole(text: String, next: Long? = null) = RestrictedPage(text, file, 0, next, null) { true }
         val edit = requireNotNull(EditPreview.prepare(whole("🌱甲乙"), 1, "甲", "丙"))
         val change = AlbpMcp.Action.Edit(UUID.randomUUID(), "p", "g", 2, file, 1, "甲", "丙")

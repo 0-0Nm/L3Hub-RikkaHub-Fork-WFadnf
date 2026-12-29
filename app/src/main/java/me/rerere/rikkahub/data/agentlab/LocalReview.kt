@@ -241,7 +241,7 @@ internal object LocalReview {
                     }
                 } catch (_: IllegalArgumentException) { null }
                 val policy = if (live == null) null else row.run?.let {
-                    AlbpMcp.Local.from(chain, it.policyGeneration, null, null, setOf("source.read", "source.create", "source.edit"))
+                    AlbpMcp.Local.from(chain, it.policyGeneration, null, null, setOf("source.read", "source.create", "source.edit", "source.search", "project.snapshot"))
                 }
                 Target(row, live, route, digest, policy)
             }

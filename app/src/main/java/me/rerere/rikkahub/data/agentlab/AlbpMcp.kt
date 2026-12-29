@@ -26,7 +26,7 @@ internal class AlbpMcp private constructor(
                      val capabilities: Set<String>, val readOnly: Boolean, val limit: Set<String>?) {
         fun snapshot() = copy(capabilities = capabilities.toSet(), limit = limit?.toSet())
         fun allows(name: String) = (limit == null || name in limit) &&
-            (!readOnly || name !in setOf("workspace_request", "lab_write", "lab_edit"))
+            (!readOnly || name !in setOf("workspace_request", "lab_write", "lab_edit", "lab_checkpoint"))
 
         companion object {
             // Caller supplies the same persisted chain used to verify StudioScope.
@@ -87,7 +87,7 @@ internal class AlbpMcp private constructor(
                 check(live() && params["grant_id"] == authority["grant_id"])
                 if (method == "call.issue") check(params["ctx"] == base.context &&
                     params["grant_generation"] == authority["grant_generation"] &&
-                    ("business_operation_id" in params) == (selected is Action.Write || selected is Action.Edit))
+                    ("business_operation_id" in params) == (selected is Action.Write || selected is Action.Edit || selected is Action.Checkpoint))
                 return base.exchange(method, params, live).also { check(live()) }
             }
             return base.checked(method, params, live)
@@ -107,9 +107,13 @@ internal class AlbpMcp private constructor(
             val requested = java.util.Collections.unmodifiableList(operations.sorted())
         }
         class RequestStatus : Action("workspace_request_status", null, null, null, null)
+        class Search(project: String, grant: String, generation: Long, val query: String, val version: Long) :
+            Action("lab_search", null, project, grant, generation)
+        class Checkpoint(ref: UUID, project: String, grant: String, generation: Long, val version: Long,
+                         val revisionId: String) : Action("lab_checkpoint", ref, project, grant, generation)
         class Read(project: String, grant: String, generation: Long, val filename: String,
-                   val offset: Long = 0, val limit: Int = 4096, val version: Long? = null) :
-            Action("lab_read", null, project, grant, generation)
+                   val offset: Long = 0, val limit: Int = 4096, val version: Long? = null, val diff: Boolean = false) :
+            Action(if (diff) "lab_diff" else "lab_read", null, project, grant, generation)
         class Write(ref: UUID, project: String, grant: String, generation: Long, val filename: String,
                     val version: Long, val text: String) : Action("lab_write", ref, project, grant, generation)
         class Files(project: String, grant: String, generation: Long) : Action("lab_list", null, project, grant, generation)
@@ -150,7 +154,20 @@ internal class AlbpMcp private constructor(
         private const val LIST = "tools/list"
         private const val CALL = "tools/call"
         private val resources = mapOf("lab_list" to "source.read", "lab_read" to "source.read",
-            "lab_write" to "source.create", "lab_edit" to "source.edit")
+            "lab_write" to "source.create", "lab_edit" to "source.edit", "lab_diff" to "source.read",
+            "lab_search" to "source.search", "lab_checkpoint" to "project.snapshot")
+        val manual = setOf("lab_search", "lab_diff", "lab_checkpoint")
+        fun queryAllowed(s: String) = s.isNotBlank() && s.length <= 1024 && s.toByteArray().size <= 1024 &&
+            Charsets.UTF_8.newEncoder().canEncode(s) && s.none { it.isISOControl() || it == '\u2028' || it == '\u2029' }
+
+        fun negotiated(name: String, caps: JsonObject) = JsonPrimitive(name) in caps.getValue("tools").jsonArray &&
+            JsonPrimitive(resources.getValue(name)) in caps.getValue("capabilities").jsonArray &&
+            (name != "lab_checkpoint" || listOf("snapshot.status", "operation.status", "receipt.get").all {
+                JsonPrimitive(it) in caps.getValue("methods").jsonArray })
+
+        fun checkpointArgs(version: Long) = buildJsonObject {
+            put("expected_revision", version); put("note", "Studio checkpoint")
+        }
         private const val MAX = 512 * 1024
 
         // Decode the original bytes before any generic JSON map can discard duplicate keys.
@@ -188,7 +205,7 @@ internal class AlbpMcp private constructor(
             if (!local.allows("workspace_request") || JsonPrimitive("workspace_request") !in caps.getValue("tools").jsonArray)
                 return emptySet()
             return resources.filter { (name, cap) -> local.allows(name) && cap in local.capabilities &&
-                JsonPrimitive(cap) in caps.getValue("capabilities").jsonArray }.keys
+                JsonPrimitive(cap) in caps.getValue("capabilities").jsonArray && (name !in manual || negotiated(name, caps)) }.keys
         }
 
         fun projectScope(policy: Local, caps: JsonObject, grant: JsonObject, project: JsonObject,
@@ -198,7 +215,7 @@ internal class AlbpMcp private constructor(
                 grant.number("valid_until") <= now || grant.number("grant_generation") <= 0) return emptySet()
             val writable = project.text("state") == "ACTIVE" && "pause_fence" !in project
             return resources.filter { (name, cap) -> name in listed && policy.allows(name) &&
-                (writable || cap == "source.read") && cap in policy.capabilities &&
+                (writable || cap == "source.read" || cap == "source.search") && negotiated(name, caps) && cap in policy.capabilities &&
                 JsonPrimitive(cap) in caps.getValue("capabilities").jsonArray &&
                 JsonPrimitive(name) in caps.getValue("tools").jsonArray &&
                 JsonPrimitive(name) in grant.getValue("allowed_operations").jsonArray }.keys
@@ -224,6 +241,9 @@ internal class AlbpMcp private constructor(
             val target = Target(project.text("project_id"), grant.text("grant_id"), grant.number("grant_generation"))
             val ok = when (action) {
                 is Action.Edit -> action.version == version && preview != null && preview.matches(action) &&
+                    project.text("state") == "ACTIVE" && "pause_fence" !in project
+                is Action.Search -> action.version == version && queryAllowed(action.query)
+                is Action.Checkpoint -> action.version == version && project["revision_id"] == JsonPrimitive(action.revisionId) &&
                     project.text("state") == "ACTIVE" && "pause_fence" !in project
                 is Action.Files -> true
                 is Action.Read -> action.version == version && pathAllowed(action.filename)
@@ -330,6 +350,8 @@ internal class AlbpMcp private constructor(
     private fun typed(action: Action): JsonObject = buildJsonObject {
         when (action) {
             is Action.Files, is Action.RequestStatus -> Unit
+            is Action.Search -> { valid(queryAllowed(action.query)); put("query", action.query) }
+            is Action.Checkpoint -> checkpointArgs(action.version).forEach { (k, v) -> put(k, v) }
             is Action.Read -> {
                 filename(action.filename)
                 valid(action.offset in 0L..9007199254740991L && action.limit in 1..4096)
@@ -466,7 +488,8 @@ internal class AlbpMcp private constructor(
             if (grant != null) {
                 val allowed = grant.getValue("allowed_operations").jsonArray
                 for ((tool, cap) in resources) {
-                    if (supported(tool) && capable(cap) && JsonPrimitive(tool) in allowed) add(tool)
+                    if (supported(tool) && capable(cap) && JsonPrimitive(tool) in allowed &&
+                        (tool !in manual || ready != null && negotiated(tool, caps))) add(tool)
                 }
             }
         }
@@ -577,6 +600,7 @@ internal class AlbpMcp private constructor(
                 is Action.Request -> AlbpInbox.Change.REQUEST
                 is Action.Write -> AlbpInbox.Change.WRITE
                 is Action.Edit -> AlbpInbox.Change.EDIT
+                is Action.Checkpoint -> AlbpInbox.Change.CHECKPOINT
                 else -> return denied
             }
             val semantic = buildJsonArray {
@@ -617,6 +641,29 @@ internal class AlbpMcp private constructor(
             ("isError" !in result || result["isError"] == JsonPrimitive(false)))
         val value = envelope.obj("result")
         when (action) {
+            is Action.Checkpoint -> {
+                AlbpSchema.method("snapshot.status").result(value)
+                valid(value.text("project_id") == action.project && value.number("revision") == action.version &&
+                    value.text("revision_id") == action.revisionId && confirmed())
+            }
+            is Action.Search -> {
+                val hit = AlbpSchema.fields("filename" to AlbpSchema.string, "line" to AlbpSchema.generation)
+                AlbpSchema.fields("version" to AlbpSchema.generation, "hits" to AlbpSchema.list(hit, 40))(value)
+                val rows = value.getValue("hits").jsonArray
+                valid(value.number("version") == action.version && rows.distinct().size == rows.size)
+                val body = rows.joinToString("\n") {
+                    val path = it.jsonObject.text("filename")
+                    valid(pathAllowed(path))
+                    "$path : ${it.jsonObject.number("line")}"
+                }
+                valid(confirmed())
+                consume?.invoke(when (rows.size) {
+                    0 -> "无匹配"
+                    40 -> "达到 40 行上限，可能截断；请缩小搜索范围。\n$body"
+                    else -> "匹配 ${rows.size} 行\n$body"
+                })
+                return Response(Status.ACCEPTED, JsonObject(value - "hits"))
+            }
             is Action.Files -> AlbpSchema.fields("version" to AlbpSchema.generation, "files" to AlbpSchema.list(AlbpSchema.string))(value)
             is Action.Read -> {
                 AlbpSchema.fields("version" to AlbpSchema.generation, "nextOffset?" to AlbpSchema.n,
@@ -663,7 +710,7 @@ internal class EditPreview private constructor(val filename: String, val version
 
     companion object {
         fun prepare(page: RestrictedPage, revision: Long, anchor: String, replacement: String): EditPreview? {
-            if (page.files != null || page.offset != 0L || page.next != null || !AlbpMcp.pathAllowed(page.filename) ||
+            if (page.tool != "lab_read" || page.localSlice || page.files != null || page.offset != 0L || page.next != null || !AlbpMcp.pathAllowed(page.filename) ||
                 revision !in 1L until 2147483647L || anchor.isEmpty() || anchor == replacement ||
                 !AlbpMcp.validDraft(page.body) || !AlbpMcp.validDraft(anchor) || !AlbpMcp.validDraft(replacement)) return null
             val start = page.body.indexOf(anchor)

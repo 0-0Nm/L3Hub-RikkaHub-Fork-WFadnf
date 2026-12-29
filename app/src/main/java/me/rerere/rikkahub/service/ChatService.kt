@@ -3528,7 +3528,7 @@ class ChatService(
         if (run.scope != scope) return@withStudioDetails null
         // Intent policy only. No project adapter or grant is exposed to this path.
         val policy = AlbpMcp.Local.from(chain, run.policyGeneration, null, null,
-            setOf("source.read", "source.create", "source.edit"))
+            setOf("source.read", "source.create", "source.edit", "source.search", "project.snapshot"))
         WorkspaceInput(run, route, hash, policy)
     }
 

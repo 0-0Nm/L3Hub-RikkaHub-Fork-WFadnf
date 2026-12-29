@@ -692,14 +692,14 @@ internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpe
         stopping.get() == 0 && proof.decision?.phase == Phase.COMMITTED &&
             approvalProof(proof.run, proof.route) == proof &&
             !pending(proof.run.attempt.task, selfHint(proof.run.attempt.task, proof.route), op?.id) &&
-            (op == null || op.revision.change in setOf(Change.WRITE, Change.EDIT) && op.phase == Phase.UNKNOWN &&
+            (op == null || op.revision.change in setOf(Change.WRITE, Change.EDIT, Change.CHECKPOINT) && op.phase == Phase.UNKNOWN &&
                 op in inventory(proof.run) && rows("SELECT 1 FROM operations WHERE run=? AND operation=?",
                     proof.run.attempt.run, op.id).use { it.moveToFirst() })
 
     fun sourceCurrent(proof: ApprovalProof, op: Operation?) = committed { sourceFence(proof, op) }
 
     fun claimSource(proof: ApprovalProof, rev: Revision) = committed {
-        check(rev.change in setOf(Change.WRITE, Change.EDIT) && sourceFence(proof, null))
+        check(rev.change in setOf(Change.WRITE, Change.EDIT, Change.CHECKPOINT) && sourceFence(proof, null))
         val id = UUID.randomUUID().toString()
         check(!rows("SELECT 1 FROM operations WHERE local_ref=? UNION ALL SELECT 1 FROM unresolved WHERE operation=?",
             rev.ref, id).use { it.moveToFirst() })

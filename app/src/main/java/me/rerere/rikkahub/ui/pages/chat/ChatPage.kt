@@ -614,7 +614,7 @@ private fun ChatPageContent(
             labScope.launch {
                 try { result = block() }
                 catch (e: kotlinx.coroutines.CancellationException) { throw e }
-                catch (_: Exception) { result = "未核实，请检查身份或未决操作。新建或编辑结果未知时仅点核对 READY 查原操作，不重发。" }
+                catch (_: Exception) { result = "未核实，请检查身份或未决操作。新建、编辑或快照结果未知时仅点核对 READY 查原操作，不重发。" }
                 finally { busy = false }
             }
         }
@@ -728,6 +728,30 @@ private fun ChatPageContent(
                             if (page?.localSlice != true && "lab_read" in snapshot.scope) TextButton(enabled = SourceMcp.pathAllowed(path), onClick = {
                                 send(SourceGesture(snapshot, "lab_read", path))
                             }) { Text("读取首页 / 读回核对") }
+                            if ("lab_search" in snapshot.scope) {
+                                var query by remember { mutableStateOf("") }
+                                OutlinedTextField(query, { query = it }, singleLine = true, label = { Text("单行搜索 · 区分大小写") })
+                                TextButton(enabled = SourceMcp.queryAllowed(query), onClick = {
+                                    send(SourceGesture(snapshot, "lab_search", draft = query))
+                                }) { Text("搜索工程 · 最多 40 行") }
+                            }
+                            if ("lab_diff" in snapshot.scope) TextButton(enabled = SourceMcp.pathAllowed(path), onClick = {
+                                send(SourceGesture(snapshot, "lab_diff", path))
+                            }) { Text("与该路径初始基线比较") }
+                            if ("lab_checkpoint" in snapshot.scope) {
+                                var prompt by remember { mutableStateOf(false) }
+                                TextButton(onClick = { prompt = true }) { Text("创建或复用快照…") }
+                                if (prompt) androidx.compose.material3.AlertDialog(
+                                    properties = androidx.compose.ui.window.DialogProperties(securePolicy = androidx.compose.ui.window.SecureFlagPolicy.SecureOn),
+                                    onDismissRequest = { prompt = false },
+                                    title = { Text("确认不可变快照？") },
+                                    text = { Text("${snapshot.projectId} · v${snapshot.version}\n备注：Studio checkpoint。不是永久冻结，不提交交付，工程仍可编辑。") },
+                                    confirmButton = { TextButton(onClick = {
+                                        prompt = false
+                                        if (snapshot.valid()) send(SourceGesture(snapshot, "lab_checkpoint", confirmedCheckpoint = true))
+                                    }) { Text("确认快照") } },
+                                    dismissButton = { TextButton(onClick = { prompt = false }) { Text("取消") } })
+                            }
                             val files = page?.files
                             if (files != null && "lab_write" in snapshot.scope && "lab_read" in snapshot.scope) {
                                 val allowed = SourceMcp.pathAllowed(path) && SourceMcp.validDraft(draft) && files.size < 32 &&
@@ -744,11 +768,17 @@ private fun ChatPageContent(
                                 } else TextButton(enabled = allowed, onClick = { confirming = path to draft }) { Text("预览新建目标") }
                             }
                             if (page != null && !page.localSlice) {
-                                Text(if (files == null) "${page.filename} · 码点 ${page.offset}" else "工程文件（${files.size}）")
-                                if (files == null && page.offset == 0L && verify == Triple(snapshot.projectId, snapshot.version, page.filename))
+                                Text(when (page.tool) {
+                                    "lab_diff" -> "${page.filename} · 初始路径基线 → v${snapshot.version} · 码点 ${page.offset}" +
+                                        if (page.next != null) " · 仅本页，尚有后续" else " · 末页"
+                                    "lab_search" -> "工程搜索 · v${snapshot.version} · 路径 : 行号"
+                                    "lab_list" -> "工程文件（${files.orEmpty().size}）"
+                                    else -> "${page.filename} · 码点 ${page.offset}"
+                                })
+                                if (page.tool == "lab_read" && files == null && page.offset == 0L && verify == Triple(snapshot.projectId, snapshot.version, page.filename))
                                     Text(if (page.next == null && page.body == draft) "读回与新建稿逐字一致" else "读回不一致")
-                                Text(page.body)
-                                if (files == null && page.filename == path && page.offset == 0L && page.next == null &&
+                                Text(if (page.tool == "lab_diff" && page.body.isEmpty()) "（差异为空）" else page.body)
+                                if (page.tool == "lab_read" && files == null && page.filename == path && page.offset == 0L && page.next == null &&
                                     "lab_read" in snapshot.scope && "lab_edit" in snapshot.scope) {
                                     var anchor by remember { mutableStateOf("") }
                                     var replacement by remember { mutableStateOf("") }
@@ -778,7 +808,7 @@ private fun ChatPageContent(
                                     }
                                 }
                                 page.next?.let { next -> TextButton(onClick = {
-                                    send(SourceGesture(snapshot, "lab_read", page.filename, next))
+                                    send(SourceGesture(snapshot, page.tool, page.filename, next))
                                 }) { Text("下一页 · $next") } }
                             }
                         }
@@ -823,7 +853,9 @@ private fun ChatPageContent(
                                 else "无法开启，请重新核对资格。"
                             } }) { Text("允许模型提出一次本人申请（10 分钟）") }
                             Text("本人新建 TEXT · 只申请以下勾选范围，理由将发送至 Lab")
-                            val labels = mapOf("lab_list" to "列目录", "lab_read" to "读取", "lab_write" to "仅新建", "lab_edit" to "编辑")
+                            val labels = mapOf("lab_list" to "列目录", "lab_read" to "读取", "lab_write" to "仅新建", "lab_edit" to "编辑",
+                                "lab_search" to "搜索", "lab_diff" to "基线差异", "lab_checkpoint" to "不可变快照（不冻结）")
+                            for (name in SourceMcp.manual - checked.options) Text("$name：未协商或本机策略不允许")
                             for (name in checked.options.sorted()) {
                                 TextButton(onClick = { selected = if (name in selected) selected - name else selected + name }) {
                                     Text((if (name in selected) "☑ " else "☐ ") + labels.getValue(name) + " · " + name)
