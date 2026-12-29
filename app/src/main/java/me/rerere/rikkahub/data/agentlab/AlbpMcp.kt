@@ -13,7 +13,7 @@ import java.util.UUID
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
-// One serialized native owner per run. Only the first-request path has a production lease.
+// One serialized native owner per run. Dedicated E2 leases only; no generic native adapter.
 internal class AlbpMcp private constructor(
     private val run: StudioRun, private val route: PairRoute, private val lease: Lease,
     private val journal: Journal, private val post: Post?, private val nano: () -> Long,
@@ -73,6 +73,24 @@ internal class AlbpMcp private constructor(
             if (method == "call.issue") check(params.keys == setOf("ctx", "tool", "body_sha256") &&
                 params["ctx"] == context && params.text("tool") in setOf(INIT, NOTICE, LIST))
             return exchange(method, params, live).also { check(live()) }
+        }
+    }
+
+    private class Ready(val base: Catalog, val selected: Action, val authority: JsonObject,
+                        val journal: Journal) : FirstLease by base {
+        override fun permits(run: StudioRun, ctx: JsonObject, action: Action, grant: JsonObject?) =
+            action === selected && grant == authority && base.online(run, base.pair, ctx)
+        override fun current(run: StudioRun, claim: AlbpInbox.Operation?) = journal.current(run, claim)
+        override fun take(run: StudioRun, revision: AlbpInbox.Revision) = journal.take(run, revision)
+        override fun checked(method: String, params: JsonObject, live: () -> Boolean): JsonObject {
+            if (method == "grant.status" || method == "call.issue" && params.text("tool") == selected.name) {
+                check(live() && params["grant_id"] == authority["grant_id"])
+                if (method == "call.issue") check(params["ctx"] == base.context &&
+                    params["grant_generation"] == authority["grant_generation"] &&
+                    ("business_operation_id" in params) == (selected is Action.Write))
+                return base.exchange(method, params, live).also { check(live()) }
+            }
+            return base.checked(method, params, live)
         }
     }
 
@@ -167,6 +185,41 @@ internal class AlbpMcp private constructor(
             return requireNotNull(page)
         }
 
+        fun sourceCall(run: StudioRun, route: PairRoute, ctx: JsonObject, policy: Local,
+                       grant: JsonObject, project: JsonObject, action: Action, journal: Journal,
+                       active: () -> Boolean, exchange: (String, JsonObject, () -> Boolean) -> JsonObject,
+                       post: Post? = null, consume: (String) -> Unit): Response {
+            val version = project.number("revision")
+            val target = Target(project.text("project_id"), grant.text("grant_id"), grant.number("grant_generation"))
+            val ok = when (action) {
+                is Action.Files -> true
+                is Action.Read -> action.version == version && pathAllowed(action.filename)
+                is Action.Write -> action.version == version && pathAllowed(action.filename) && validDraft(action.text) &&
+                    project.text("state") == "ACTIVE" && "pause_fence" !in project
+                else -> false
+            }
+            if (!ok || grant["resource_id"] != project["project_id"] || grant["binding"] != ctx) return Response(Status.DENIED)
+            val base = Catalog(run, route, ctx, policy.copy(requestRef = null, target = target), active, exchange)
+            val permit = Ready(base, action, grant, journal)
+            val client = AlbpMcp(run, route, permit, permit, post, System::nanoTime)
+            client.initialized = true
+            val reply = client.guarded(ctx, action, consume) {}
+            if (reply.status == Status.ACCEPTED && action is Action.Files && reply.result?.number("version") != version)
+                return Response(Status.DENIED)
+            return reply
+        }
+
+        fun pathAllowed(path: String): Boolean {
+            val leaf = path.substringAfterLast('/')
+            return path.length in 1..256 && path.split('/').all {
+                it.matches(Regex("[A-Za-z0-9_+-][A-Za-z0-9_+.-]*")) && ".." !in it && !it.endsWith('.')
+            } && (leaf in setOf("Makefile", "Dockerfile", "LICENSE") || leaf.substringAfterLast('.', "").lowercase() in
+                "txt md rst java kt kts gradle groovy aidl xml json jsonl yaml yml toml properties ini cfg conf csv tsv sql proto c cc cpp cxx h hh hpp hxx inl ipp cmake mk m mm swift go rs py pyi js jsx ts tsx mjs cjs html htm css scss vue sh bash lua rb php cs dart scala pl pro smali glsl vert frag".split(' '))
+        }
+
+        fun validDraft(text: String) = text.length <= 8192 && text.codePointCount(0, text.length) <= 4096 &&
+            '\u0000' !in text && Charsets.UTF_8.newEncoder().canEncode(text)
+
         fun validInput(reason: String, duration: Long) = duration in 1L..28_800_000L &&
             reason.isNotBlank() && reason.any { it > ' ' } && '\u0000' !in reason && reason.length <= 1024 &&
             Charsets.UTF_8.newEncoder().canEncode(reason) && reason.toByteArray().size <= 1024
@@ -237,7 +290,7 @@ internal class AlbpMcp private constructor(
         put("task_generation", run.taskGeneration); put("policy_generation", run.policyGeneration)
     }
 
-    private fun filename(name: String) = valid(name.matches(Regex("[A-Za-z0-9_-][A-Za-z0-9_.-]{0,254}")))
+    private fun filename(name: String) = valid(pathAllowed(name) || name.matches(Regex("[A-Za-z0-9_-][A-Za-z0-9_.-]{0,254}")))
     private fun source(s: String) = valid(s.length <= 65536 && Charsets.UTF_8.newEncoder().canEncode(s) &&
         s.toByteArray().size <= 65536)
 
@@ -328,7 +381,9 @@ internal class AlbpMcp private constructor(
         val first = lease is FirstLease
         val catalog = lease is Catalog
         if (catalog && (!worker || action != null || run.phase != LocalPhase.WAITING_WORKSPACE)) return denied
-        if (first && !catalog && (action !is Action.Request || run.phase != LocalPhase.REGISTERED)) return denied
+        val ready = lease as? Ready
+        if (ready != null && (!worker || action !== ready.selected || run.phase != LocalPhase.WAITING_WORKSPACE)) return denied
+        if (first && !catalog && ready == null && (action !is Action.Request || run.phase != LocalPhase.REGISTERED)) return denied
         fun connected() = (first || run.phase == LocalPhase.CREATED) && route.peer == run.scope.owner.peer &&
             route.accepts(lease) && lease.online(run, route, ctx) && journal.current(run, claim)
         if (!connected() || (bound != null && bound != ctx)) {
@@ -338,7 +393,7 @@ internal class AlbpMcp private constructor(
         val local = lease.local(run, ctx)?.snapshot() ?: return denied
         if (local.epoch < 1 || (epoch != null && epoch != local.epoch)) return denied
         fun current() = connected() && lease.local(run, ctx) == local
-        val args = action?.let { typed(it) } ?: empty
+        val preparedArgs = if (ready == null) action?.let { typed(it) } else null
         fun lookup(method: String, params: JsonObject): JsonObject {
             valid(current())
             if (lease is FirstLease) return lease.checked(method, params, ::current)
@@ -354,7 +409,8 @@ internal class AlbpMcp private constructor(
         fun contextStatus() = lookup("context.status", buildJsonObject { put("context_id", ctx.text("context_id")) })
         val context = contextStatus()
         if (context["ctx"] != ctx || context["identity"] != identity() || context.text("state") !in setOf("REGISTERED", "BOUND")) return denied
-        fun ownRequest() = local.requestRef?.let { journal.request(run, it) }
+        if (ready != null && context.getValue("request_ids").jsonArray.isNotEmpty()) return denied
+        fun ownRequest() = ready?.authority?.text("request_id") ?: local.requestRef?.let { journal.request(run, it) }
             ?.takeIf { JsonPrimitive(it) in context.getValue("request_ids").jsonArray }
         val own = ownRequest()
         val target = local.target
@@ -481,6 +537,7 @@ internal class AlbpMcp private constructor(
             return Response(Status.ACCEPTED)
         }
         if (action.name !in available) return denied
+        val args = preparedArgs ?: typed(action)
         action.ref?.let { ref ->
             val change = when (action) {
                 is Action.Request -> AlbpInbox.Change.REQUEST

@@ -122,6 +122,8 @@ import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.hazeSource
 import dev.chrisbanes.haze.rememberHazeState
 import kotlinx.coroutines.CancellationException
+import me.rerere.rikkahub.data.agentlab.SourceGesture
+import me.rerere.rikkahub.data.agentlab.AlbpMcp as SourceMcp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.Job
@@ -586,6 +588,9 @@ private fun ChatPageContent(
         var busy by remember { mutableStateOf(false) }
         var result by remember { mutableStateOf("") }
         val id = conversation.id
+        var path by remember { mutableStateOf("") }
+        var draft by remember { mutableStateOf("") }
+        var verify by remember { mutableStateOf<Triple<String, Long, String>?>(null) }
         var directory by remember { mutableStateOf<me.rerere.rikkahub.data.agentlab.CatalogSnapshot?>(null) }
         var offer by remember { mutableStateOf<WorkspaceOffer?>(null) }
         var preview by remember { mutableStateOf("") }
@@ -605,11 +610,12 @@ private fun ChatPageContent(
             labScope.launch {
                 try { result = block() }
                 catch (e: kotlinx.coroutines.CancellationException) { throw e }
-                catch (_: Exception) { result = "未核实，请检查在线身份和任务状态。" }
+                catch (_: Exception) { result = "未核实，请检查身份或未决操作。新建结果未知时仅点核对 READY 查原操作，不重发。" }
                 finally { busy = false }
             }
         }
         androidx.compose.material3.AlertDialog(
+            properties = androidx.compose.ui.window.DialogProperties(securePolicy = androidx.compose.ui.window.SecureFlagPolicy.SecureOn),
             onDismissRequest = { labDialog = false },
             title = { Text(if (conversation.parentConversationId == null) "Lab · 主会话" else "Lab · 子会话") },
             text = { Column(Modifier.verticalScroll(rememberScrollState())) {
@@ -626,13 +632,66 @@ private fun ChatPageContent(
                             checked.first
                         }
                     }) { Text("核对 READY 授权 / 刷新工程目录") }
-                    directory?.let { snapshot ->
-                        var label by remember(snapshot) { mutableStateOf(snapshot.display()) }
+                    OutlinedTextField(path, { path = it }, enabled = !busy, singleLine = true, label = { Text("工程相对路径，如 src/Main.kt") })
+                    OutlinedTextField(draft, { draft = it; verify = null }, enabled = !busy, maxLines = 6,
+                        label = { Text("新文件正文 · 最多 4096 码点，可先填写再核验") })
+                    directory?.let { snapshot -> androidx.compose.runtime.key(snapshot) {
+                        var confirming by remember { mutableStateOf<Pair<String, String>?>(null) }
+                        val page = snapshot.page
                         LaunchedEffect(snapshot) {
-                            while (true) { kotlinx.coroutines.delay(250); label = snapshot.display() }
+                            while (snapshot.valid()) kotlinx.coroutines.delay(150)
+                            if (directory === snapshot) directory = null
                         }
-                        Text(label)
-                    }
+                        LaunchedEffect(snapshot, page) {
+                            if (page == null) return@LaunchedEffect
+                            while (snapshot.valid()) {
+                                kotlinx.coroutines.delay(200)
+                                if (!kotlinx.coroutines.withContext(Dispatchers.IO) {
+                                        runCatching { page.recheck() }.getOrDefault(false)
+                                    }) break
+                                kotlinx.coroutines.delay(600)
+                            }
+                            if (directory === snapshot) directory = null
+                        }
+                        fun send(gesture: SourceGesture) = action {
+                            val checked = labService.refreshLabDirectory(id, snapshot.session, gesture)
+                            directory = checked.second
+                            checked.first
+                        }
+                        Text(snapshot.display())
+                        if (snapshot.valid()) {
+                            if ("lab_list" in snapshot.scope) TextButton(onClick = {
+                                send(SourceGesture(snapshot, "lab_list"))
+                            }) { Text("列出文件 / 新建前查重") }
+                            if ("lab_read" in snapshot.scope) TextButton(enabled = SourceMcp.pathAllowed(path), onClick = {
+                                send(SourceGesture(snapshot, "lab_read", path))
+                            }) { Text("读取首页 / 读回核对") }
+                            val files = page?.files
+                            if (files != null && "lab_write" in snapshot.scope && "lab_read" in snapshot.scope) {
+                                val allowed = SourceMcp.pathAllowed(path) && SourceMcp.validDraft(draft) && files.size < 32 &&
+                                    files.none { it == path || it.startsWith("$path/") || path.startsWith("$it/") }
+                                val target = confirming
+                                if (allowed && target != null && target == (path to draft)) {
+                                    Text("仅新建，不覆盖 · ${snapshot.projectId} v${snapshot.version}\n$path · ${draft.toByteArray().size} 字节\n$draft")
+                                    TextButton(onClick = {
+                                        if (target == (path to draft) && snapshot.valid()) {
+                                            verify = Triple(snapshot.projectId, snapshot.version + 1, target.first)
+                                            send(SourceGesture(snapshot, "lab_write", target.first, draft = target.second))
+                                        }
+                                    }) { Text("确认新建此文件") }
+                                } else TextButton(enabled = allowed, onClick = { confirming = path to draft }) { Text("预览新建目标") }
+                            }
+                            if (page != null) {
+                                Text(if (files == null) "${page.filename} · 码点 ${page.offset}" else "工程文件（${files.size}）")
+                                if (files == null && page.offset == 0L && verify == Triple(snapshot.projectId, snapshot.version, page.filename))
+                                    Text(if (page.next == null && page.body == draft) "读回与新建稿逐字一致" else "读回不一致")
+                                Text(page.body)
+                                page.next?.let { next -> TextButton(onClick = {
+                                    send(SourceGesture(snapshot, "lab_read", page.filename, next))
+                                }) { Text("下一页 · $next") } }
+                            }
+                        }
+                    } }
                     TextButton(enabled = !busy, onClick = { action {
                         val checked = labService.workspaceOffer(id)
                         offer = checked

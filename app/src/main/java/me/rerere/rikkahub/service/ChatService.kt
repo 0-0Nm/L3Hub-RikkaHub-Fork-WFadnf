@@ -3517,14 +3517,15 @@ class ChatService(
         WorkspaceInput(run, route, hash, policy)
     }
 
-    internal suspend fun refreshLabDirectory(id: Uuid, reader: me.rerere.rikkahub.data.agentlab.OnlineReview) = withContext(Dispatchers.IO) {
+    internal suspend fun refreshLabDirectory(id: Uuid, reader: me.rerere.rikkahub.data.agentlab.OnlineReview,
+        gesture: me.rerere.rikkahub.data.agentlab.SourceGesture? = null) = withContext(Dispatchers.IO) {
         val job = currentCoroutineContext()[Job]
         val epoch = stopEpoch.get()
         val settings = settingsStore.awaitLoaded()
         val input = requireNotNull(workspaceInput(id))
         val run = input.run
         check(run.phase == LocalPhase.WAITING_WORKSPACE)
-        fun live() = job?.isActive == true && stopEpoch.get() == epoch && stoppingTasks.get() == 0 &&
+        fun live() = job != null && !job.isCancelled && stopEpoch.get() == epoch && stoppingTasks.get() == 0 &&
             sessionManager.get(id)?.hasGenerationWork != true && settingsStore.settingsFlow.value == settings &&
             ReadOwner.current() === reader
         fun refresh() = live() && kotlinx.coroutines.runBlocking { workspaceInput(id) == input } && live()
@@ -3532,7 +3533,7 @@ class ChatService(
             run.attempt.task, null, null)
         val target = me.rerere.rikkahub.data.agentlab.LocalReview.Target(row, run.scope, input.route, input.hash, input.policy)
         var snapshot: me.rerere.rikkahub.data.agentlab.CatalogSnapshot? = null
-        val result = reader.reviewWorkspace(taskLedger, target, null, ::live, ::refresh, catalogOnly = true) { snapshot = it }
+        val result = reader.reviewWorkspace(taskLedger, target, null, ::live, ::refresh, catalogOnly = true, source = gesture) { snapshot = it }
         check(refresh())
         result.first to snapshot
     }
