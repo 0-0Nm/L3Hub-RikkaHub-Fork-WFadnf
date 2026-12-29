@@ -71,7 +71,8 @@ class AlbpMcpTest {
             }
             return """{"protocol_version":"ALBP/1","profile":"1-draft2","rpc_id":"${q.text("rpc_id")}","ok":true,"result":$value}""".toByteArray()
         }
-        val client = AlbpMcp.fixture(subject, route, this, this, AlbpMcp.Post { request, fresh ->
+        var effective = ctx
+        val post = AlbpMcp.Post { request, fresh ->
             assertTrue(fresh()); assertEquals("http://127.0.0.1:51823/albp/v1/mcp", request.url.toString())
             assertEquals("POST", request.method)
             assertTrue(request.header("Authorization") == null)
@@ -86,7 +87,7 @@ class AlbpMcpTest {
             messages.add(msg)
             val binding = bindings.last()
             assertEquals(PairProof.digest(bytes.decodeToString()), binding.text("body_sha256"))
-            assertEquals(ctx, binding["ctx"])
+            assertEquals(effective, binding["ctx"])
             val method = msg.text("method")
             assertEquals(if (method == "initialize") null else "2025-03-26", request.header("MCP-Protocol-Version"))
             if (method != "tools/call") assertEquals(setOf("ctx", "tool", "body_sha256"), binding.keys)
@@ -99,7 +100,7 @@ class AlbpMcpTest {
                 }
                 else -> {
                     val result = when (method) {
-                        "initialize" -> """{"protocolVersion":"2025-03-26","capabilities":{"tools":{}},"serverInfo":{"name":"lab","version":"1"}}"""
+                        "initialize" -> """{"protocolVersion":"2025-03-26","capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"lab","version":"1"}}"""
                         "tools/list" -> buildJsonObject {
                             putJsonArray("tools") {
                                 for (name in tools) addJsonObject {
@@ -125,7 +126,52 @@ class AlbpMcpTest {
                     AlbpMcp.Http(200, """{"jsonrpc":"2.0","id":"$id","result":$result}""".toByteArray())
                 }
             }
-        }) { clock }
+        }
+        val client = AlbpMcp.fixture(subject, route, this, this, post) { clock }
+    }
+
+    @Test fun readyRelistsWithoutReinitializingAndIsolatesProjects() {
+        val f = Fake()
+        val base = listOf("workspace_request", "workspace_request_status")
+        f.tools = base
+        repeat(2) { assertEquals(base.toSet(), f.client.directory(ctx)) }
+        f.tools = base + listOf("lab_list", "lab_read", "lab_write")
+        val waiting = run.copy(phase = LocalPhase.WAITING_WORKSPACE)
+        val caps = json("""{"methods":["call.issue","context.status"],"mcp_port":51823,"mcp_path":"/albp/v1/mcp","tools":${JsonArray(f.advertised.map { JsonPrimitive(it) })},"capabilities":["source.read","source.create","source.edit"]}""")
+        fun refresh(initialized: Boolean) = AlbpMcp.relist(waiting, route, f.effective, f.local, initialized,
+            { f.online && f.state == "ACTIVE" }, { method, params, _ ->
+                when (method) {
+                    "bridge.capabilities" -> caps
+                    "context.status" -> json("""{"ctx":${f.effective},"identity":${registeredIdentity(waiting)},"state":"BOUND","request_ids":[],"grant_ids":["g"]}""")
+                    "call.issue" -> {
+                        f.bindings.add(params)
+                        json("""{"ticket":"freshTicketNumber${f.bindings.size}","ttl_ms":30000}""")
+                    }
+                    else -> error(method)
+                }
+            }, f.post)
+        val names = refresh(true)
+        assertEquals(5, names.size)
+        assertEquals(listOf("initialize", "notifications/initialized", "tools/list", "tools/list", "tools/list"),
+            f.messages.map { it.text("method") })
+        assertEquals(5, f.bindings.map { it.text("body_sha256") }.distinct().size)
+        fun scope(resource: String, id: String, allowed: String, state: String = "ACTIVE") = AlbpMcp.projectScope(
+            f.local, caps, json("""{"binding":$ctx,"resource_id":"$resource","resource_type":"PROJECT","grant_generation":7,"valid_until":100,"state":"ACTIVE","allowed_operations":["$allowed"]}"""),
+            json("""{"project_id":"$id","state":"$state"}"""), f.effective, names + "lab_edit", 1L)
+        assertEquals(setOf("lab_read"), scope("a", "a", "lab_read"))
+        assertEquals(setOf("lab_write"), scope("b", "b", "lab_write"))
+        assertTrue(scope("a", "b", "lab_read").isEmpty())
+        assertTrue(scope("b", "b", "lab_write", "PAUSED").isEmpty())
+        f.effective = json("""{"context_id":"next","context_generation":2}""")
+        assertTrue(scope("a", "a", "lab_read").isEmpty())
+        assertEquals(names, refresh(false))
+        assertEquals(listOf("initialize", "notifications/initialized", "tools/list"), f.messages.takeLast(3).map { it.text("method") })
+        f.fault = "revoke"
+        assertTrue(runCatching { refresh(true) }.isFailure)
+        val count = f.messages.size
+        assertTrue(runCatching { refresh(true) }.isFailure)
+        assertEquals(count, f.messages.size)
+        assertNull(f.taken)
     }
 
     @Test fun recoveryCandidateCannotIssueTickets() {

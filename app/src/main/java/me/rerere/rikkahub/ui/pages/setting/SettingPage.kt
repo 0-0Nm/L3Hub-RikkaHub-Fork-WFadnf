@@ -187,6 +187,13 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
                     Text(review.summary)
                     Text("逐条核对。无双向认证租约不发送。本人申请核实后可能转为本机等待，不审批、不恢复执行。绑定只读核对不封口、不登记、不迁移。手动接续另需确认，每连接每任务限一次；异常断线后由 Lab 核验旧连接隔离，证据不足暂停。自动迁移和模型续跑关闭。")
                     review.result?.let { Text(it) }
+                    review.catalog?.let { snapshot ->
+                        var label by remember(snapshot) { mutableStateOf(snapshot.display()) }
+                        androidx.compose.runtime.LaunchedEffect(snapshot) {
+                            while (true) { kotlinx.coroutines.delay(250); label = snapshot.display() }
+                        }
+                        Text(label)
+                    }
                     val displayed = review
                     displayed.lines.forEachIndexed { index, line ->
                         Text("${index + 1}. 本机 · $line")
@@ -196,7 +203,7 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
                                     reviewIndex = index
                                     LocalReview.workspace(displayed, index)
                                 }
-                            }) { Text("核对本人申请 / 审批回执") }
+                            }) { Text("核对本人申请 / 审批回执 · READY 刷新目录") }
                         }
                         if (index in displayed.recovery) {
                             TextButton(enabled = connection.active, onClick = {

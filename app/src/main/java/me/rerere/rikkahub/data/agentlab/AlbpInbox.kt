@@ -24,6 +24,7 @@ internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpe
 ) {
     companion object {
         private var ledger: AlbpInbox? = null
+        val catalogEpoch = java.util.concurrent.atomic.AtomicLong()
         val stopEpoch = java.util.concurrent.atomic.AtomicLong()
         val stopping = java.util.concurrent.atomic.AtomicInteger()
 
@@ -971,6 +972,7 @@ internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpe
         val hint = event.hint ?: return@committed Receipt.Invalid
         if (!event.recoverable()) return@committed Receipt.Invalid
         if (current(owner, event.attempt) == null) return@committed Receipt.Unbound
+        catalogEpoch.incrementAndGet()
         val peer = owner.peer
         val source = peer.instance.toString()
         val gen = peer.generation

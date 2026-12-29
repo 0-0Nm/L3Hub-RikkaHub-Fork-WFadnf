@@ -319,9 +319,15 @@ internal class OnlineReview(
         return summary.takeIf { ok && live() }
     }
 
+    // Session-local handshake evidence only. Never cache a directory or grants.
+    private val listedContexts = mutableSetOf<JsonObject>()
+    private val listing = AtomicBoolean()
+
     // No generic write lease: the only write is assembled here from a user-confirmed snapshot.
     fun reviewWorkspace(db: AlbpInbox, target: LocalReview.Target, choice: LocalReview.UserChoice?,
-                        live: () -> Boolean, refresh: () -> Boolean): Pair<String, ApprovalOffer?> {
+                        live: () -> Boolean, refresh: () -> Boolean,
+                        catalogOnly: Boolean = false, publish: (CatalogSnapshot) -> Unit): Pair<String, ApprovalOffer?> {
+        val stamp = AlbpInbox.catalogEpoch.incrementAndGet()
         val run = requireNotNull(target.row.run)
         val policy = requireNotNull(target.policy)
         val proof = db.approval(run, route)
@@ -346,6 +352,7 @@ internal class OnlineReview(
             return id
         }
         val prior = proof.decision
+        if (catalogOnly) check(prior != null && choice == null)
         val rid = prior?.let {
             check(choice == null)
             val verified = receipt(it)
@@ -375,7 +382,7 @@ internal class OnlineReview(
         val ops = intent.getValue("requested_operations").jsonArray
         val resources = intent.getValue("requested_capabilities").jsonArray
         val options = AlbpMcp.requestScope(policy, caps)
-        check(ops.isNotEmpty() && ops.distinct().size == ops.size && resources.distinct().size == resources.size &&
+        if (prior == null) check(ops.isNotEmpty() && ops.distinct().size == ops.size && resources.distinct().size == resources.size &&
             ops.all { it.jsonPrimitive.content in options } && resources.all { it.jsonPrimitive.content in policy.capabilities } &&
             caps.getValue("tools").jsonArray.containsAll(ops) && caps.getValue("capabilities").jsonArray.containsAll(resources))
         if (prior != null) {
@@ -385,13 +392,47 @@ internal class OnlineReview(
             val message = if (state == "READY") {
                 val grant = read("grant.status", "grant_id", record.text("grant_id"))
                 val generation = verifiedProject(record, args, ctx, b, grant, System.currentTimeMillis())
-                check(b.text("task_id") == run.attempt.task && b.number("latest_task_generation") == run.taskGeneration &&
+                val committed = proof.copy(decision = prior.copy(phase = AlbpInbox.Phase.COMMITTED, receipt = rid))
+                val until = grant.number("valid_until")
+                val projectId = record.text("project_id")
+                val rows = b.getValue("grants").jsonArray.map { it.jsonObject }
+                val ids = rows.map { it.getValue("grant_id") }
+                val activeIds = detail.getValue("grant_ids").jsonArray
+                check(proof.chain.last().connection == connection && b.text("task_id") == run.attempt.task &&
+                    b.number("latest_task_generation") == run.taskGeneration &&
                     b.number("binding_generation") > proof.binding.number("binding_generation") &&
-                    detail.text("state") == "BOUND" && detail.emptyIds("request_ids") &&
-                    detail.getValue("grant_ids").jsonArray.singleOrNull() == grant["grant_id"] &&
-                    context(ctx) == detail && read("grant.status", "grant_id", grant.text("grant_id")) == grant &&
-                    grant.number("valid_until") > System.currentTimeMillis())
-                "已核对 PROJECT ${record.text("project_id")} · 授权第 $generation 代 · 未执行工程或模型"
+                    detail.text("state") == "BOUND" && detail.emptyIds("request_ids") && ids.distinct() == ids &&
+                    activeIds.size == ids.size && activeIds.toSet() == ids.toSet() &&
+                    listOf("project.status", "grant.status", "context.status", "call.issue").all {
+                        it in methods && JsonPrimitive(it) in caps.getValue("methods").jsonArray })
+                fun projectStatus() = read("project.status", "project_id", projectId)
+                val project = projectStatus()
+                check(project["workspace_id"] == record["workspace_id"] && project.text("project_id") == projectId &&
+                    rows.single { it["grant_id"] == grant["grant_id"] }["expected_revision"] == project["revision"])
+                fun active() = current() && stamp == AlbpInbox.catalogEpoch.get() && System.currentTimeMillis() < until
+                fun confirmed() = active() && refresh() && db.approval(run, route) == committed &&
+                    binding() == b && request() == record && context(ctx) == detail && projectStatus() == project &&
+                    read("grant.status", "grant_id", grant.text("grant_id")) == grant && active()
+                check(listing.compareAndSet(false, true))
+                val names = try {
+                    check(confirmed())
+                    // The committed original MCP request proves its handshake, not that of a move target.
+                    val initialized = proof.moves.isEmpty() || ctx in listedContexts
+                    AlbpMcp.relist(run, route, ctx, policy, initialized, ::active, { method, params, valid ->
+                        if (method == "call.issue") check(confirmed() && valid())
+                        firstRpc(method, params, valid).also { value ->
+                            if (method == "bridge.capabilities") check(value == caps)
+                            if (method == "context.status") check(value == detail)
+                        }
+                    }).also { check(confirmed()); listedContexts.add(ctx) }
+                } finally { listing.set(false) }
+                val scope = AlbpMcp.projectScope(policy, caps, grant, project, ctx, names, System.currentTimeMillis())
+                check(active() && refresh() && db.approval(run, route) == committed && active())
+                publish(CatalogSnapshot(this, stamp, epoch, until,
+                    "PROJECT $projectId · ${project.text("state")} · v${project.number("revision")}\n" +
+                    "授权第 $generation 代 · 工程范围：${scope.sorted().joinToString().ifEmpty { "无" }}\n" +
+                    "仅本次核实快照，不是执行许可；未调用工程工具或模型。"))
+                return "已核对审批回执 · READY" to null
             } else {
                 check(state in setOf("REJECTED", "CANCELLED", "PROVISIONING_FAILED", "APPROVED", "PROVISIONING", "EXPIRED"))
                 "已核对审批回执 · $state · 未确认工程授权，不重发"
@@ -429,7 +470,7 @@ internal class OnlineReview(
         check(result["decision_id"] == args["decision_id"] && (record - "state").all { (k,v) -> result[k] == v })
         // A successful transport reply alone never establishes readiness.
         check(db.approval(run, route) == sent)
-        return reviewWorkspace(db, target, null, live, refresh)
+        return reviewWorkspace(db, target, null, live, refresh, publish = publish)
     }
 
     fun manual(ledger: AlbpInbox, consent: LocalReview.Consent, current: () -> Boolean,
@@ -751,7 +792,7 @@ internal fun userDecision(r: JsonObject, approve: Boolean, migrate: Boolean, unt
 }
 
 internal fun verifiedProject(r: JsonObject, args: JsonObject, ctx: JsonObject, b: JsonObject, g: JsonObject, now: Long): Long {
-    val row = b.getValue("grants").jsonArray.single().jsonObject
+    val row = b.getValue("grants").jsonArray.single { it.jsonObject["grant_id"] == g["grant_id"] }.jsonObject
     val generation = g.number("grant_generation")
     check(r.text("state") == "READY" && "workspace_id" in r && args.text("decision") == "APPROVE" &&
         r["effective_beneficiary"] == ctx && b["owner"] == ctx && b["latest"] == ctx && b.text("state") == "BOUND" &&
@@ -764,4 +805,15 @@ internal fun verifiedProject(r: JsonObject, args: JsonObject, ctx: JsonObject, b
     val ops = g.getValue("allowed_operations").jsonArray
     check(ops.isNotEmpty() && ops.distinct().size == ops.size && args.getValue("allowed_operations").jsonArray.containsAll(ops))
     return generation
+}
+
+// Presentation only; reject superseded and late responses even across reconnects.
+internal class CatalogSnapshot(private val session: OnlineReview, private val stamp: Long, private val epoch: Long,
+                               private val until: Long, private val text: String) {
+    private val created = SystemClock.elapsedRealtime()
+    fun display() = text.takeIf {
+        stamp == AlbpInbox.catalogEpoch.get() && epoch == AlbpInbox.stopEpoch.get() && AlbpInbox.stopping.get() == 0 &&
+            System.currentTimeMillis() < until && SystemClock.elapsedRealtime() - created in 0L until 15000L &&
+            ReadOwner.current() === session
+    } ?: "目录快照已失效，请重新核对。"
 }

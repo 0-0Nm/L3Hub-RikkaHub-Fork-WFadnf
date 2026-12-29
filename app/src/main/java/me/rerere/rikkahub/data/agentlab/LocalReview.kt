@@ -19,7 +19,7 @@ import me.rerere.rikkahub.data.repository.ConversationRepository
 internal object LocalReview {
     // Reference identity makes an old click unusable even if two labels are identical.
     class View(val summary: String, val lines: List<String> = emptyList(), val result: String? = null, val details: String? = null, val recovery: Set<Int> = emptySet(),
-               val workspace: ApprovalOffer? = null, val waiting: Set<Int> = emptySet())
+               val workspace: ApprovalOffer? = null, val waiting: Set<Int> = emptySet(), val catalog: CatalogSnapshot? = null)
     private data class Snapshot(val summary: String, val lines: List<String> = emptyList(),
                                 val targets: List<Target> = emptyList())
     data class Target(val row: AlbpInbox.Evidence, val live: StudioScope?, val route: PairRoute?,
@@ -69,7 +69,7 @@ internal object LocalReview {
     private var targets = emptyList<Target>()
     private var job: Job? = null
 
-    @Synchronized private fun show(snapshot: Snapshot, result: String? = null, offer: Offer? = null, index: Int = -1, workspace: ApprovalOffer? = null) {
+    @Synchronized private fun show(snapshot: Snapshot, result: String? = null, offer: Offer? = null, index: Int = -1, workspace: ApprovalOffer? = null, catalog: CatalogSnapshot? = null) {
         pendingOffer = offer?.takeIf { it.live() }
         offerIndex = index
         targets = snapshot.targets
@@ -82,7 +82,7 @@ internal object LocalReview {
                 val t = targets[i]
                 t.row.kind == "RECOVERY" && t.row.run?.phase == LocalPhase.WAITING_WORKSPACE &&
                     !t.row.stale && !t.row.stopped && t.live != null && t.live == t.row.run?.scope && t.policy != null
-            }.toSet())
+            }.toSet(), catalog)
     }
 
     @Synchronized fun start(app: Context, scope: AppScope, store: SettingsStore, chats: ConversationRepository,
@@ -103,11 +103,12 @@ internal object LocalReview {
                             val settings = store.settingsFlow.value
                             fun live() = worker?.isActive == true && onlineLease() === owner && store.settingsFlow.value == settings
                             fun refreshTarget() = live() && runBlocking { read().targets.count { it == selected } == 1 } && live()
+                            var catalog: CatalogSnapshot? = null
                             val (message, offer) = requireNotNull(owner).reviewWorkspace(AlbpInbox.shared(app), selected,
-                                choice.approval, ::live, ::refreshTarget)
+                                choice.approval, ::live, ::refreshTarget) { catalog = it }
                             val after = read()
                             if (live() && after.targets.count { it == selected } == 1 &&
-                                (offer == null || after.targets.getOrNull(index) == selected)) show(after, message, workspace = offer)
+                                (offer == null || after.targets.getOrNull(index) == selected)) show(after, message, workspace = offer, catalog = catalog)
                             else show(after, UNKNOWN)
                         } else if (choice != null) {
                             val consent = requireNotNull(choice.consent)

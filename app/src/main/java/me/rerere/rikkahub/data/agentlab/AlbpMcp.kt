@@ -51,6 +51,31 @@ internal class AlbpMcp private constructor(
         fun checked(method: String, params: JsonObject, live: () -> Boolean): JsonObject
     }
 
+    // Discovery never receives an execution handle, journal claim or generic Binder.
+    private class Catalog(val expected: StudioRun, val pair: PairRoute, val context: JsonObject,
+                          val policy: Local, val active: () -> Boolean,
+                          val exchange: (String, JsonObject, () -> Boolean) -> JsonObject) : FirstLease {
+        override val profile = AlbpSchema.PROFILE
+        override val studio = pair.studio
+        override val lab = pair.peer.instance
+        override val pairing = pair.pairing
+        override val generation = pair.peer.generation
+        override fun authorizedBridge(method: String, params: JsonObject, operation: String?) = null
+        override fun local(run: StudioRun, ctx: JsonObject) = policy
+        override fun online(run: StudioRun, route: PairRoute, ctx: JsonObject) =
+            run == expected && route == pair && ctx == context && active()
+        override fun permits(run: StudioRun, ctx: JsonObject, action: Action, grant: JsonObject?) = false
+        override fun request(run: StudioRun, ref: UUID): String? = null
+        override fun current(run: StudioRun, claim: AlbpInbox.Operation?) = claim == null && active()
+        override fun take(run: StudioRun, revision: AlbpInbox.Revision): AlbpInbox.Operation? = null
+        override fun checked(method: String, params: JsonObject, live: () -> Boolean): JsonObject {
+            check(live() && method in setOf("bridge.capabilities", "context.status", "call.issue"))
+            if (method == "call.issue") check(params.keys == setOf("ctx", "tool", "body_sha256") &&
+                params["ctx"] == context && params.text("tool") in setOf(INIT, NOTICE, LIST))
+            return exchange(method, params, live).also { check(live()) }
+        }
+    }
+
     interface Journal {
         fun request(run: StudioRun, ref: UUID): String?
         fun current(run: StudioRun, claim: AlbpInbox.Operation?): Boolean
@@ -115,6 +140,31 @@ internal class AlbpMcp private constructor(
                 return emptySet()
             return resources.filter { (name, cap) -> local.allows(name) && cap in local.capabilities &&
                 JsonPrimitive(cap) in caps.getValue("capabilities").jsonArray }.keys
+        }
+
+        fun projectScope(policy: Local, caps: JsonObject, grant: JsonObject, project: JsonObject,
+                         ctx: JsonObject, listed: Set<String>, now: Long): Set<String> {
+            if (grant["binding"] != ctx || grant.text("resource_type") != "PROJECT" ||
+                grant.text("resource_id") != project.text("project_id") || grant.text("state") != "ACTIVE" ||
+                grant.number("valid_until") <= now || grant.number("grant_generation") <= 0) return emptySet()
+            val writable = project.text("state") == "ACTIVE" && "pause_fence" !in project
+            return resources.filter { (name, cap) -> name in listed && policy.allows(name) &&
+                (writable || cap == "source.read") && cap in policy.capabilities &&
+                JsonPrimitive(cap) in caps.getValue("capabilities").jsonArray &&
+                JsonPrimitive(name) in caps.getValue("tools").jsonArray &&
+                JsonPrimitive(name) in grant.getValue("allowed_operations").jsonArray }.keys
+        }
+
+        fun relist(run: StudioRun, route: PairRoute, ctx: JsonObject, policy: Local, initialized: Boolean,
+                   active: () -> Boolean, exchange: (String, JsonObject, () -> Boolean) -> JsonObject,
+                   post: Post? = null): Set<String> {
+            val permit = Catalog(run, route, ctx, policy.copy(requestRef = null, target = null), active, exchange)
+            val client = AlbpMcp(run, route, permit, permit, post, System::nanoTime)
+            client.initialized = initialized
+            var page: Set<String>? = null
+            val response = client.guarded(ctx, null, null) { page = it }
+            check(response.status == Status.ACCEPTED && active())
+            return requireNotNull(page)
         }
 
         fun validInput(reason: String, duration: Long) = duration in 1L..28_800_000L &&
@@ -276,7 +326,9 @@ internal class AlbpMcp private constructor(
         if (!worker && action != null && action !is Action.RequestStatus) return denied
         var claim: AlbpInbox.Operation? = null
         val first = lease is FirstLease
-        if (first && (action !is Action.Request || run.phase != LocalPhase.REGISTERED)) return denied
+        val catalog = lease is Catalog
+        if (catalog && (!worker || action != null || run.phase != LocalPhase.WAITING_WORKSPACE)) return denied
+        if (first && !catalog && (action !is Action.Request || run.phase != LocalPhase.REGISTERED)) return denied
         fun connected() = (first || run.phase == LocalPhase.CREATED) && route.peer == run.scope.owner.peer &&
             route.accepts(lease) && lease.online(run, route, ctx) && journal.current(run, claim)
         if (!connected() || (bound != null && bound != ctx)) {
@@ -329,7 +381,7 @@ internal class AlbpMcp private constructor(
                 }
             }
         }
-        if (candidates.isEmpty() || (action != null && action.name !in candidates)) return denied
+        if (!catalog && candidates.isEmpty() || (action != null && action.name !in candidates)) return denied
         if (action?.grant != null && (target == null || action.grant != target.grant ||
             action.project != target.project || action.generation != target.generation)) return denied
         val resource = grant.takeIf { action?.grant != null }
@@ -425,7 +477,7 @@ internal class AlbpMcp private constructor(
         if (action is Action.Request && !requestable.containsAll(action.requested)) return denied
         if (!confirmed()) return denied
         if (action == null) {
-            publish(available)
+            publish(if (catalog) names.toSet() else available)
             return Response(Status.ACCEPTED)
         }
         if (action.name !in available) return denied

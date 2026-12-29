@@ -586,6 +586,7 @@ private fun ChatPageContent(
         var busy by remember { mutableStateOf(false) }
         var result by remember { mutableStateOf("") }
         val id = conversation.id
+        var directory by remember { mutableStateOf<me.rerere.rikkahub.data.agentlab.CatalogSnapshot?>(null) }
         var offer by remember { mutableStateOf<WorkspaceOffer?>(null) }
         var preview by remember { mutableStateOf("") }
         var refresh by remember { mutableStateOf(0) }
@@ -599,6 +600,7 @@ private fun ChatPageContent(
             if (busy) return
             busy = true
             offer = null
+            directory = null
             result = "正在核对…"
             labScope.launch {
                 try { result = block() }
@@ -614,8 +616,23 @@ private fun ChatPageContent(
                 Text("源码工作区申请 · 只读预检")
                 Text("预检不签票。登记后由 WORKER 本人手动申请；不代办、不启动模型。")
                 Text(preview.ifEmpty { "正在核对本机状态…" })
-                TextButton(enabled = !busy, onClick = { offer = null; refresh++ }) { Text("刷新预检快照") }
+                TextButton(enabled = !busy, onClick = { offer = null; directory = null; refresh++ }) { Text("刷新预检快照") }
                 if (conversation.parentConversationId != null) {
+                    TextButton(enabled = !busy, onClick = {
+                        val reader = me.rerere.rikkahub.data.agentlab.ReadOwner.current()
+                        action {
+                            val checked = labService.refreshLabDirectory(id, requireNotNull(reader))
+                            directory = checked.second
+                            checked.first
+                        }
+                    }) { Text("核对 READY 授权 / 刷新工程目录") }
+                    directory?.let { snapshot ->
+                        var label by remember(snapshot) { mutableStateOf(snapshot.display()) }
+                        LaunchedEffect(snapshot) {
+                            while (true) { kotlinx.coroutines.delay(250); label = snapshot.display() }
+                        }
+                        Text(label)
+                    }
                     TextButton(enabled = !busy, onClick = { action {
                         val checked = labService.workspaceOffer(id)
                         offer = checked
