@@ -95,6 +95,7 @@ class ToolScope(
     val workspaces: List<me.rerere.rikkahub.data.db.entity.WorkspaceEntity?>,
     val config: me.rerere.rikkahub.data.model.ConversationConfig?,
     val backupRun: Uuid?,
+    val proposalOptions: Set<String> = emptySet(),
 )
 
 class ChatTurnContext(
@@ -170,7 +171,8 @@ class ChatRequestFactory(
             settings = if (independent) scope.settings.copy(mcpServers = emptyList()) else scope.settings,
             assistant = assistant,
             model = scope.model, workspaceCwds = scope.cwd, conversationId = chat.id,
-            isSubAgentConversation = chat.parentConversationId != null, backupRun = scope.backupRun
+            isSubAgentConversation = chat.parentConversationId != null, backupRun = scope.backupRun,
+            proposalOptions = scope.proposalOptions
         ).count { it.name == name }
         if (count != (if (fallback) 0 else 1)) return "工具不可用或不唯一"
         if (scope.workspaces.any { it == null } || workspaceState(assistant) != scope.workspaces) return "工作区权限变化"
@@ -178,7 +180,8 @@ class ChatRequestFactory(
     }
 
     /** 解析本轮的助手、模型、记忆和工具；MCP 服务名不合法时抛出 InvalidMcpServerNamesException */
-    suspend fun createContext(settings: Settings, conversation: Conversation, backupRun: Uuid? = null): ChatTurnContext {
+    suspend fun createContext(settings: Settings, conversation: Conversation, backupRun: Uuid? = null,
+        proposalOptions: Set<String> = emptySet()): ChatTurnContext {
         // 模型、思考级别、搜索、工具等以会话上固定的配置为准；
         // 会话所在文件夹绑了工作区时，那一组盖在上面（工具、提醒、工作目录都跟着走）
         val binding = folderRepository.workspaceBindingOf(conversation)
@@ -191,7 +194,7 @@ class ChatRequestFactory(
             conversation.customSystemPrompt, conversation.currentMessages.lastOrNull {
                 it.role == me.rerere.ai.core.MessageRole.USER
             }?.id, settings, assistant, model, workspaceCwds.toMap(), conversation.folderId,
-            binding, workspaceState(assistant), conversation.config, backupRun)
+            binding, workspaceState(assistant), conversation.config, backupRun, proposalOptions.toSet())
         return ChatTurnContext(
             scope = scope,
             settings = settings,
@@ -210,6 +213,7 @@ class ChatRequestFactory(
             },
             tools = chatToolFactory.createTools(
                 backupRun = backupRun,
+                proposalOptions = scope.proposalOptions,
                 settings = settings,
                 assistant = assistant,
                 model = model,

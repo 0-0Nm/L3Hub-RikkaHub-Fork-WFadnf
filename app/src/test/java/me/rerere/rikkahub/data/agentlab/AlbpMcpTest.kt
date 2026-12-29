@@ -7,6 +7,18 @@ import org.junit.Test
 import java.util.UUID
 
 class AlbpMcpTest {
+    @Test fun strictPreviewRequiresExactSelfIntent() {
+        val data = """{"intent":{"workspace_type":"TEXT","reason":"inspect","duration_ms":123,"allow_rebind":false,"requested_operations":["lab_list"],"requested_capabilities":["source.read"]}}"""
+        fun parse(s: String) = AlbpMcp.proposal(s, setOf("lab_list"))
+        val i = parse(data)
+        assertEquals(listOf("lab_list"), AlbpMcp.confirmedProposal(i).requested)
+        for (bad in listOf(data.replace("123", "0"), data.replace("123", "\"123\""),
+            data.replace("source.read", "source.edit"), data.replace("lab_list", "lab_read"),
+            data.replace("\"reason\"", "\"reason\":\"other\",\"reason\""),
+            data.replace("false", "false,\"grant_id\":\"g\""), data.replace("false", "false,\"beneficiary\":{}"),
+            data.dropLast(1) + ",\"request_id\":\"r\"}")) assertTrue(runCatching { parse(bad) }.isFailure)
+    }
+
     private val peer = Peer("lab", 1)
     private val owner = Owner(UUID.randomUUID(), UUID.randomUUID(), peer)
     private val run = StudioRun(StudioScope(owner, listOf(UUID.randomUUID()), "p", "s"), Attempt("t", "r"), 1, 1, LocalPhase.CREATED)

@@ -2221,7 +2221,12 @@ class ChatService(
             val canCompress = regenerateNodeId == null ||
                 conversation.messageNodes.lastOrNull()?.id == regenerateNodeId
 
+            val invitation = invitations.value[conversationId]?.takeIf {
+                it.offer.input.run == pinned && it.intent == null && origin != GenerationRunOrigin.TOOL_APPROVAL &&
+                    conversation.parentConversationId != null && currentOffer(conversationId, it)
+            }
             val turn = requestFactory.createContext(settings, conversation,
+                proposalOptions = invitation?.offer?.options.orEmpty(),
                 backupRun = runId.takeIf { origin == GenerationRunOrigin.USER_MESSAGE && conversation.parentConversationId == null })
             senderName = if (turn.assistant.useAssistantAvatar) {
                 turn.assistant.name.ifEmpty { context.getString(R.string.assistant_page_default_assistant) }
@@ -2298,7 +2303,9 @@ class ChatService(
                     val gate: (suspend () -> Boolean)? = if (pinned == null) null else suspend {
                         workspaceWaiting(conversationId, pinned)
                     }
-                    val guarded = request.copy(workspaceWaiting = gate, admitCall = { message, call ->
+                    val guarded = request.copy(workspaceWaiting = gate, previewWorkspace = { message, call ->
+                        invitation != null && stageProposal(conversationId, invitation, turn.scope, message.id, call)
+                    }, admitCall = { message, call ->
                         val live = session.state.value
                         val permit = if (call.approvalState == ToolApprovalState.Approved)
                             permits.remove(call.toolCallId) else null
@@ -3462,10 +3469,14 @@ class ChatService(
     // lookup into permission to send the next request. No IPC or polling for status.
     private suspend fun workspaceWaiting(id: Uuid, pinned: StudioRun? = null): Boolean {
         currentCoroutineContext().ensureActive()
+        if (invitations.value[id]?.intent != null || submitting.contains(id)) return true
         val live = nativeRun(id)
         if (pinned != null && (live == null || live.copy(phase = pinned.phase) != pinned))
             throw CancellationException("原生任务已停止或变化")
         if (live == null) return false
+        if (live.phase == LocalPhase.REGISTERED && withContext(Dispatchers.IO) {
+                taskLedger.firstSlotFor(live)?.operation != null
+            }) return true // UNKNOWN: reconcile the original operation, never generate a replacement.
         if (live.phase != LocalPhase.WAITING_WORKSPACE) {
             if (live.phase.fenced) throw CancellationException("原生任务尚未接管或已停用")
             if (pinned != null && live.phase != pinned.phase) throw CancellationException("任务阶段已变化")
@@ -3538,6 +3549,69 @@ class ChatService(
         result.first to snapshot
     }
 
+    internal class Invitation(val offer: WorkspaceOffer, val epoch: Long, val start: Long,
+        val intent: kotlinx.serialization.json.JsonObject? = null, val scope: ToolScope? = null,
+        val reply: Uuid? = null, val call: UIMessagePart.Tool? = null)
+    private val invitations = MutableStateFlow<Map<Uuid, Invitation>>(emptyMap())
+    internal val workspaceInvitations = invitations.asStateFlow()
+    private val submitting = java.util.concurrent.ConcurrentHashMap.newKeySet<Uuid>()
+
+    @Synchronized private fun swapInvitation(id: Uuid, old: Invitation?, next: Invitation?): Boolean {
+        val all = invitations.value
+        if (all[id] !== old) return false
+        invitations.value = if (next == null) all - id else all + (id to next)
+        return true
+    }
+
+    internal fun declineProposal(id: Uuid, expected: Invitation) = swapInvitation(id, expected, null)
+
+    private suspend fun currentOffer(id: Uuid, item: Invitation): Boolean = withContext(Dispatchers.IO) {
+        val expected = item.offer
+        val job = currentCoroutineContext()[Job]
+        fun live() = job?.isActive == true && item.epoch == stopEpoch.get() && stoppingTasks.get() == 0 &&
+            nativeApprovalLive(item.start, android.os.SystemClock.elapsedRealtime()) && ReadOwner.current() === expected.session
+        try {
+            if (!live() || expected.slot.operation != null || expected.options.isEmpty() || workspaceInput(id) != expected.input)
+                return@withContext false
+            val fresh = expected.session.offer(taskLedger, expected.input, ::live)
+            fresh != null && fresh.slot == expected.slot && fresh.options == expected.options && live()
+        } catch (e: CancellationException) { throw e } catch (_: Exception) { false }
+    }
+
+    internal suspend fun enableProposal(id: Uuid, offer: WorkspaceOffer): Boolean {
+        val item = Invitation(offer, stopEpoch.get(), android.os.SystemClock.elapsedRealtime())
+        return currentOffer(id, item) && sessionManager.get(id)?.hasGenerationWork != true &&
+            !submitting.contains(id) && swapInvitation(id, null, item)
+    }
+
+    private suspend fun stageProposal(id: Uuid, item: Invitation, scope: ToolScope, reply: Uuid,
+        call: UIMessagePart.Tool): Boolean {
+        val intent = try { AlbpMcp.proposal(call.input, item.offer.options) } catch (_: Exception) { return false }
+        if (invitations.value[id] !== item || !currentOffer(id, item)) return false
+        currentCoroutineContext().ensureActive()
+        return swapInvitation(id, item, Invitation(item.offer, item.epoch, item.start, intent, scope, reply, call))
+    }
+
+    internal suspend fun confirmProposal(id: Uuid, item: Invitation): String {
+        val stale = "提议已失效或范围变化，未提交。"
+        if (!submitting.add(id)) return stale
+        try {
+            if (!swapInvitation(id, item, null)) return stale
+            val call = item.call ?: return stale
+            val scope = item.scope ?: return stale
+            val intent = item.intent ?: return stale
+            val chat = sessionManager.get(id)?.state?.value ?: return stale
+            val reply = chat.messageNodes.lastOrNull()?.currentMessage ?: return stale
+            val saved = reply.getTools().singleOrNull() ?: return stale
+            if (reply.id != item.reply || saved.toolCallId != call.toolCallId || saved.input != call.input ||
+                saved.toolName != "workspace_request" || !saved.isExecuted || !currentOffer(id, item) ||
+                permissionFailure(scope, chat, saved.toolName, auto = true) != null ||
+                sessionManager.get(id)?.state?.value != chat) return stale
+            val request = AlbpMcp.confirmedProposal(intent)
+            return sendWorkspace(id, item.offer, request, item)
+        } finally { submitting.remove(id) }
+    }
+
     internal suspend fun workspaceOffer(id: Uuid): WorkspaceOffer? = withContext(Dispatchers.IO) {
         val reader = ReadOwner.current() ?: return@withContext null
         val job = currentCoroutineContext()[Job]
@@ -3549,14 +3623,18 @@ class ChatService(
         }
     }
 
-    internal suspend fun sendWorkspace(id: Uuid, offer: WorkspaceOffer, request: AlbpMcp.Action.Request?): String =
+    internal suspend fun sendWorkspace(id: Uuid, offer: WorkspaceOffer, request: AlbpMcp.Action.Request?,
+        proposal: Invitation? = null): String =
         withContext(Dispatchers.IO) {
             val job = currentCoroutineContext()[Job]
             val epoch = stopEpoch.get()
             val settings = settingsStore.awaitLoaded()
             fun active() = job?.isActive == true && stopEpoch.get() == epoch && stoppingTasks.get() == 0 &&
                 sessionManager.get(id)?.hasGenerationWork != true && settingsStore.settingsFlow.value == settings &&
-                ReadOwner.current() === offer.session
+                ReadOwner.current() === offer.session && (proposal == null ||
+                    (epoch == proposal.epoch && settings == proposal.scope?.settings &&
+                        nativeApprovalLive(proposal.start, android.os.SystemClock.elapsedRealtime()) &&
+                        sessionManager.get(id)?.state?.value?.messageNodes?.lastOrNull()?.currentMessage?.id == proposal.reply))
             val verified = try {
                 offer.session.submitFirst(taskLedger, offer, request, ::active) {
                     active() && kotlinx.coroutines.runBlocking { workspaceInput(id) == offer.input } && active()
@@ -3675,6 +3753,7 @@ class ChatService(
     }
 
     private suspend fun stopStudioTasks(id: Uuid) {
+        invitations.value[id]?.let { declineProposal(id, it) }
         stoppingTasks.incrementAndGet()
         stopEpoch.incrementAndGet()
         try {

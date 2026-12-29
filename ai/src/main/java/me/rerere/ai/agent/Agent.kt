@@ -33,6 +33,8 @@ data class AgentRequest(
     val retry: RetryPolicy = RetryPolicy.NONE,
     // Native latch only. Never derived from generated text, arguments or tool output.
     val workspaceWaiting: (suspend () -> Boolean)? = null,
+    // Local preview sink only; receives raw arguments, not a parsed/re-encoded map.
+    val previewWorkspace: (suspend (UIMessage, UIMessagePart.Tool) -> Boolean)? = null,
     // Studio binds approvals to a live turn, never just the serialized Approved flag.
     val admitCall: (suspend (UIMessage, UIMessagePart.Tool) -> String?)? = null,
 )

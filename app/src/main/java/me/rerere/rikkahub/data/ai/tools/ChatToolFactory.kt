@@ -2,7 +2,7 @@ package me.rerere.rikkahub.data.ai.tools
 
 import android.content.Context
 import android.util.Log
-import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.*
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.jsonPrimitive
@@ -89,6 +89,7 @@ class ChatToolFactory(
         conversationId: Uuid? = null,
         isSubAgentConversation: Boolean = false,
         backupRun: Uuid? = null,
+        proposalOptions: Set<String> = emptySet(),
     ): List<Tool> {
         val workspaceTools = createWorkspaceTools(
             workspaceIds = assistant.allWorkspaceIds.map { it.toString() },
@@ -139,6 +140,9 @@ class ChatToolFactory(
             if (assistant.enableRecentChatsReference) {
                 addAll(createConversationTools(conversationRepository, assistant.id))
             }
+            if (isSubAgentConversation && conversationId != null && proposalOptions.isNotEmpty() &&
+                !assistant.planMode && assistant.executionPermission != me.rerere.rikkahub.data.model.ExecutionPermission.READ_ONLY &&
+                ModelAbility.TOOL in model.abilities) add(workspaceProposalTool(proposalOptions))
             addAll(workspaceTools)
             if (conversationId != null && !isSubAgentConversation &&
                 !assistant.planMode && ModelAbility.TOOL in model.abilities) {
@@ -226,4 +230,34 @@ class ChatToolFactory(
             )
         ) + output.filter { it !is UIMessagePart.Text }
     }
+}
+
+// Declaration only: even a direct executor or generic approval cannot submit a request.
+internal fun workspaceProposalTool(options: Set<String>): Tool {
+    val mapping = me.rerere.rikkahub.data.agentlab.AlbpMcp.proposalCapabilities(options)
+    fun choices(values: Collection<String>) = buildJsonObject {
+        put("type", "string")
+        putJsonArray("enum") { values.distinct().sorted().forEach { add(it) } }
+    }
+    fun selection(values: Collection<String>) = buildJsonObject {
+        put("type", "array"); put("minItems", 1); put("uniqueItems", true); put("items", choices(values))
+    }
+    val fields = buildJsonObject {
+        put("workspace_type", choices(listOf("TEXT")))
+        putJsonObject("reason") { put("type", "string"); put("minLength", 1); put("maxLength", 1024) }
+        putJsonObject("duration_ms") { put("type", "integer"); put("minimum", 1); put("maximum", 28800000) }
+        putJsonObject("allow_rebind") { put("type", "boolean") }
+        put("requested_operations", selection(mapping.keys))
+        put("requested_capabilities", selection(mapping.values))
+    }
+    return Tool(name = "workspace_request",
+        description = "Propose your own new TEXT workspace if needed. Call alone, once. Only intent; no IDs or grants. " +
+            "Use the exact capability union for chosen operations: $mapping. Reason <=1024 UTF-8 bytes. " +
+            "Local preview only. User confirmation to submit and separate USER approval required. Never retry.",
+        parameters = { me.rerere.ai.core.InputSchema.Obj(buildJsonObject {
+            putJsonObject("intent") {
+                put("type", "object"); put("additionalProperties", false); put("properties", fields)
+                putJsonArray("required") { fields.keys.forEach { add(it) } }
+            }
+        }, listOf("intent")) }, execute = { error("Native preview only") })
 }

@@ -33,6 +33,29 @@ import org.junit.Test
 import java.io.IOException
 
 class AgentLoopTest {
+    @Test fun `fresh proposal parks at preview without executor or second model step`() = runTest {
+        val raw = """{"intent":{}}"""
+        var previews = 0
+        val declaration = tool("workspace_request") { error("no generic execution") }
+        provider.stream { toolCall("p", "workspace_request", raw); finish() }
+        val done = runToEnd(request(tools = listOf(declaration)).copy(workspaceWaiting = { false },
+            admitCall = { _, _ -> null }, previewWorkspace = { _, call -> previews++; call.input == raw })).finished()
+        assertEquals(AgentFinishReason.WaitingForWorkspace, done.reason)
+        assertTrue(done.message.tool("p").isExecuted)
+        assertEquals(1, previews)
+        assertEquals(1, provider.requests.size)
+    }
+
+    @Test fun `mixed proposal batch never previews or runs siblings`() = runTest {
+        var calls = 0
+        provider.stream { toolCall("a", "read"); toolCall("p", "workspace_request"); finish() }
+        val guarded = request(tools = listOf(tool("read") { calls++; ok() }, tool("workspace_request") { calls++; ok() }))
+            .copy(workspaceWaiting = { false }, admitCall = { _, _ -> null }, previewWorkspace = { _, _ -> calls++; true })
+        assertTrue(runCatching { runToEnd(guarded) }.exceptionOrNull() is ToolReviewRequired)
+        assertEquals(0, calls)
+        assertEquals(1, provider.requests.size)
+    }
+
     @Test fun `native wait before first request never calls either provider path`() = runTest {
         for (stream in listOf(true, false)) {
             val events = runToEnd(request(stream = stream).copy(workspaceWaiting = { true }))

@@ -104,6 +104,22 @@ internal class AgentLoop(
                     val ids = current.getTools().map { it.toolCallId }
                     if (ids.any { it.isBlank() } || ids.distinct().size != ids.size) throw ToolReviewRequired("调用标识不唯一")
                 }
+                val batch = current.getTools()
+                val proposal = batch.firstOrNull { !it.isExecuted && it.toolName == "workspace_request" }
+                if (proposal != null) {
+                    // Never resume a serialized proposal or treat an Approved flag as a user gesture.
+                    val admit = request.admitCall
+                    val preview = request.previewWorkspace
+                    if (steps == 0 || batch.size != 1 || proposal.approvalState != ToolApprovalState.Auto ||
+                        request.tools.count { it.name == proposal.toolName } != 1 || request.workspaceWaiting == null ||
+                        admit == null || preview == null || admit(current, proposal) != null)
+                        throw ToolReviewRequired("工作区提议不可用")
+                    checkpoint()
+                    if (!preview(current, proposal)) throw ToolReviewRequired("工作区提议无效")
+                    updateTool(proposal.toolCallId) { it.copy(output = listOf(UIMessagePart.Text(
+                        "模型提议已送本机 Lab 预览。未提交、未授权；请用户确认或拒绝，勿重提。"))) }
+                    return finish(AgentFinishReason.WaitingForWorkspace)
+                }
                 val pending = requestApprovals(current)
                 if (pending.isNotEmpty()) return finish(AgentFinishReason.AwaitingApproval(pending))
                 executeTools()

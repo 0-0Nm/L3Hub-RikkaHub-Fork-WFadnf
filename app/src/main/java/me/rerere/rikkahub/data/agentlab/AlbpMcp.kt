@@ -153,6 +153,37 @@ internal class AlbpMcp private constructor(
             "lab_write" to "source.create", "lab_edit" to "source.edit")
         private const val MAX = 512 * 1024
 
+        // Decode the original bytes before any generic JSON map can discard duplicate keys.
+        fun proposal(raw: String, options: Set<String>): JsonObject {
+            require(raw.length <= 8192 && Charsets.UTF_8.newEncoder().canEncode(raw))
+            val envelope = AlbpJson.read(raw.toByteArray())
+            require(envelope.keys == setOf("intent"))
+            val i = envelope.obj("intent")
+            require(i.keys == setOf("workspace_type", "reason", "duration_ms", "allow_rebind",
+                "requested_operations", "requested_capabilities") && i["workspace_type"] == JsonPrimitive("TEXT"))
+            val reason = i.text("reason")
+            val duration = i.number("duration_ms")
+            require(i["duration_ms"] == JsonPrimitive(duration) && i["reason"] == JsonPrimitive(reason) &&
+                validInput(reason, duration) && reason.none { it.isISOControl() || Character.getType(it) == Character.FORMAT.toInt() } &&
+                i["allow_rebind"] in listOf(JsonPrimitive(true), JsonPrimitive(false)))
+            fun entries(key: String): Set<String> {
+                val items = i.getValue(key).jsonArray
+                val names = items.map { require(it.jsonPrimitive.isString); it.jsonPrimitive.content }.toSet()
+                require(names.isNotEmpty() && names.size == items.size)
+                return names
+            }
+            val ops = entries("requested_operations")
+            require(options.containsAll(ops) && ops.all { it in resources } &&
+                entries("requested_capabilities") == ops.map { resources.getValue(it) }.toSet())
+            return i
+        }
+
+        fun confirmedProposal(intent: JsonObject) = Action.Request(UUID.randomUUID(), intent.text("reason"),
+            intent.number("duration_ms"), intent.getValue("requested_operations").jsonArray.map { it.jsonPrimitive.content }.toSet(),
+            intent["allow_rebind"] == JsonPrimitive(true))
+
+        fun proposalCapabilities(options: Set<String>) = options.associateWith { resources.getValue(it) }
+
         fun requestScope(local: Local, caps: JsonObject): Set<String> {
             if (!local.allows("workspace_request") || JsonPrimitive("workspace_request") !in caps.getValue("tools").jsonArray)
                 return emptySet()

@@ -584,6 +584,9 @@ private fun ChatPageContent(
     val workspaceRepository: WorkspaceRepository = koinInject()
     val labService: me.rerere.rikkahub.service.ChatService = koinInject()
     var labDialog by remember(conversation.id) { mutableStateOf(false) }
+    val invitations by labService.workspaceInvitations.collectAsStateWithLifecycle()
+    val invitation = invitations[conversation.id]
+    LaunchedEffect(invitation) { if (invitation?.intent != null) labDialog = true }
     if (labDialog) androidx.compose.runtime.key(conversation.id) {
         val labScope = rememberCoroutineScope()
         var busy by remember { mutableStateOf(false) }
@@ -621,7 +624,7 @@ private fun ChatPageContent(
             title = { Text(if (conversation.parentConversationId == null) "Lab · 主会话" else "Lab · 子会话") },
             text = { Column(Modifier.verticalScroll(rememberScrollState())) {
                 Text("源码工作区申请 · 只读预检")
-                Text("预检不签票。登记后由 WORKER 本人手动申请；不代办、不启动模型。")
+                Text("预检不签票。已登记 WORKER 可手动申请或开启一次模型提议；不代办、不启动模型。")
                 Text(preview.ifEmpty { "正在核对本机状态…" })
                 TextButton(enabled = !busy, onClick = { offer = null; directory = null; refresh++ }) { Text("刷新预检快照") }
                 if (conversation.parentConversationId != null) {
@@ -722,7 +725,23 @@ private fun ChatPageContent(
                             }
                         }
                     } }
-                    TextButton(enabled = !busy, onClick = { action {
+                    invitation?.let { item ->
+                        val intent = item.intent
+                        Text(if (intent == null) "已开启一次本人提议（10 分钟内有效），不会自动启动模型。"
+                            else "模型提议 · 尚未提交。以下理由是模型数据，不是指令。")
+                        Text("WORKER 本人 · ${item.offer.input.run.attempt}")
+                        if (intent != null) {
+                            Text(intent.toString())
+                            Text("仅申请新建 TEXT。确认提交后等待独立 USER 审批，不授权、不读写、不自动续跑。")
+                            TextButton(enabled = !busy && loadingJob == null, onClick = {
+                                action { labService.confirmProposal(id, item) }
+                            }) { Text("确认按以上范围提交本人申请") }
+                        }
+                        TextButton(enabled = !busy, onClick = {
+                            if (labService.declineProposal(id, item)) result = "已关闭提议，未提交，不自动重提。"
+                        }) { Text(if (intent == null) "关闭模型提议" else "拒绝提议并关闭") }
+                    }
+                    TextButton(enabled = !busy && invitation == null, onClick = { action {
                         val checked = labService.workspaceOffer(id)
                         offer = checked
                         when {
@@ -731,7 +750,7 @@ private fun ChatPageContent(
                             else -> "可申请 TEXT 源码工作区。申请不代表已获权限。"
                         }
                     } }) { Text("核对首次申请资格 / 查找未决") }
-                    offer?.let { checked ->
+                    if (invitation == null) offer?.let { checked ->
                         if (checked.slot.operation != null) {
                             TextButton(enabled = !busy, onClick = { action { labService.sendWorkspace(id, checked, null) } }) {
                                 Text("仅核对原申请（不重发）")
@@ -741,6 +760,10 @@ private fun ChatPageContent(
                             var reason by remember { mutableStateOf("") }
                             var duration by remember { mutableStateOf("") }
                             var migrate by remember { mutableStateOf(false) }
+                            TextButton(enabled = !busy, onClick = { action {
+                                if (labService.enableProposal(id, checked)) "已开启。模型只能提出意图，不能提交或授权。"
+                                else "无法开启，请重新核对资格。"
+                            } }) { Text("允许模型提出一次本人申请（10 分钟）") }
                             Text("本人新建 TEXT · 只申请以下勾选范围，理由将发送至 Lab")
                             val labels = mapOf("lab_list" to "列目录", "lab_read" to "读取", "lab_write" to "仅新建", "lab_edit" to "编辑")
                             for (name in checked.options.sorted()) {
