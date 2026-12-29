@@ -420,7 +420,8 @@ internal class OnlineReview(
                     read("grant.status", "grant_id", grant.text("grant_id")) == grant && active()
                 val version = project.number("revision")
                 val pin = SourcePin(run, policy, ctx, grant, project, b,
-                    JsonPrimitive("source.read") in resources && JsonPrimitive("lab_list") in ops)
+                    JsonPrimitive("source.read") in resources && JsonPrimitive("lab_list") in ops,
+                    JsonPrimitive("source.read") in resources && JsonPrimitive("lab_read") in ops)
                 if (source != null) check(source.snapshot.pin == pin && source.tool in source.snapshot.scope)
                 fun settle(op: AlbpInbox.Operation): JsonObject {
                     val status = read("operation.status", "operation_id", op.id)
@@ -529,8 +530,14 @@ internal class OnlineReview(
                     val files = value["files"]?.jsonArray?.map { it.jsonPrimitive.content }
                     if (files != null) check(files.distinct() == files && files.all { AlbpMcp.pathAllowed(it) })
                     val label = files?.joinToString("\n")?.ifEmpty { "（空目录）" } ?: requireNotNull(page)
-                    publish(CatalogSnapshot(this, stamp, epoch, until, "PROJECT $projectId · v$version", pin, safe,
-                        RestrictedPage(label, source.filename, source.offset, value["nextOffset"]?.jsonPrimitive?.long, files) {
+                    val next = value["nextOffset"]?.jsonPrimitive?.long
+                    if (source.localSlice) {
+                        LocalSlice.verify(requireNotNull(source.snapshot.page), source.filename, label, next)
+                        check(files == null && confirmed())
+                    }
+                    publish(CatalogSnapshot(this, stamp, epoch, until, "PROJECT $projectId · v$version", pin,
+                        if (source.localSlice) setOf("lab_read") else safe,
+                        RestrictedPage(label, source.filename, source.offset, next, files, source.localSlice) {
                             confirmed() && db.sourceCurrent(committed, null)
                         }))
                     return "仅本页可见" to null
@@ -916,17 +923,25 @@ internal fun verifiedProject(r: JsonObject, args: JsonObject, ctx: JsonObject, b
 
 // Presentation only; reject superseded and late responses even across reconnects.
 internal class RestrictedPage(val body: String, val filename: String, val offset: Long, val next: Long?,
-                              val files: List<String>?, val recheck: () -> Boolean)
+                              val files: List<String>?, val localSlice: Boolean = false, val recheck: () -> Boolean)
 internal data class SourcePin(val run: StudioRun, val policy: AlbpMcp.Local, val ctx: JsonObject,
                               val grant: JsonObject, val project: JsonObject, val binding: JsonObject,
-                              val requestedList: Boolean = false)
+                              val requestedList: Boolean = false, val requestedRead: Boolean = false)
 internal class SourceGesture(val snapshot: CatalogSnapshot, val tool: String, val filename: String = "",
-                             val offset: Long = 0, val draft: String? = null, val preview: EditPreview? = null) {
+                             val offset: Long = 0, val draft: String? = null, val preview: EditPreview? = null,
+                             val localSlice: Boolean = false) {
+    init {
+        if (snapshot.page?.localSlice == true) require(localSlice)
+        if (localSlice) require(tool == "lab_read" && offset == 0L && draft == null && preview == null)
+    }
     fun action(project: String, grant: String, generation: Long, version: Long): AlbpMcp.Action = when (tool) {
         "lab_list" -> AlbpMcp.Action.Files(project, grant, generation)
         "lab_read" -> {
             if (offset != 0L) check(snapshot.page?.next == offset && snapshot.page.filename == filename)
-            AlbpMcp.Action.Read(project, grant, generation, filename, offset, 4096, version)
+            if (localSlice) {
+                check(snapshot.sliceEligible() && snapshot.projectId == project && snapshot.version == version)
+                LocalSlice.read(requireNotNull(snapshot.page), project, grant, generation, filename, version)
+            } else AlbpMcp.Action.Read(project, grant, generation, filename, offset, 4096, version)
         }
         "lab_edit" -> {
             val edit = requireNotNull(preview)
@@ -946,6 +961,9 @@ internal class SourceGesture(val snapshot: CatalogSnapshot, val tool: String, va
 internal class CatalogSnapshot(val session: OnlineReview, private val stamp: Long, private val epoch: Long,
                                private val until: Long, private val text: String, val pin: SourcePin,
                                val scope: Set<String>, val page: RestrictedPage? = null) {
+    fun sliceEligible() = pin.requestedRead && pin.run.scope.principalType == "WORKER" &&
+        pin.run.phase == LocalPhase.WAITING_WORKSPACE && pin.project.text("state") == "ACTIVE" &&
+        "pause_fence" !in pin.project && "lab_read" in scope && pin.policy.allows("lab_read")
     fun canListForModel() = valid() && pin.requestedList && pin.run.scope.principalType == "WORKER" &&
         pin.run.phase == LocalPhase.WAITING_WORKSPACE && pin.project.text("state") == "ACTIVE" &&
         "pause_fence" !in pin.project && "lab_list" in scope && pin.policy.allows("lab_list")
@@ -961,4 +979,22 @@ internal class CatalogSnapshot(val session: OnlineReview, private val stamp: Lon
                 (if (page != null && page.files == null && "lab_edit" in scope) 120000L else 15000L) &&
             ReadOwner.current() === session
     fun display() = if (valid()) text else "目录快照已失效，请重新核对。"
+}
+
+// No model adapter: the configured destination cannot attest to non-retention.
+internal object LocalSlice {
+    const val LIMIT = 128
+
+    fun read(from: RestrictedPage, project: String, grant: String, generation: Long,
+             filename: String, version: Long): AlbpMcp.Action.Read {
+        require(AlbpMcp.pathAllowed(filename))
+        if (from.localSlice) require(from.filename == filename && from.offset == 0L && from.files == null)
+        else require(filename in requireNotNull(from.files))
+        return AlbpMcp.Action.Read(project, grant, generation, filename, 0L, LIMIT, version)
+    }
+
+    fun verify(from: RestrictedPage, filename: String, body: String, next: Long?) {
+        require(AlbpMcp.validDraft(body) && body.codePointCount(0, body.length) in 1..LIMIT)
+        if (from.localSlice) require(from.filename == filename && from.body == body && from.next == next)
+    }
 }

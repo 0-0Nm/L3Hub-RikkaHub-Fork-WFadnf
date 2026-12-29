@@ -660,7 +660,9 @@ private fun ChatPageContent(
                         fun send(gesture: SourceGesture) = action {
                             val checked = labService.refreshLabDirectory(id, snapshot.session, gesture)
                             directory = checked.second
-                            checked.first
+                            if (!gesture.localSlice) checked.first
+                            else if (checked.second?.page?.localSlice != true) "未核实，预览已失效。"
+                            else if (page?.localSlice == true) "本次重读与上次范围一致。" else "仅读取所选文件开头。"
                         }
                         Text(snapshot.display())
                         if (snapshot.valid()) {
@@ -698,10 +700,32 @@ private fun ChatPageContent(
                                     }
                                 }
                             }
+                            if (snapshot.sliceEligible() && page != null && (page.files != null || page.localSlice)) {
+                                val destination = currentChatModel?.let {
+                                    me.rerere.rikkahub.data.agentlab.DirectoryEndpoint.select(it, setting.providers)
+                                }
+                                Text("单文件 · 本机只读，模型发送已关闭。无法核实服务方不留存正文。")
+                                Text("候选目标（未调用）：${destination?.label ?: "无可用独立模型"}\n实际发送给模型：无。")
+                                if (page.localSlice) {
+                                    val count = page.body.codePointCount(0, page.body.length)
+                                    Text("${page.filename} · v${snapshot.version} · 码点 [0, $count) · ${page.body.toByteArray().size} 字节" +
+                                        if (page.next == null) " · 已到文件末尾" else " · 后续未读取")
+                                    Text(page.body, softWrap = true, maxLines = Int.MAX_VALUE)
+                                    TextButton(enabled = !busy, onClick = {
+                                        send(SourceGesture(snapshot, "lab_read", page.filename, localSlice = true))
+                                    }) { Text("重读同一范围并逐字核对") }
+                                    TextButton(onClick = { directory = null }) { Text("关闭并丢弃预览") }
+                                } else {
+                                    Text("选一个文件，只读开头最多 ${me.rerere.rikkahub.data.agentlab.LocalSlice.LIMIT} 个 Unicode 码点，不续页。")
+                                    for (name in page.files.orEmpty()) TextButton(enabled = !busy, onClick = {
+                                        send(SourceGesture(snapshot, "lab_read", name, localSlice = true))
+                                    }) { Text("本地预览 · $name") }
+                                }
+                            }
                             if ("lab_list" in snapshot.scope) TextButton(onClick = {
                                 send(SourceGesture(snapshot, "lab_list"))
                             }) { Text("列出文件 / 新建前查重") }
-                            if ("lab_read" in snapshot.scope) TextButton(enabled = SourceMcp.pathAllowed(path), onClick = {
+                            if (page?.localSlice != true && "lab_read" in snapshot.scope) TextButton(enabled = SourceMcp.pathAllowed(path), onClick = {
                                 send(SourceGesture(snapshot, "lab_read", path))
                             }) { Text("读取首页 / 读回核对") }
                             val files = page?.files
@@ -719,7 +743,7 @@ private fun ChatPageContent(
                                     }) { Text("确认新建此文件") }
                                 } else TextButton(enabled = allowed, onClick = { confirming = path to draft }) { Text("预览新建目标") }
                             }
-                            if (page != null) {
+                            if (page != null && !page.localSlice) {
                                 Text(if (files == null) "${page.filename} · 码点 ${page.offset}" else "工程文件（${files.size}）")
                                 if (files == null && page.offset == 0L && verify == Triple(snapshot.projectId, snapshot.version, page.filename))
                                     Text(if (page.next == null && page.body == draft) "读回与新建稿逐字一致" else "读回不一致")

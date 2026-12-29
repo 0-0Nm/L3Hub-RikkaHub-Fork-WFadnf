@@ -239,6 +239,29 @@ class AlbpMcpTest {
         assertThrows(IllegalStateException::class.java) { round("""{"grant_id":"g"}""") }
         assertThrows(IllegalStateException::class.java) { round("{}", revoke = true) }
         assertThrows(IllegalStateException::class.java) { round("{}", late = true) }
+        val listed = RestrictedPage(file, "", 0, null, listOf(file)) { true }
+        fun slice(from: RestrictedPage, name: String = file) = LocalSlice.read(from, "p", "g", 2, name, 1)
+        val limited = Fake()
+        var shown = ""
+        val first = call(limited, slice(listed)) { shown = it }
+        assertEquals(AlbpMcp.Status.ACCEPTED, first.status)
+        assertEquals("🌱甲", shown)
+        assertFalse("text" in requireNotNull(first.result))
+        val only = limited.messages.single { it.text("method") == "tools/call" }.obj("params")
+        assertEquals("lab_read", only.text("name"))
+        assertEquals(file, only.obj("arguments").text("filename"))
+        assertEquals(0L, only.obj("arguments").number("offset"))
+        assertEquals(128L, only.obj("arguments").number("limit"))
+        assertFalse("business_operation_id" in limited.bindings.last())
+        val pinned = RestrictedPage(shown, file, 0, 2, null, true) { true }
+        LocalSlice.verify(pinned, file, shown, 2)
+        for (from in listOf(listed, pinned, whole(shown))) {
+            assertThrows(IllegalArgumentException::class.java) { slice(from, "other.kt") }
+        }
+        assertThrows(IllegalArgumentException::class.java) { LocalSlice.verify(pinned, file, "🌱乙", 2) }
+        assertThrows(IllegalArgumentException::class.java) { LocalSlice.verify(pinned, file, shown, null) }
+        assertThrows(IllegalArgumentException::class.java) { LocalSlice.verify(listed, file, "🌱".repeat(129), null) }
+        assertNotEquals(AlbpMcp.Status.ACCEPTED, call(Fake().apply { fault = "revoke" }, slice(pinned)) { fail() }.status)
         val read = AlbpMcp.Action.Read("p", "g", 2, "src/a.kt", 4, 2, 1)
         var body = ""
         val page = call(Fake(), read) { body = it }
