@@ -16,6 +16,111 @@ class ManualRecoveryTest {
     private val methods = AlbpSchema.recoveryMethods + setOf("context.register", "context.status", "context.rebind",
         "grant.status", "receipt.get", "operation.status")
 
+    @Test fun pendingOwnerSurvivesDatabaseReopenWithoutChangingSubmitter() {
+        val app = InstrumentationRegistry.getInstrumentation().targetContext
+        val db = UUID.randomUUID()
+        val owner = Owner(UUID.randomUUID(), UUID.randomUUID(), Peer("lab", 1))
+        val route = PairRoute(owner.peer, "studio", "pair")
+        fun ctx(id: String, gen: Int = 1) = buildJsonObject { put("context_id", id); put("context_generation", gen) }
+        val until = System.currentTimeMillis() + 600000
+        var next: JsonObject? = null
+        var move: String? = null
+        fun binding(task: String) = buildJsonObject {
+            val target = if (move == null) ctx("one") else ctx("two", 2)
+            put("task_id", task); put("latest_task_generation", if (next == null) 1 else 2)
+            put("binding_generation", if (move == null) 1 else 2); put("owner", target)
+            val gap = next != null && move == null
+            put("latest", if (gap) ctx("two") else target); put("state", if (gap) "RECOVERING" else "BOUND")
+            putJsonArray("unbound_attempts") { if (gap) add(ctx("two")) }; putJsonArray("grants") {}
+            putJsonArray("pending") { addJsonObject { put("request_id", "rq"); put("request_version", 1) } }
+            move?.let { put("last_operation_id", it) }
+        }
+        fun request() = buildJsonObject {
+            put("request_id", "rq"); put("request_version", 1); put("state", "PENDING"); put("expires_at", until)
+            put("requester", ctx("one")); put("beneficiary", ctx("one"))
+            put("effective_beneficiary", if (move == null) ctx("one") else ctx("two", 2))
+            putJsonObject("intent") {
+                put("workspace_type", "TEXT"); put("reason", "test"); put("duration_ms", 60000); put("allow_rebind", true)
+                putJsonArray("requested_operations") { add("lab_read") }; putJsonArray("requested_capabilities") { add("source.read") }
+            }
+        }
+        try {
+            val first = AlbpInbox(app, db).use { ledger ->
+                val run = ledger.register(StudioScope(owner, listOf(UUID.randomUUID()), "digest", "policy"))
+                val task = run.attempt.task
+                ledger.writableDatabase.apply {
+                    execSQL("INSERT INTO recovery(task,authority) VALUES(?,?)", arrayOf(task, binding(task).toString()))
+                    execSQL("INSERT INTO context_proofs VALUES(?,?,'old')", arrayOf(run.attempt.run, ctx("one").toString()))
+                    execSQL("INSERT INTO operations VALUES('send',?,?,'workspace_request',?,'rq',NULL,'COMMITTED','sent')",
+                        arrayOf(run.attempt.run, UUID.randomUUID().toString(), originalDigest(run, ctx("one"), route, request())))
+                    execSQL("UPDATE native_tasks SET phase='WAITING_WORKSPACE' WHERE task=?", arrayOf(task))
+                }
+                checkNotNull(ledger.lookup(task))
+            }
+            val second = AlbpInbox(app, db).use { ledger ->
+                checkNotNull(ledger.controlled(first, RecoverySource.MANUAL, "new", { true }, { true }, { it() },
+                    methods + "request.status", route) { method, p, op, guard ->
+                    check(guard())
+                    when (method) {
+                        "context.binding_status" -> binding(first.attempt.task)
+                        "context.status" -> buildJsonObject {
+                            val old = p.text("context_id") == "one"
+                            val invalid = old && move != null
+                            put("ctx", ctx(p.text("context_id"), if (move == null) 1 else 2))
+                            put("identity", if (old) registeredIdentity(first) else checkNotNull(next))
+                            put("state", if (invalid) "INVALIDATED" else "REGISTERED")
+                            putJsonArray("grant_ids") {}; putJsonArray("request_ids") { if (old == (move == null)) add("rq") }
+                        }
+                        "request.status" -> request()
+                        "operation.status" -> buildJsonObject {
+                            put("state", "COMMITTED"); put("receipt_id", if (p.text("operation_id") == "send") "sent" else "moved")
+                        }
+                        "receipt.get" -> buildJsonObject {
+                            put("receipt_id", p.getValue("receipt_id")); put("committed_at", 1)
+                            if (p.text("receipt_id") == "sent") { put("operation_id", "send"); put("request_id", "rq") }
+                            else put("operation_id", checkNotNull(move))
+                        }
+                        "context.register" -> { next = p; ctx("two") }
+                        "context.rebind" -> buildJsonObject {
+                            move = checkNotNull(op); put("previous", ctx("one", 2)); put("next", ctx("two", 2))
+                            putJsonArray("grants") {}; putJsonArray("request_ids") { add("rq") }
+                        }
+                        else -> error(method)
+                    }
+                })
+            }
+            AlbpInbox(app, db).use { ledger ->
+                assertEquals(second, ledger.lookup(first.attempt.task)); assertEquals(2L, second.taskGeneration)
+                assertEquals(LocalPhase.WAITING_WORKSPACE, second.phase)
+                assertTrue(ledger.effectiveRequest(second, "rq", ctx("one"), ctx("two", 2)))
+                assertFalse(ledger.effectiveRequest(second, "rq", ctx("two", 2), ctx("two", 2)))
+                assertNull(ledger.firstSlotFor(second))
+            }
+        } finally { app.deleteDatabase(java.io.File(app.noBackupFilesDir, "albp-$db.db").absolutePath) }
+    }
+
+    @Test fun waitingRequiresCommittedSelfAndCannotPublishOnMissingProof() {
+        val app = InstrumentationRegistry.getInstrumentation().targetContext
+        val db = UUID.randomUUID()
+        val owner = Owner(UUID.randomUUID(), UUID.randomUUID(), Peer("lab", 1))
+        val route = PairRoute(owner.peer, "studio", "pair")
+        try {
+            val task = AlbpInbox(app, db).use { ledger ->
+                val run = ledger.register(StudioScope(owner, listOf(UUID.randomUUID()), "digest", "policy"))
+                ledger.writableDatabase.execSQL("UPDATE native_tasks SET phase='WAITING_WORKSPACE' WHERE task=?", arrayOf(run.attempt.task))
+                run.attempt.task
+            }
+            AlbpInbox(app, db).use { ledger ->
+                val waiting = checkNotNull(ledger.lookup(task))
+                assertTrue(ledger.review(includeRecovery = true).first.any { it.kind == "RECOVERY" && it.run == waiting })
+                assertNull(ledger.controlled(waiting, RecoverySource.MANUAL, "new", { true }, { true }, { it() }, methods, route) {
+                    _, _, _, _ -> error("no original operation")
+                })
+                assertEquals(waiting, ledger.lookup(task)); assertTrue(waiting.phase.fenced)
+            }
+        } finally { app.deleteDatabase(java.io.File(app.noBackupFilesDir, "albp-$db.db").absolutePath) }
+    }
+
     @Test fun candidateReopensReadOnlyAndStopFencesIt() {
         val app = InstrumentationRegistry.getInstrumentation().targetContext
         val db = UUID.randomUUID()
@@ -149,7 +254,7 @@ class ManualRecoveryTest {
                 }
             }
             fun claim(connection: String) = ledger.controlled(current(), RecoverySource.MANUAL, connection,
-                { true }, { true }, { it() }, methods, rpc)
+                { true }, { true }, { it() }, methods, rpc = rpc)
             assertNull(ledger.controlled(current(), RecoverySource.AUTOMATIC, "old", { true }, { true }, { it() }, methods) {
                 _, _, _, _ -> error("no scoped preauthorization")
             })

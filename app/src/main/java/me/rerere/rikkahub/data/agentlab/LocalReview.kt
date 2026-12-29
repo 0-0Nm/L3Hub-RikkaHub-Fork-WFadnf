@@ -100,7 +100,8 @@ internal object LocalReview {
                             val phase = ledger.lookup(run.attempt.task)?.phase
                             show(after, when {
                                 done != null && currentAttempt() && ledger.boundTask(run.scope.owner.conversation) == done ->
-                                    "绑定已核实并接续；未启动模型或工具"
+                                    if (done.phase == LocalPhase.WAITING_WORKSPACE) "原申请已接续，仍等待审批；未授工程权或启动模型"
+                                    else "绑定已核实并接续；未启动模型或工具"
                                 phase == LocalPhase.BLOCKED -> "已封锁，不重试；请人工核对并重新授权"
                                 else -> "未确认接续 · 请检查连接、授权和未决事务，不自动重发"
                             })
@@ -323,10 +324,10 @@ internal object LocalReview {
         }
         val id = row.request ?: return UNKNOWN
         val record = read("request.status", "request_id", id) ?: return UNKNOWN
-        val ctx = record.obj("requester")
-        // No native delegation or rebind proof: accept only the same exact self context.
-        if (record.text("request_id") != id || record.obj("beneficiary") != ctx ||
-            (record["effective_beneficiary"] ?: ctx) != ctx) return UNKNOWN
+        val original = record.obj("requester")
+        val ctx = (record["effective_beneficiary"] ?: original).jsonObject
+        if (record.text("request_id") != id || record.obj("beneficiary") != original ||
+            (ctx != original && !ledger.effectiveRequest(run, id, original, ctx))) return UNKNOWN
         fun elapsed() = record.number("expires_at") <= System.currentTimeMillis() || record.text("state") == "EXPIRED"
         if (elapsed()) return "对端未核实 · 申请已过期"
         val detail = read("context.status", "context_id", ctx.text("context_id")) ?: return UNKNOWN
@@ -350,7 +351,7 @@ internal object LocalReview {
             if (!(selection?.withPair(::parkNow) ?: parkNow())) return UNKNOWN
             return "对端已核实 · 等待工作区，请重新核对后操作"
         }
-        if (onOffer != null && lease is AlbpClient.ReviewLease && state == "PENDING" &&
+        if (ctx == original && onOffer != null && lease is AlbpClient.ReviewLease && state == "PENDING" &&
             run.phase in setOf(LocalPhase.CREATED, LocalPhase.WAITING_WORKSPACE) && row.state == "PENDING" &&
             detail.getValue("request_ids").jsonArray.count { it == JsonPrimitive(id) } == 1 &&
             "decision_id" !in record && "grant_id" !in record && ledger.canDecide(run, row, route)) {
@@ -390,6 +391,7 @@ internal object LocalReview {
         if (row.kind == "RECOVERY") return "绑定 · 任务 ${row.key.take(12)} · 第 ${run.taskGeneration} 代 · " +
             when {
                 run.phase == LocalPhase.BLOCKED -> "已封锁，不重试，需人工重新授权"
+                run.phase == LocalPhase.WAITING_WORKSPACE -> "等待工作区 · 仅断线后手动接续原申请"
                 row.request != null -> "原事务待核对"
                 else -> "未执行 · 待手动核对"
             }

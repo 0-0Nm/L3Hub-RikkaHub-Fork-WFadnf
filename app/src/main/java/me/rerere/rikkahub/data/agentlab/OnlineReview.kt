@@ -323,7 +323,7 @@ internal class OnlineReview(
                refreshScope: () -> Boolean): StudioRun? {
         val target = consent.target
         val run = target.row.run ?: return null
-        if (!consent.take(this) || !current() || target.row.kind != "RECOVERY" || target.row.stopped ||
+        if (!consent.take(this) || !current() || target.row.kind != "RECOVERY" || target.row.key != run.attempt.task || target.row.stopped ||
             target.row.stale || target.route != route || target.transcriptDigest != digest || run.scope != target.live ||
             !instant() || !refreshScope() || !health()) return null
         return AlbpClient.recover(ledger, run, RecoverySource.MANUAL, route, Manual(run, current, refreshScope), current)
@@ -422,7 +422,7 @@ internal class OnlineReview(
                 val response = rpc(method, params)
                 val body = response.obj("result")
                 if (method == "request.status" && body["request_id"] == JsonPrimitive(id))
-                    next = "context.status" to body.obj("requester").text("context_id")
+                    next = "context.status" to (body["effective_beneficiary"] ?: body.getValue("requester")).jsonObject.text("context_id")
                 if (method == "operation.status" && body.text("state") == "COMMITTED" && "error_code" !in body)
                     next = "receipt.get" to body.text("receipt_id")
                 outcome = AlbpClient.Outcome.Reply(response)
@@ -447,6 +447,20 @@ internal fun registeredIdentity(run: StudioRun) = buildJsonObject {
     put("task_generation", run.taskGeneration); put("policy_generation", run.policyGeneration)
 }
 
+internal fun originalDigest(run: StudioRun, ctx: JsonObject, route: PairRoute, r: JsonObject): String {
+    val intent = r.obj("intent")
+    val ordered = buildJsonObject {
+        for (key in listOf("workspace_type", "reason", "duration_ms", "allow_rebind", "requested_operations", "requested_capabilities"))
+            put(key, intent.getValue(key))
+    }
+    val semantic = buildJsonArray {
+        add(route.studio); add(route.peer.instance); add(route.pairing); add(route.peer.generation)
+        add(registeredIdentity(run)); add(ctx); add("workspace_request"); add(buildJsonObject { put("intent", ordered) })
+    }
+    require(intent == ordered)
+    return PairProof.digest(semantic.toString())
+}
+
 internal class PendingWorkspace private constructor(val slot: AlbpInbox.Slot, val binding: JsonObject,
                                                     val receipt: String, val until: Long) {
     companion object {
@@ -465,16 +479,7 @@ internal class PendingWorkspace private constructor(val slot: AlbpInbox.Slot, va
             if (r.text("request_id") != id || r.number("request_version") != 1L || r.text("state") != "PENDING" ||
                 r["requester"] != ctx || r["beneficiary"] != ctx || (r["effective_beneficiary"] ?: ctx) != ctx ||
                 listOf("grant_id", "decision_id", "project_id", "workspace_id").any { it in r }) return null
-            val intent = r.obj("intent")
-            val ordered = buildJsonObject {
-                for (key in listOf("workspace_type", "reason", "duration_ms", "allow_rebind", "requested_operations", "requested_capabilities"))
-                    put(key, intent.getValue(key))
-            }
-            val semantic = buildJsonArray {
-                add(route.studio); add(route.peer.instance); add(route.pairing); add(route.peer.generation)
-                add(registeredIdentity(run)); add(ctx); add("workspace_request"); add(buildJsonObject { put("intent", ordered) })
-            }
-            if (intent != ordered || PairProof.digest(semantic.toString()) != op.revision.digest) return null
+            if (originalDigest(run, ctx, route, r) != op.revision.digest) return null
             fun binding() = read("context.binding_status", "task_id", run.attempt.task)
             val b = binding()
             val row = buildJsonObject { put("request_id", id); put("request_version", 1) }

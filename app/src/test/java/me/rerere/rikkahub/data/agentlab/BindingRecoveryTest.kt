@@ -8,15 +8,15 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class BindingRecoveryTest {
-    private class Sim : BindingRecovery.Store {
+    private class Sim(private val pendingOnly: Boolean = false) : BindingRecovery.Store {
         private val owner = Owner(UUID.randomUUID(), UUID.randomUUID(), Peer("lab", 1))
-        override var run = StudioRun(StudioScope(owner, emptyList(), "pair", "policy"),
-            Attempt("task", "r1"), 1, 1, LocalPhase.INTERRUPTED)
+        override var run = StudioRun(StudioScope(owner, if (pendingOnly) listOf(UUID.randomUUID()) else emptyList(), "pair", "policy"),
+            Attempt("task", "r1"), 1, 1, if (pendingOnly) LocalPhase.WAITING_WORKSPACE else LocalPhase.INTERRUPTED)
         override var prior: BindingRecovery.Intent? = null
         override var claim = "claim"
         override var connection = "c1"
         override var methods = AlbpSchema.recoveryMethods + setOf("context.register", "context.status", "context.rebind",
-            "grant.status", "receipt.get", "operation.status")
+            "request.status", "grant.status", "receipt.get", "operation.status")
         override var expires = Long.MAX_VALUE
         var stop = false
         var disconnectAfterRegistration = false
@@ -30,22 +30,42 @@ class BindingRecoveryTest {
         private var active = 1
         private var transfers = 0
         private var last: String? = null
-        private val identities = mutableListOf(buildJsonObject {
-            put("assistant_id", owner.agent.toString()); put("conversation_id", owner.conversation.toString())
-            put("task_id", "task"); put("run_id", "r1"); put("principal_type", "CONTROLLER")
-            put("task_generation", 1); put("policy_generation", 1)
-        })
+        private val original = run
+        private val identities = mutableListOf(registeredIdentity(run))
+        private val route = PairRoute(owner.peer, "studio", "pair")
+        var fault = ""
+        override val waiting get() = pendingOnly
+        private val first = buildJsonObject { put("context_id", "ctx1"); put("context_generation", 1) }
+        private fun application(bad: String) = buildJsonObject {
+            put("request_id", "rq"); put("request_version", if (bad == "version") 2 else 1)
+            put("requester", first); put("beneficiary", if (bad == "beneficiary") ctx(9) else first)
+            put("effective_beneficiary", if (bad == "effective" || bad == "post" && transfers > 0) ctx(9) else ctx(active))
+            put("state", if (bad in setOf("CANCELLED", "REJECTED")) bad else "PENDING")
+            put("expires_at", if (bad == "expired") 1L else 9007199254740991L)
+            putJsonObject("intent") {
+                put("workspace_type", "TEXT"); put("duration_ms", 60000); put("allow_rebind", bad != "fixed")
+                put("reason", if (bad == "intent") "changed" else "manual")
+                putJsonArray("requested_capabilities") { add("source.read") }
+                putJsonArray("requested_operations") { add("lab_read") }
+            }
+        }
+        override fun origin(id: String) = if (id != "rq" || fault == "missing") null else
+            BindingRecovery.Origin(original, first, route, "send", "sent", originalDigest(original, first, route,
+                application(if (fault == "fixed") fault else "")), 9007199254740991L)
         private fun ctx(i: Int) = buildJsonObject {
-            put("context_id", "ctx$i"); put("context_generation", if (i == active && i > 1) 2 else 1)
+            put("context_id", "ctx$i"); put("context_generation", if (pendingOnly && i < active || i == active && i > 1) 2 else 1)
         }
         private fun binding() = buildJsonObject {
             put("task_id", "task"); put("owner", ctx(active)); put("latest", ctx(identities.size))
             put("latest_task_generation", identities.size); put("binding_generation", 7 + transfers)
             put("state", if (active == identities.size) "BOUND" else "RECOVERING")
-            put("grants", JsonArray(listOf(buildJsonObject {
+            put("grants", if (pendingOnly) JsonArray(emptyList()) else JsonArray(listOf(buildJsonObject {
                 put("grant_id", "g"); put("expected_grant_generation", 3 + transfers)
             })))
-            put("pending", JsonArray(emptyList())); last?.let { put("last_operation_id", it) }
+            putJsonArray("pending") {
+                if (pendingOnly) addJsonObject { put("request_id", "rq"); put("request_version", 1) }
+                if (fault == "extra") addJsonObject { put("request_id", "zz"); put("request_version", 1) }
+            }; last?.let { put("last_operation_id", it) }
             put("unbound_attempts", JsonArray((active + 1..identities.size).map { ctx(it) }))
         }
         override fun live() = !stop && run.phase == LocalPhase.RECOVERING
@@ -88,13 +108,18 @@ class BindingRecoveryTest {
             val result = when (name) {
                 "context.status" -> buildJsonObject {
                     val i = p.text("context_id").removePrefix("ctx").toInt()
-                    put("ctx", ctx(i)); put("identity", identities[i - 1]); put("request_ids", JsonArray(emptyList()))
-                    put("state", if (i == active) "BOUND" else "REGISTERED")
-                    put("grant_ids", buildJsonArray { if (i == active || (dirty && i == 2)) add(JsonPrimitive("g")) })
+                    put("ctx", ctx(i)); put("identity", identities[i - 1]); putJsonArray("request_ids") { if (pendingOnly && i == active) add("rq") }
+                    put("state", when {
+                        i < active -> "INVALIDATED"
+                        i == active && !pendingOnly -> "BOUND"
+                        else -> "REGISTERED"
+                    })
+                    put("grant_ids", buildJsonArray { if (i == active && !pendingOnly || (dirty && i == 2)) add(JsonPrimitive("g")) })
                 }
                 "context.binding_status" -> if (disconnectAfterRegistration && run.taskGeneration == 2L && prior == null) {
                     disconnectAfterRegistration = false; return null
                 } else binding()
+                "request.status" -> application(fault)
                 "grant.status" -> buildJsonObject {
                     put("grant_id", "g"); put("grant_generation", 3 + transfers); put("binding", ctx(active))
                     put("allow_rebind", allowed); put("state", "SUSPENDED"); put("valid_until", 9007199254740991L)
@@ -113,18 +138,21 @@ class BindingRecoveryTest {
                     buildJsonObject {
                         put("previous", JsonObject(p.obj("previous") + ("context_generation" to
                             JsonPrimitive(p.obj("previous").number("context_generation") + 1))))
-                        put("next", ctx(active)); put("request_ids", JsonArray(emptyList()))
-                        put("grants", JsonArray(listOf(buildJsonObject { put("grant_id", "g"); put("grant_generation", 3 + transfers) })))
+                        put("next", ctx(active)); putJsonArray("request_ids") { if (pendingOnly) add("rq") }
+                        put("grants", if (pendingOnly) JsonArray(emptyList()) else JsonArray(listOf(buildJsonObject { put("grant_id", "g"); put("grant_generation", 3 + transfers) })))
                         if (name == "context.resume_binding") { put("binding_generation", 7 + transfers); put("receipt_id", "rc$op") }
                     }
                 }
                 "operation.status" -> buildJsonObject {
-                    if (p.text("operation_id") == last) { put("state", "COMMITTED"); put("receipt_id", "rc$last") }
+                    if (p.text("operation_id") == "send") { put("state", "COMMITTED"); put("receipt_id", "sent") }
+                    else if (p.text("operation_id") == last) { put("state", "COMMITTED"); put("receipt_id", "rc$last") }
                     else if (corroborate && p.text("operation_id") in tombstones) {
                         put("state", "FAILED"); put("error_code", "REQUEST_CANCELLED")
                     } else put("state", if (pendingStatus) "PENDING" else "UNKNOWN")
                 }
-                "receipt.get" -> buildJsonObject {
+                "receipt.get" -> if (p.text("receipt_id") == "sent") buildJsonObject {
+                    put("receipt_id", "sent"); put("operation_id", "send"); put("committed_at", 1); put("request_id", "rq")
+                } else buildJsonObject {
                     put("receipt_id", "rc$last"); put("operation_id", requireNotNull(last)); put("committed_at", 1)
                     if (prior?.method == "context.register") put("context_id", "ctx2")
                 }
@@ -154,6 +182,36 @@ class BindingRecoveryTest {
         }
     }
 
+    @Test fun pendingAdjacentAndSkipStayFenced() {
+        for (skip in listOf(false, true)) with(Sim(true)) {
+            if (skip) { disconnectAfterRegistration = true; assertNull(resume()); assertTrue(moves.isEmpty()) }
+            resume()
+            val move = moves.single()
+            assertEquals(if (skip) "context.resume_binding" else "context.rebind", move.method)
+            assertEquals(if (skip) 3L else 2L, run.taskGeneration)
+            assertEquals(LocalPhase.WAITING_WORKSPACE, run.phase)
+            assertTrue(run.phase.fenced)
+            assertEquals(skip, "intermediate" in move.params)
+            assertEquals(skip, "claim_id" in move.params)
+            assertTrue(move.params.getValue("grants").jsonArray.isEmpty())
+            assertTrue(log.count { it == "request.status" } >= 3)
+            assertFalse(log.any { it in setOf("call.issue", "grant.status", "workspace_request_status") })
+        }
+    }
+    @Test fun pendingMustMatchBeforeAndAfter() {
+        for (bad in listOf("fixed", "expired", "intent", "missing", "extra", "version", "beneficiary", "effective",
+                "REJECTED", "CANCELLED", "post")) with(Sim(true)) {
+            fault = bad; assertNull(resume()); assertEquals(bad, LocalPhase.BLOCKED, run.phase)
+            assertEquals(bad, bad == "post", "context.register" in log)
+            val count = log.size; assertNull(resume()); assertEquals(count, log.size)
+        }
+    }
+    @Test fun pendingTransferUnresolvedNeverReplays() = with(Sim(true)) {
+        lost = true; outcome = "UNKNOWN"; resume(); pendingStatus = true; resume()
+        assertEquals(LocalPhase.CHECKING, run.phase); assertFalse("context.resolve_rebind" in log)
+        pendingStatus = false; resume(); assertEquals(LocalPhase.BLOCKED, run.phase)
+        assertEquals(1, moves.size); assertEquals(1, log.count { it == "context.register" })
+    }
     @Test fun inspectionNeverResolvesOrTreatsLatestAsOwner() = with(Sim()) {
         lost = true; outcome = "UNKNOWN"; assertNull(resume()); log.clear()
         val original = prior

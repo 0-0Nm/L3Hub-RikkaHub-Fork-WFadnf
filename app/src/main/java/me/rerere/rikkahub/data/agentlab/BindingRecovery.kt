@@ -9,7 +9,12 @@ internal typealias RecoveryRpc = (String, JsonObject, String?, () -> Boolean) ->
 internal class BindingRecovery(private val store: Store, private val rpc: RecoveryRpc) {
     data class Intent(val id: String, val method: String, val params: JsonObject,
                       val before: JsonObject, val connection: String)
+    // Keep the original operation immutable. The effective owner is a separate CAS projection.
+    data class Origin(val run: StudioRun, val ctx: JsonObject, val route: PairRoute,
+                      val operation: String, val receipt: String, val digest: String, val until: Long?)
     interface Store {
+        fun origin(id: String): Origin? = null
+        val waiting: Boolean get() = false
         val claim: String
         val connection: String
         val run: StudioRun
@@ -29,7 +34,7 @@ internal class BindingRecovery(private val store: Store, private val rpc: Recove
         // Invoke inside the scheduler's exclusive transaction, not as a standalone permit.
         fun claim(expected: StudioRun, current: StudioRun?, stopped: Boolean): StudioRun? {
             if (stopped || expected != current || expected.phase !in setOf(LocalPhase.INTERRUPTED,
-                    LocalPhase.READY_TO_RESUME, LocalPhase.CHECKING)) return null
+                    LocalPhase.READY_TO_RESUME, LocalPhase.WAITING_WORKSPACE, LocalPhase.CHECKING)) return null
             return expected.copy(phase = LocalPhase.RECOVERING)
         }
     }
@@ -82,6 +87,7 @@ internal class BindingRecovery(private val store: Store, private val rpc: Recove
         require((chain.lastOrNull() ?: owner) == b["latest"] && b.number("binding_generation") > 0)
         require((chain.isEmpty() && b.text("state") == "BOUND") || (chain.isNotEmpty() && b.text("state") == "RECOVERING"))
         val runs = mutableSetOf<String>()
+        val sessions = mutableSetOf<String>()
         val first = b.number("latest_task_generation") - chain.size
         require(first > 0 && (b.items("grants").isNotEmpty() || b.items("pending").isNotEmpty()))
         (listOf(owner) + chain).forEachIndexed { i, ctx ->
@@ -91,18 +97,40 @@ internal class BindingRecovery(private val store: Store, private val rpc: Recove
             require(runs.add(run) && who == identity(run, first + i))
             if (i == chain.size) require(who == latest)
             if (i == 0) {
-                require(record.text("state") in setOf("BOUND", "INVALIDATED"))
+                val expected = if (pendingOnly(b)) "REGISTERED" else "BOUND"
+                require(record.text("state") in setOf(expected, "INVALIDATED"))
                 for ((key, field) in listOf("grants" to "grant_id", "pending" to "request_id")) {
                     val ids = record.getValue(field + "s").jsonArray.map { it.jsonPrimitive.content }
                     require(ids.sorted() == b.items(key).map { it.text(field) })
                 }
-                if (chain.isNotEmpty()) historical(who, ctx)
+                if (chain.isNotEmpty()) sessions.add(historical(who, ctx))
             } else {
                 require(record.text("state") == "REGISTERED" && record.getValue("grant_ids").jsonArray.isEmpty() &&
                     record.getValue("request_ids").jsonArray.isEmpty())
-                if (!freshCandidate || i != chain.size) historical(who, ctx)
+                if (!freshCandidate || i != chain.size) require(sessions.add(historical(who, ctx)))
             }
         }
+    }
+    private fun pendingOnly(b: JsonObject) = b.items("grants").isEmpty() && b.items("pending").isNotEmpty()
+    private var originalExpiry: Long? = null
+    private fun verifyOriginal(id: String, r: JsonObject, owner: JsonObject) {
+        val src = requireNotNull(store.origin(id))
+        require(src.run.scope == store.run.scope && src.route.peer == src.run.scope.owner.peer &&
+            src.run.attempt.task == task && src.run.taskGeneration in 1..store.run.taskGeneration &&
+            src.run.policyGeneration == store.run.policyGeneration && src.run.scope.principalType == "WORKER")
+        require(r["requester"] == src.ctx && r["beneficiary"] == src.ctx && r["effective_beneficiary"] == owner &&
+            r.number("request_version") == 1L && r.text("state") == "PENDING" &&
+            listOf("grant_id", "decision_id", "workspace_id", "project_id").none { it in r } &&
+            r.obj("intent")["allow_rebind"] == JsonPrimitive(true) &&
+            originalDigest(src.run, src.ctx, src.route, r) == src.digest)
+        val until = r.number("expires_at")
+        require((src.until ?: until) == until && (originalExpiry ?: until) == until && until > System.currentTimeMillis())
+        originalExpiry = until
+        store.expires = minOf(store.expires, until)
+        val state = request("operation.status", param("operation_id", src.operation))
+        require(state.text("state") == "COMMITTED" && "error_code" !in state && state.text("receipt_id") == src.receipt)
+        val rc = receipt(src.receipt, src.operation)
+        require(rc["request_id"] == JsonPrimitive(id) && ("context_id" !in rc || rc["context_id"] == src.ctx["context_id"]))
     }
     private fun sameResources(a: JsonObject, b: JsonObject) {
         for (key in listOf("owner", "binding_generation", "grants", "pending")) require(a[key] == b[key])
@@ -132,9 +160,18 @@ internal class BindingRecovery(private val store: Store, private val rpc: Recove
         require(b.items("grants") == op.params.items("grants").map { old ->
             JsonObject(old + ("expected_grant_generation" to JsonPrimitive(old.number("expected_grant_generation") + 1)))
         })
-        require(b.items("pending").map { it["request_id"] } == op.params.items("pending").map { it["request_id"] })
+        require(b["pending"] == op.params["pending"])
         verify(b, latest)
-        require(status(target).text("state") == "BOUND" && binding() == b)
+        if (pendingOnly(b)) {
+            for (old in listOf(op.params.obj("previous")) + op.before.items("unbound_attempts").dropLast(1)) {
+                val invalid = status(JsonObject(old + ("context_generation" to JsonPrimitive(old.number("context_generation") + 1))))
+                require(invalid.text("state") == "INVALIDATED" && invalid.getValue("grant_ids").jsonArray.isEmpty() &&
+                    invalid.getValue("request_ids").jsonArray.isEmpty())
+            }
+            permits(b)
+        }
+        val expected = if (pendingOnly(b)) "REGISTERED" else "BOUND"
+        require(status(target).text("state") == expected && binding() == b)
         store.confirm(op, b, rc)
         return b
     }
@@ -142,7 +179,10 @@ internal class BindingRecovery(private val store: Store, private val rpc: Recove
     // without a verifiable decision flag must wait for an authoritative grant.
     private fun permits(b: JsonObject) {
         val owner = b.obj("owner")
-        if (b.items("grants").isEmpty()) throw Offline()
+        if (pendingOnly(b)) {
+            // First-workspace currently issues exactly one self request. Never truncate a larger set.
+            require(b.items("pending").size == 1)
+        } else if (b.items("grants").isEmpty()) throw Offline()
         for (move in b.items("grants")) {
             val id = move.text("grant_id")
             val g = request("grant.status", param("grant_id", id))
@@ -154,6 +194,7 @@ internal class BindingRecovery(private val store: Store, private val rpc: Recove
         for (move in b.items("pending")) {
             val id = move.text("request_id")
             val r = request("request.status", param("request_id", id))
+            if (pendingOnly(b)) verifyOriginal(id, r, owner)
             if (r.text("request_id") != id || r["request_version"] != move["request_version"] ||
                 (r["effective_beneficiary"] ?: r["beneficiary"]) != owner || r.text("state") != "PENDING" ||
                 "grant_id" in r || "decision_id" in r || r.obj("intent")["allow_rebind"] != JsonPrimitive(true)) throw Offline()
@@ -210,7 +251,7 @@ internal class BindingRecovery(private val store: Store, private val rpc: Recove
         val b = binding()
         if (b != observed) throw Offline()
         if (state.text("state") == "FAILED") {
-            if (state["error_code"] == JsonPrimitive("REQUEST_CANCELLED")) error("Sealed; do not advance")
+            if (pendingOnly(before) || state["error_code"] == JsonPrimitive("REQUEST_CANCELLED")) error("Sealed; do not advance")
             throw Offline()
         }
         if (state.text("state") != "UNKNOWN" || "receipt_id" in state || "error_code" in state ||
@@ -222,7 +263,12 @@ internal class BindingRecovery(private val store: Store, private val rpc: Recove
         val result = request(resolve.method, resolve.params, resolve.id)
         require(result.text("prior_operation_id") == op.id)
         val actual = result.obj("binding")
-        require(actual.text("task_id") == task && actual.text("state") !in setOf("STOPPED", "BLOCKED"))
+        require(actual.text("task_id") == task)
+        if (result.text("outcome") == "UNKNOWN") {
+            store.confirm(resolve, actual, result)
+            error("Unknown transfer sealed")
+        }
+        require(actual.text("state") !in setOf("STOPPED", "BLOCKED"))
         if (result.text("outcome") == "ABORTED") {
             val sealedOp = request("operation.status", param("operation_id", op.id))
             if (sealedOp.text("state") != "FAILED" || sealedOp["error_code"] != JsonPrimitive("REQUEST_CANCELLED") ||
@@ -242,7 +288,7 @@ internal class BindingRecovery(private val store: Store, private val rpc: Recove
         val phase = try {
             val start = store.prior?.let { reconcile(it) } ?: binding()
             if ("unresolved_operation_id" in start) throw Offline()
-            require(store.pinned(start))
+            require(store.pinned(start) && (!store.waiting || pendingOnly(start)))
             val current = identity(store.run.attempt.run, store.run.taskGeneration)
             verify(start, current)
             historical(current, start.obj("latest"))
@@ -272,6 +318,10 @@ internal class BindingRecovery(private val store: Store, private val rpc: Recove
             require(binding() == b)
             val move = intent(if (gap.isEmpty()) "context.rebind" else "context.resume_binding", params, b)
             val result = request(move.method, params, move.id)
+            AlbpSchema.checkMove(params, result)
+            require(result.getValue("request_ids").jsonArray.toList() == b.items("pending").map { it.getValue("request_id") })
+            if (gap.isEmpty()) require("binding_generation" !in result && "receipt_id" !in result)
+            else require("receipt_id" in result && result.number("binding_generation") == b.number("binding_generation") + 1)
             val state = request("operation.status", param("operation_id", move.id))
             if (state.text("state") == "PENDING") throw Offline()
             if (state.text("state") == "UNKNOWN") throw Offline()
@@ -279,7 +329,7 @@ internal class BindingRecovery(private val store: Store, private val rpc: Recove
             val verified = moved(move, receipt(state.text("receipt_id"), move.id), next)
             permits(verified)
             if (binding() != verified || !live()) throw Offline()
-            LocalPhase.CREATED
+            if (pendingOnly(verified)) LocalPhase.WAITING_WORKSPACE else LocalPhase.CREATED
         } catch (_: Offline) {
             LocalPhase.CHECKING
         } catch (e: java.util.concurrent.CancellationException) {

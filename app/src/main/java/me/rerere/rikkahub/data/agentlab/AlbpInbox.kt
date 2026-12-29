@@ -6,6 +6,7 @@ import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.jsonArray
 import me.rerere.rikkahub.data.agentlab.BindingRecovery.Intent
 import java.io.File
 import java.util.UUID
@@ -165,6 +166,8 @@ internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpe
             PRIMARY KEY(digest,connection))""")
         db.execSQL("""CREATE TABLE IF NOT EXISTS recovery_edges(task TEXT, connection TEXT, token TEXT UNIQUE,
             unpublished INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(task,connection))""")
+        db.execSQL("""CREATE TABLE IF NOT EXISTS workspace_owner(operation TEXT PRIMARY KEY REFERENCES operations(operation),
+            effective_run TEXT NOT NULL REFERENCES native_runs(run), expiry INTEGER NOT NULL)""")
         db.execSQL("UPDATE native_tasks SET phase='CHECKING' WHERE phase='RECOVERING'")
         db.execSQL("UPDATE recovery SET token=NULL")
         db.execSQL("UPDATE operations SET phase='UNKNOWN' WHERE phase='PREPARED'")
@@ -461,6 +464,7 @@ internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpe
             return@committed false
         execSQL("UPDATE operations SET phase='COMMITTED',receipt=? WHERE operation=? AND phase='UNKNOWN'",
             arrayOf(proof.receipt, op.id))
+        execSQL("INSERT INTO workspace_owner VALUES(?,?,?)", arrayOf(op.id, slot.run.attempt.run, proof.until))
         execSQL("UPDATE recovery SET authority=? WHERE task=?", arrayOf(proof.binding.toString(), slot.run.attempt.task))
         execSQL("UPDATE native_tasks SET phase='WAITING_WORKSPACE' WHERE task=?", arrayOf(slot.run.attempt.task))
         check(live() && proof.until > System.currentTimeMillis())
@@ -590,10 +594,35 @@ internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpe
         }
     }
 
+    // At most one contiguous self notification may accompany the committed application.
+    // It stays unconsumed; every other outstanding event remains a fence.
+    private fun SQLiteDatabase.selfHint(task: String, route: PairRoute?): String? {
+        if (route == null) return null
+        return rows("""SELECT e.eid FROM events e JOIN hints h USING(eid) JOIN marks m
+            ON m.source=e.source AND m.gen=e.gen AND m.stream=e.stream
+            JOIN operations o ON o.run=e.run AND o.request_id=h.request_id JOIN runs r ON r.run=o.run
+            WHERE r.task=? AND e.task=r.task AND e.source=? AND e.gen=? AND e.seq<=m.frontier
+            AND e.signal='WORKSPACE_REQUESTED' AND h.state='PENDING' AND h.target=? AND h.pairing=?
+            AND (h.expires IS NULL OR h.expires>?) AND o.method='workspace_request' AND o.phase='COMMITTED'
+            AND o.receipt IS NOT NULL AND (h.operation='' OR h.operation=o.operation)""",
+            task, route.peer.instance, route.peer.generation, route.studio, route.pairing, System.currentTimeMillis())
+            .use { if (it.moveToFirst()) it.getString(0) else null }
+    }
+
+    fun effectiveRequest(run: StudioRun, id: String, original: JsonObject, effective: JsonObject) = committed {
+        activeIdentity(run) && run.phase == LocalPhase.WAITING_WORKSPACE && rows("""SELECT a.ctx,b.ctx FROM workspace_owner w
+            JOIN operations o USING(operation) JOIN context_proofs a ON a.run=o.run
+            JOIN context_proofs b ON b.run=w.effective_run WHERE w.effective_run=? AND o.request_id=?
+            AND o.phase='COMMITTED' AND w.expiry>?""", run.attempt.run, id, System.currentTimeMillis()).use {
+            it.moveToFirst() && AlbpJson.read(it.getString(0).toByteArray()) == original &&
+                AlbpJson.read(it.getString(1).toByteArray()) == effective
+        }
+    }
+
     // A short SQLite CAS, never a database transaction spanning Binder. Old phases cannot win again.
     fun controlled(expected: StudioRun, source: RecoverySource, connection: String,
                    authorized: () -> Boolean, labReady: () -> Boolean,
-                   publish: (() -> Boolean) -> Boolean, methods: Set<String>, rpc: RecoveryRpc): StudioRun? {
+                   publish: (() -> Boolean) -> Boolean, methods: Set<String>, route: PairRoute? = null, rpc: RecoveryRpc): StudioRun? {
         val task = expected.attempt.task
         val token = UUID.randomUUID().toString()
         val won = committed {
@@ -607,7 +636,10 @@ internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpe
                 if (!it.isNull(1)) return@committed null
                 it.getString(0)
             }
-            if (pending(task, ownOp = prior)) return@committed null
+            if (expected.phase == LocalPhase.WAITING_WORKSPACE && (route == null || route.peer != expected.scope.owner.peer ||
+                    prior != null || inventory(expected).none { it.revision.change == Change.REQUEST && it.phase == Phase.COMMITTED }))
+                return@committed null
+            if (pending(task, selfHint(task, route), prior)) return@committed null
             if (rows("SELECT 1 FROM recovery_edges WHERE task=? AND (connection=? OR unpublished=1)", task, connection)
                     .use { it.moveToFirst() }) return@committed null
             execSQL("INSERT INTO recovery_edges(task,connection,token) VALUES(?,?,?)", arrayOf(task, connection, token))
@@ -615,7 +647,8 @@ internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpe
             execSQL("UPDATE native_tasks SET phase=? WHERE task=?", arrayOf(candidate.phase.name, task))
             candidate
         } ?: return null
-        val journal = RecoveryJournal(won, source, token, connection, authorized, labReady, publish, methods)
+        val journal = RecoveryJournal(won, source, token, connection, authorized, labReady, publish, methods, route,
+            expected.phase == LocalPhase.WAITING_WORKSPACE)
         return try {
             BindingRecovery(journal, rpc).execute()
         } finally {
@@ -627,6 +660,7 @@ internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpe
         override var run: StudioRun, val source: RecoverySource, override val claim: String,
         override val connection: String, val authorized: () -> Boolean, val labReady: () -> Boolean,
         val publish: (() -> Boolean) -> Boolean, override val methods: Set<String>,
+        val route: PairRoute?, override val waiting: Boolean,
         override var expires: Long = Long.MAX_VALUE,
     ) : BindingRecovery.Store {
         private val task = run.attempt.task
@@ -635,7 +669,28 @@ internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpe
         private fun SQLiteDatabase.safe(): Boolean {
             if (!owns() || stopping.get() != 0 || !authorized() || System.currentTimeMillis() >= expires) return false
             val op = rows("SELECT prior FROM recovery WHERE task=?", task).use { it.moveToFirst(); it.getString(0) }
-            return !pending(task, ownOp = op)
+            return !pending(task, selfHint(task, route), op)
+        }
+        private var verifiedOrigin: BindingRecovery.Origin? = null
+        override fun origin(id: String): BindingRecovery.Origin? = committed {
+            val pair = route ?: return@committed null
+            check(safe())
+            val op = inventory(run).singleOrNull { it.revision.change == Change.REQUEST } ?: return@committed null
+            if (op.request != id || op.phase != Phase.COMMITTED || op.receipt == null) return@committed null
+            rows("""SELECT o.run,n.task_gen,c.ctx,w.expiry,e.ctx,r.authority FROM operations o
+                JOIN native_runs n USING(run) JOIN context_proofs c USING(run) JOIN runs t USING(run)
+                JOIN recovery r USING(task) LEFT JOIN workspace_owner w USING(operation)
+                LEFT JOIN context_proofs e ON e.run=coalesce(w.effective_run,o.run)
+                WHERE o.operation=? AND n.policy_gen=? AND t.task=? AND c.connection IS NOT NULL""",
+                op.id, run.policyGeneration, task).use { cur ->
+                if (!cur.moveToFirst() || cur.isNull(4) || cur.isNull(5)) return@use null
+                fun json(i: Int) = AlbpJson.read(cur.getString(i).toByteArray())
+                val pinned = json(5)
+                if (pinned["owner"] != json(4) || pinned.getValue("pending").jsonArray.isEmpty()) return@use null
+                val original = run.copy(attempt = Attempt(task, cur.getString(0)), taskGeneration = cur.getLong(1))
+                BindingRecovery.Origin(original, json(2), pair, op.id, op.receipt, op.revision.digest,
+                    if (cur.isNull(3)) null else cur.getLong(3)).also { verifiedOrigin = it }
+            }
         }
         override fun live() = committed { safe() }
         override fun labFenceReady() = live() && labReady()
@@ -668,6 +723,8 @@ internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpe
                     binding["owner"] == binding["latest"] && binding.text("state") == "BOUND"
                 } else {
                     val old = AlbpJson.read(c.getString(0).toByteArray())
+                    if (old.getValue("grants").jsonArray.isEmpty() && old.getValue("pending").jsonArray.isNotEmpty())
+                        return@use JsonObject(old - "unresolved_operation_id") == JsonObject(binding - "unresolved_operation_id")
                     // First resource association must independently prove a unique owner (verified below by BindingRecovery).
                     if (old.text("state") == "EMPTY") {
                         old == binding || binding.text("state") == "BOUND" && binding["owner"] == old["latest"] &&
@@ -691,6 +748,13 @@ internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpe
         override fun record(intent: Intent) = committed {
             check(safe())
             val op = intent.id
+            // Pin legacy expiry on the first fully verified write, never from a notification.
+            verifiedOrigin?.let { src ->
+                if (src.until == null) {
+                    check(expires < Long.MAX_VALUE)
+                    execSQL("INSERT OR IGNORE INTO workspace_owner VALUES(?,?,?)", arrayOf(src.operation, src.run.attempt.run, expires))
+                }
+            }
             execSQL("INSERT INTO recovery_log VALUES(?,?,?,?,?,?,?,NULL,NULL)", arrayOf(op, task, claim,
                 connection, intent.method, intent.params.toString(), intent.before.toString()))
             if (intent.method != "context.resolve_rebind") {
@@ -730,6 +794,11 @@ internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpe
                 } else {
                     execSQL("UPDATE context_proofs SET ctx=?,connection=? WHERE run=?",
                         arrayOf(binding.obj("owner").toString(), intent.connection, run.attempt.run))
+                    if (binding.getValue("grants").jsonArray.isEmpty()) {
+                        val src = checkNotNull(verifiedOrigin)
+                        check(expires < Long.MAX_VALUE && expires > System.currentTimeMillis())
+                        execSQL("INSERT OR REPLACE INTO workspace_owner VALUES(?,?,?)", arrayOf(src.operation, run.attempt.run, expires))
+                    }
                     // A crash before publication must not turn success into a second migration.
                     // Reconciled history is not a new publication on this lease.
                     if (intent.connection == connection) {
@@ -741,20 +810,20 @@ internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpe
             run = next
         }
         override fun finish(phase: LocalPhase): StudioRun? {
-            if (phase !in setOf(LocalPhase.CREATED, LocalPhase.REGISTERED)) return complete(phase)
+            if (phase !in setOf(LocalPhase.CREATED, LocalPhase.REGISTERED, LocalPhase.WAITING_WORKSPACE)) return complete(phase)
             var result: StudioRun? = null
             if (!publish { result = complete(phase); result != null }) return null
             return result
         }
         private fun complete(phase: LocalPhase): StudioRun? = committed {
             if (!owns()) return@committed null
-            if (phase in setOf(LocalPhase.CREATED, LocalPhase.REGISTERED)) {
+            if (phase in setOf(LocalPhase.CREATED, LocalPhase.REGISTERED, LocalPhase.WAITING_WORKSPACE)) {
                 if (!safe()) return@committed null
                 check(rows("SELECT 1 FROM recovery WHERE task=? AND prior IS NULL AND authority IS NOT NULL", task)
                     .use { it.moveToFirst() })
             }
             execSQL("UPDATE native_tasks SET phase=? WHERE task=?", arrayOf(phase.name, task))
-            if (phase in setOf(LocalPhase.CREATED, LocalPhase.REGISTERED)) {
+            if (phase in setOf(LocalPhase.CREATED, LocalPhase.REGISTERED, LocalPhase.WAITING_WORKSPACE)) {
                 execSQL("UPDATE recovery_edges SET unpublished=0 WHERE token=?", arrayOf(claim))
                 check(authorized() && stopping.get() == 0 && System.currentTimeMillis() < expires)
                 snapshot(task)
@@ -957,10 +1026,15 @@ internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpe
                 }
             }
         }
-        collect("""SELECT e.task AS task,e.run,e.signal,
+        // Project the original notification onto its verified successor for read-only review.
+        // The immutable event and the operation still belong to the submitting run.
+        collect("""SELECT e.task AS task,coalesce(w.effective_run,e.run),e.signal,
             CASE WHEN h.state IS NULL THEN 'LEGACY'
                  WHEN h.state='PENDING' AND e.seq>coalesce(m.frontier,0) THEN 'HELD' ELSE h.state END,
             h.target,h.pairing,h.expires,e.source,e.gen,e.eid,h.request_id,h.receipt FROM events e LEFT JOIN hints h USING(eid)
+            LEFT JOIN operations o ON e.signal='WORKSPACE_REQUESTED' AND o.run=e.run AND o.request_id=h.request_id
+                AND o.method='workspace_request' AND o.phase='COMMITTED'
+            LEFT JOIN workspace_owner w ON w.operation=o.operation AND w.effective_run IN (SELECT run FROM runs WHERE task=e.task)
             LEFT JOIN marks m ON m.source=e.source AND m.gen=e.gen AND m.stream=e.stream
             WHERE h.state IS NULL OR h.state!='CONSUMED' ORDER BY e.rowid DESC LIMIT ${limit + 1}""")
         collect("""SELECT r.task AS task,o.run,'OP',o.phase,NULL,NULL,NULL,NULL,NULL,o.operation,o.request_id,o.receipt
@@ -970,7 +1044,7 @@ internal class AlbpInbox(context: Context, databaseId: UUID? = null) : SQLiteOpe
             FROM unresolved u JOIN runs r USING(run) ORDER BY u.rowid DESC LIMIT ${limit + 1}""")
         if (includeRecovery) collect("""SELECT t.task AS task,t.active_run,'RECOVERY',n.phase,NULL,NULL,NULL,NULL,NULL,
             t.task,r.prior,NULL FROM native_tasks n JOIN tasks t USING(task) LEFT JOIN recovery r USING(task)
-            WHERE t.stopped=0 AND n.phase IN ('INTERRUPTED','READY_TO_RESUME','CHECKING','BLOCKED')
+            WHERE t.stopped=0 AND n.phase IN ('INTERRUPTED','READY_TO_RESUME','CHECKING','BLOCKED','WAITING_WORKSPACE')
             ORDER BY n.rowid DESC LIMIT ${limit + 1}""")
         result.toList() to more
     }
