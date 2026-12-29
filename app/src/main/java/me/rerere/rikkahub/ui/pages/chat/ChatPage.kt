@@ -196,6 +196,8 @@ import me.rerere.rikkahub.ui.components.ai.rememberModelListState
 import me.rerere.rikkahub.ui.components.message.ConversationUsageDetails
 import me.rerere.rikkahub.ui.components.message.tools.LocalToolDetailHost
 import me.rerere.rikkahub.ui.components.message.tools.ToolDetailHostState
+import me.rerere.rikkahub.service.askTurns
+import me.rerere.rikkahub.service.AskTurn
 import me.rerere.rikkahub.ui.components.message.AskFocus409
 import me.rerere.rikkahub.ui.components.message.LocalAskFocus409
 import me.rerere.rikkahub.ui.context.LocalASRState
@@ -1084,7 +1086,15 @@ private fun ChatPageContent(
         currentMessages.lastOrNull { it.role == MessageRole.ASSISTANT }
     }
     // Only the active assistant turn owns the composer. Old branch cards must not hide it.
-    val askCall = remember(lastAssistantMessage) { activeAskCall(lastAssistantMessage) }
+    val asks = remember(conversation) { conversation.askTurns() }
+    val askCall = asks.firstOrNull { it.current }?.tool?.toolCallId
+    var busyQuestion by remember(conversation.id) { mutableStateOf<AskTurn?>(null) }
+    fun openSendChoices() {
+        if (busySendSubmitting) return
+        busyQuestion = asks.singleOrNull { it.canInterrupt }
+        busySendSnapshot = inputState.captureSendSnapshot(conversation.id)
+    }
+    var interruptAsk by remember(conversation.id) { mutableStateOf<Pair<AskTurn, ComposerSendSnapshot>?>(null) }
     val voice409 by vm.voiceSession.state.collectAsStateWithLifecycle()
     val asr409 by LocalASRState.current.state.collectAsStateWithLifecycle()
     val focusAllowed = askCall != null && !inputState.isEditing() &&
@@ -1094,8 +1104,15 @@ private fun ChatPageContent(
     val inlineVisible = remember(conversation.id, lastAssistantMessage?.id, askCall, focusAllowed) {
         mutableStateOf(false)
     }
-    val askUi = remember(conversation.id, lastAssistantMessage?.id, askCall, focusAllowed, showComposer) {
-        AskFocus409(conversation.id.toString(), if (focusAllowed) askCall.orEmpty() else "", showComposer, inlineVisible) {
+    val askUi = remember(conversation.id, asks, lastAssistantMessage?.id, askCall, focusAllowed, showComposer) {
+        AskFocus409(conversation.id.toString(), if (focusAllowed) askCall.orEmpty() else "", showComposer, inlineVisible,
+            asks, { target, answer, reason ->
+                scope.launch {
+                    if (!labService.resolveAsk(target, answer, reason).await()) {
+                        toaster.show("未保存：请检查会话、运行状态和工作区，草稿已保留", type = ToastType.Error)
+                    } else if (!target.current) toaster.show("已关闭旧提问，未续接；请检查队列")
+                }
+            }) {
             showComposer = !showComposer
         }
     }
@@ -1231,7 +1248,7 @@ private fun ChatPageContent(
         hasText = inputState.textContent.text.isNotBlank(),
         hasAttachments = inputState.messageContent.isNotEmpty(),
         editing = inputState.isEditing(),
-        longPress = longPress,
+        longPress = longPress || conversation.isAwaitingToolApproval,
     )
 
     // 发送入口：模型、上下文门限检查都走这里
@@ -1239,7 +1256,7 @@ private fun ChatPageContent(
         if (busyAction() == BusyComposerAction.TEMPORARY) {
             submitBusyGuidance(inputState.captureSendSnapshot(conversation.id))
         } else if (busyAction() == BusyComposerAction.CHOOSER) {
-            if (!busySendSubmitting) busySendSnapshot = inputState.captureSendSnapshot(conversation.id)
+            openSendChoices()
         } else if (currentChatModel == null) {
             toaster.show(context.getString(R.string.media_creation_page_select_model_first), type = ToastType.Error)
         } else if (contextLimitBlocksSend && assistant.autoCompress) {
@@ -1258,7 +1275,16 @@ private fun ChatPageContent(
             toaster.show(contextLimitMessage, type = ToastType.Error)
             if (contextLimitBlocksSend) return@interject
         }
-        if (vm.handleMessageSend(snapshot.parts, interject = true)) {
+        if (busyQuestion != null || conversation.isAwaitingToolApproval || latestConversation.isAwaitingToolApproval) {
+            val target = busyQuestion?.takeIf { it.shown.messageNodes == latestConversation.messageNodes }
+            if (target == null || currentChatModel == null) {
+                toaster.show("请先处理其他审批、旧提问或模型设置，消息和附件已保留", type = ToastType.Error)
+            } else interruptAsk = target to snapshot
+            return@interject
+        }
+        if (!vm.handleMessageSend(snapshot.parts, interject = true)) {
+            toaster.show("未能打断，消息和附件已保留", type = ToastType.Error)
+        } else {
             clearAcceptedComposerSnapshot(snapshot)
             scope.launch {
                 delay(100.milliseconds)
@@ -1374,7 +1400,7 @@ private fun ChatPageContent(
             onSendClick = sendInput,
             onLongSendClick = {
                 if (busyAction(longPress = true) == BusyComposerAction.CHOOSER) {
-                    if (!busySendSubmitting) busySendSnapshot = inputState.captureSendSnapshot(conversation.id)
+                    openSendChoices()
                     return@ChatInput
                 }
                 if (contextLimitReached) {
@@ -1917,6 +1943,29 @@ private fun ChatPageContent(
             )
         }
 
+        interruptAsk?.let { (target, snapshot) ->
+            androidx.compose.material3.AlertDialog(
+                onDismissRequest = { interruptAsk = null },
+                title = { Text("取消这次提问并立即发送？") },
+                text = { Text("提问 ${target.tool.toolCallId.take(80)}：${target.tool.input.take(240)}\n不会提交问题答案。") },
+                dismissButton = { TextButton(onClick = { interruptAsk = null }) { Text("保留提问") } },
+                confirmButton = {
+                    TextButton(onClick = {
+                        if (interruptAsk != null && !busySendSubmitting && composerOwnerActive.value) {
+                            interruptAsk = null
+                            busySendSubmitting = true
+                            scope.launch {
+                                try {
+                                    if (labService.resolveAsk(target, null, "用户打断", snapshot.parts).await()) {
+                                        clearAcceptedComposerSnapshot(snapshot)
+                                    } else toaster.show("打断受阻，请检查工作区和审批；消息和附件已保留", type = ToastType.Error)
+                                } finally { busySendSubmitting = false }
+                            }
+                        }
+                    }) { Text("取消提问并发送") }
+                },
+            )
+        }
         busySendSnapshot?.let { snapshot ->
             BusySendDialog(
                 snapshot = snapshot,

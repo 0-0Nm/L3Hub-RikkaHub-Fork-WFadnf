@@ -456,6 +456,8 @@ internal data class AskFocus409(
     val callId: String,
     val showChat: Boolean,
     val inlineVisible: androidx.compose.runtime.MutableState<Boolean>,
+    val turns: List<me.rerere.rikkahub.service.AskTurn>,
+    val resolve: (me.rerere.rikkahub.service.AskTurn, String?, String) -> Unit,
     val toggle: () -> Unit,
 )
 
@@ -498,7 +500,9 @@ private fun ChainOfThoughtScope.AskUserToolStep(
     val store = QuestionDrafts.prefs(LocalContext.current)
     val call = focus?.conversationId?.takeIf { it.isNotBlank() && tool.toolCallId.isNotBlank() }
         ?.let { QuestionDrafts.key(it, messageKey, tool.toolCallId) }
-    val matchingFocus = focus?.takeIf { call != null && it.callId == tool.toolCallId }
+    val candidates = focus?.turns.orEmpty().filter { it.key == messageKey && it.tool == tool }
+    val turn = candidates.singleOrNull() ?: candidates.singleOrNull { it.tool === tool }
+    val matchingFocus = focus?.takeIf { turn?.current == true && call != null && it.callId == tool.toolCallId }
     val validIds = questions.isNotEmpty() && questions.all { it.id.isNotBlank() } &&
         questions.distinctBy { it.id }.size == questions.size
     var answers by remember(call, questions, isPending) {
@@ -524,13 +528,13 @@ private fun ChainOfThoughtScope.AskUserToolStep(
         // Update the process snapshot immediately; disk writes are asynchronous.
         store.edit().putString(call, raw).apply()
     }
-    var confirmCancel by remember(call) { mutableStateOf(false) }
+    var confirmCancel by remember(call, turn) { mutableStateOf(false) }
     if (confirmCancel && isPending && onToolApproval != null) {
         ToolDenyReasonDialog(
             onDismiss = { confirmCancel = false },
             onConfirm = { reason ->
                 confirmCancel = false
-                onToolApproval(tool.toolCallId, false, reason)
+                if (turn != null) focus?.resolve?.invoke(turn, null, reason)
             },
         )
     }
@@ -647,6 +651,9 @@ private fun ChainOfThoughtScope.AskUserToolStep(
                 }
 
                 if (isPending && onToolAnswer != null) {
+                    if (turn?.current != true) {
+                        Text("旧提问或调用冲突：不能续答。取消只关闭这一项，不会发送答案。", color = MaterialTheme.colorScheme.error)
+                    }
                     if (!validIds) {
                         Text("问题 ID 缺失或重复，请取消后重试", color = MaterialTheme.colorScheme.error)
                     }
@@ -656,7 +663,7 @@ private fun ChainOfThoughtScope.AskUserToolStep(
                         verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
                         if (onToolApproval != null) {
-                            TextButton(onClick = { confirmCancel = true }) {
+                            TextButton(enabled = turn != null, onClick = { confirmCancel = true }) {
                                 Text(stringResource(R.string.cancel))
                             }
                         }
@@ -690,9 +697,9 @@ private fun ChainOfThoughtScope.AskUserToolStep(
                                         }
                                     })
                                 }
-                                onToolAnswer(tool.toolCallId, answerPayload.toString())
+                                if (turn != null) focus?.resolve?.invoke(turn, answerPayload.toString(), "")
                             },
-                            enabled = validIds && questions.all { q ->
+                            enabled = turn?.current == true && validIds && questions.all { q ->
                                 !answers[q]?.field?.text.isNullOrBlank() ||
                                     (q.selectionType == "multi" && !answers[q]?.selected.isNullOrEmpty())
                             },

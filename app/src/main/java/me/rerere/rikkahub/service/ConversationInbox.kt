@@ -25,7 +25,7 @@ data class QueuedMessage(
     // 系统自动生成的通知（后台子代理回投），不是用户输入
     val notice: Boolean = false,
     // 关闭消息队列时提交的消息：只在收件箱里过渡到派发，界面别把它当成「排队中」。
-    // 它照样可能碰上等审批，由 dispatchInbox 在关闭队列时整体放行（新一轮开头会取消待审批的工具）
+    // 冷加载发现审批时恢复为可见的暂停项。
     val sentWithoutQueue: Boolean = false,
     // Explicit send-after-current choice: queue-off approval interruption does not apply to it.
     val afterCurrent: Boolean = false,
@@ -112,6 +112,14 @@ class ConversationInbox {
                 liveGuidanceTransfer = liveGuidanceTransfer,
             ),
         )
+    }
+
+    @Synchronized
+    internal fun holdForReview(item: QueuedMessage) {
+        item.reply?.completeExceptionally(IllegalStateException("请先处理等待中的工具"))
+        if (item.reply != null) return
+        val current = state.value
+        mutableState.value = current.copy(paused = true, items = listOf(item.copy(sentWithoutQueue = false)) + current.items)
     }
 
     /** 插话用：插到队首，生成任务结束后第一个被派发 */

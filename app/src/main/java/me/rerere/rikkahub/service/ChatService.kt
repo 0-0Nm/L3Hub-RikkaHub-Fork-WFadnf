@@ -894,6 +894,10 @@ class ChatService(
                 reportContextLimit(conversationId)
                 return@synchronized false
             }
+            if (interject && (!session.isInitialized || session.state.value.isAwaitingToolApproval)) {
+                addError(IllegalStateException("请等待加载完成并明确处理提问或审批，未发送"), conversationId)
+                return@synchronized false
+            }
             // 关掉消息队列后，用户消息一条都不进队列：能发就当场发，发不了就拒绝，
             // 由调用方把内容留在输入框里（语音消息和系统回投也走这里，见 sendWithoutQueue）
             if (!settingsStore.settingsFlow.value.enableMessageQueue) {
@@ -922,7 +926,7 @@ class ChatService(
      * 消息队列关闭时的发送：不排队等这一轮结束。
      *
      * - 正在生成或压缩上下文：打断当前任务，立刻发（压缩随这一轮一起取消）
-     * - 等工具审批：同样打断，审批中的工具会标成取消
+     * - 等待工具审批：拒绝隐式打断
      * - 系统回投（子代理结果）：不是用户输入，忙时交回调用方保留，不为它打断任何东西
      * - 其余情况：立即派发
      */
@@ -946,6 +950,10 @@ class ChatService(
             awaitingApproval = session.state.value.isAwaitingToolApproval,
         )) {
             UnqueuedSend.DeferNotice -> false
+            UnqueuedSend.Blocked -> {
+                reportUnqueueableSend(conversationId, R.string.chat_page_voice_tool_approval)
+                false
+            }
 
             UnqueuedSend.Interrupt -> {
                 // 排在队尾：关掉队列后连发两条时顺序不能反过来，旧消息也按提交顺序先走
@@ -1676,6 +1684,11 @@ class ChatService(
             try {
                 ensureInitialized(session)
                 checkWorkspace(session)
+                if (session.state.value.isAwaitingToolApproval) {
+                    session.inbox.holdForReview(queued)
+                    reportUnqueueableSend(conversationId, R.string.chat_page_voice_tool_approval)
+                    return@launchGenerationJob
+                }
                 if (!queued.notice) { interactive[session] = true; resumeReceipts(session.id) }
                 finishInterruptedPendingTools(session)
 
@@ -1981,7 +1994,58 @@ class ChatService(
             reviewError(owner, "任务或调用变化")
             return
         }
-        resolveApproval(ticket.chat, ticket.call.toolCallId, allow, "", null, ticket, owner)
+        resolveApproval(ticket.chat, ticket.call.toolCallId, allow, "", ticket, owner)
+    }
+
+    internal fun resolveAsk(turn: AskTurn, answer: String?, reason: String,
+                            send: List<UIMessagePart>? = null): CompletableDeferred<Boolean> {
+        val done = CompletableDeferred<Boolean>()
+        val id = turn.shown.id
+        val session = sessionManager.get(id) ?: return done.apply { complete(false) }
+        synchronized(session) {
+            if (session.hasGenerationWork || !session.isInitialized ||
+                session.state.value.messageNodes != turn.shown.messageNodes ||
+                (send != null && (send.isEmptyInputMessage() || !turn.canInterrupt || !canEnqueueAfterCurrent(session)))) {
+                return done.apply { complete(false) }
+            }
+            val job = launchGenerationJob(id, keepAliveInBackground = turn.current) {
+                try {
+                    checkWorkspace(session)
+                    val settings = settingsStore.awaitLoaded()
+                    val parts = send?.replaceUserRegexes(settings.getStoredAssistantOf(session.state.value))
+                    if (parts != null) check(!parts.isEmptyInputMessage() && settings.getChatModelOf(session.state.value) != null)
+                    checkWorkspace(session)
+                    val saved = session.commitAsk(turn, answer, reason, parts) ?: return@launchGenerationJob
+                    if (turn.tool.toolCallId.isNotBlank() && turn.message.getTools().count {
+                            it.toolCallId == turn.tool.toolCallId } == 1) {
+                        QuestionDrafts.prefs(context).edit().remove(QuestionDrafts.key(
+                            id.toString(), turn.key, turn.tool.toolCallId)).apply()
+                    }
+                    done.complete(true)
+                    if (!turn.current) {
+                        session.inbox.pause()
+                        receiptStops.edit().putBoolean(id.toString(), true).apply()
+                        return@launchGenerationJob
+                    }
+                    if (saved.isAwaitingToolApproval) return@launchGenerationJob
+                    checkWorkspace(session)
+                    check(session.state.value.messageNodes == saved.messageNodes)
+                    if (parts != null) {
+                        interactive[session] = true
+                        resumeReceipts(id)
+                    }
+                    val origin = if (parts == null) GenerationRunOrigin.TOOL_APPROVAL else GenerationRunOrigin.USER_MESSAGE
+                    if (runTurn(session, origin = origin) == TurnResult.Failed) reviewError(id, "已保存，续接失败")
+                    _generationDoneFlow.emit(id)
+                } catch (e: Exception) {
+                    if (e is CancellationException) throw e
+                    reportFailure(session, e, R.string.error_title_tool_approval)
+                }
+            }
+            job.invokeOnCompletion { done.complete(false) }
+            session.setJob(job, cancelPrevious = false)
+        }
+        return done
     }
 
     fun handleToolApproval(
@@ -1991,14 +2055,14 @@ class ChatService(
         reason: String = "",
         answer: String? = null,
     ) {
-        // ID-only routes may decline or answer questions, never authorize execution.
-        if (approved && answer == null) return
-        resolveApproval(conversationId, toolCallId, approved, reason, answer, null)
+        // A bare id cannot identify a question, even for cancellation.
+        if (approved || answer != null) return
+        resolveApproval(conversationId, toolCallId, approved, reason, null)
     }
 
     private fun resolveApproval(
         conversationId: Uuid, toolCallId: String, approved: Boolean, reason: String,
-        answer: String?, ticket: NativeTicket?, owner: Uuid = conversationId,
+        ticket: NativeTicket?, owner: Uuid = conversationId,
     ) {
         val session = sessionManager.getOrCreate(conversationId)
         synchronized(session) {
@@ -2017,7 +2081,6 @@ class ChatService(
                         ensureInitialized(session)
                         checkWorkspace(session)
                         val newApprovalState = when {
-                            answer != null -> ToolApprovalState.Answered(answer)
                             approved -> ToolApprovalState.Approved
                             else -> ToolApprovalState.Denied(reason)
                         }
@@ -2033,7 +2096,7 @@ class ChatService(
                             if (ticket != null && !ticket.matches(chat)) return@tryUpdate null
                             val pending = chat.messageNodes.lastOrNull()?.currentMessage?.getTools()
                                 ?.singleOrNull { it.toolCallId == toolCallId && it.isPending } ?: return@tryUpdate null
-                            if (answer != null && pending.toolName != "ask_user") return@tryUpdate null
+                            if (pending.toolName == "ask_user") return@tryUpdate null
                             if (newApprovalState == ToolApprovalState.Approved &&
                                 (ticket == null || !ticket.live() || chat !== checked ||
                                     approvalSettingsFailure(ticket.scope.settings, settingsStore.settingsFlow.value,
@@ -2050,7 +2113,6 @@ class ChatService(
                         session.flush()
                         if (!currentCoroutineContext().isActive) throw CancellationException("approval interrupted")
                         NativeApprovals.record(updated, toolCallId, ticket?.takeIf { approved })
-                        QuestionDrafts.remove(context, conversationId.toString(), toolCallId)
 
                         // Only continue generation when all pending tools are handled
                         if (!updated.isAwaitingToolApproval) {
@@ -2414,7 +2476,7 @@ class ChatService(
     }
 
     private suspend fun finishInterruptedPendingTools(session: ConversationSession) {
-        session.tryUpdate { it.cancelInterruptedTools() }
+        session.tryUpdate { if (it.isAwaitingToolApproval) null else it.cancelInterruptedTools() }
         session.flush()
     }
 

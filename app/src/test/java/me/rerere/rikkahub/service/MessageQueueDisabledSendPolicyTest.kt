@@ -26,10 +26,9 @@ class MessageQueueDisabledSendPolicyTest {
     }
 
     @Test
-    fun `pending tool approval is interrupted instead of queued`() {
-        // 等审批同样是「占着这一轮」：发送要能立刻开新一轮，审批中的工具交给新一轮开头取消
-        assertEquals(UnqueuedSend.Interrupt, decide(awaitingApproval = true))
-        assertEquals(UnqueuedSend.Interrupt, decide(hasJob = true, awaitingApproval = true))
+    fun `pending tool approval blocks implicit interruption`() {
+        assertEquals(UnqueuedSend.Blocked, decide(awaitingApproval = true))
+        assertEquals(UnqueuedSend.Blocked, decide(hasJob = true, awaitingApproval = true))
     }
 
     @Test
@@ -64,9 +63,8 @@ class MessageQueueDisabledSendPolicyTest {
     }
 
     @Test
-    fun `queue off lets user input skip a pending tool approval`() {
-        // 关闭队列后用户接着发消息 = 不要那半截了，派发时由新一轮开头取消待审批的工具
-        assertTrue(canDispatch(queueEnabled = false, awaitingApproval = true, hasUserMessage = true))
+    fun `queue off still waits for approval`() {
+        assertFalse(canDispatch(queueEnabled = false, awaitingApproval = true, hasUserMessage = true))
         // 只有通知在等时仍然让路
         assertFalse(canDispatch(queueEnabled = false, awaitingApproval = true, hasUserMessage = false))
     }

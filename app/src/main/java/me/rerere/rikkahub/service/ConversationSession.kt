@@ -14,6 +14,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import me.rerere.ai.ui.UIMessage
+import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.finishReasoning
 import me.rerere.rikkahub.data.ai.liveGuidanceRequestMessages
 import me.rerere.rikkahub.data.model.ArchivedLiveGuidance
@@ -100,6 +101,26 @@ class ConversationSession(
             synchronized(this) {
                 _state.value = conversation
                 isInitialized = true
+            }
+        }
+    }
+
+    // Never expose a resolved question (or its replacement USER turn) before disk accepts it.
+    internal suspend fun commitAsk(turn: AskTurn, answer: String?, reason: String,
+                                   send: List<UIMessagePart>? = null): Conversation? = writeMutex.withLock {
+        if (!isInitialized || !existsInDatabase) return@withLock null
+        val prepare = store.prepareWrite()
+        val before = state.value
+        val next = prepare(turn.change(before, answer, reason, send) ?: return@withLock null)
+        withContext(NonCancellable) {
+            store.write(previous = lastWritten, current = next)
+            lastWritten = next
+            tryUpdate { live ->
+                when {
+                    live === before -> next
+                    live.messageNodes == before.messageNodes -> live.copy(messageNodes = next.messageNodes)
+                    else -> null // a competing history edit must never receive this continuation
+                }
             }
         }
     }
