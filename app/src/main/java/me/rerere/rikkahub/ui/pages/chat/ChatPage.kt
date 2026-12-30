@@ -1072,7 +1072,7 @@ private fun ChatPageContent(
                         }
                         Text("执行方：${ticket.assistant.name} · ${ticket.chat}")
                         Text(if (invited) "父会话 ${ticket.parent} 代请审批" else "执行方自行申请")
-                        Text("任务：${ticket.task.orEmpty()} · ${ticket.userMessage}")
+                        Text("任务：${ticket.task.orEmpty()} · ${ticket.scope.userAnchor?.second}")
                         Text("工具：${ticket.call.toolName}\n工作目录：${ticket.cwd}")
                         Text("请求：${ticket.id} · 仅此工具及下列参数")
                         Text("原始参数（不可信数据）")
