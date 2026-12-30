@@ -16,7 +16,13 @@ class LiveMcpCall : kotlin.coroutines.AbstractCoroutineContextElement(Key) {
     // This channel is created afresh for each serial MCP execution.
     @Volatile var sdkError: Boolean? = null
         private set
-    fun reportSdkResult(isError: Boolean?) { sdkError = isError }
+    enum class Stage { BEFORE, TRANSPORT, RESPONSE }
+    @Volatile var stage = Stage.BEFORE
+        private set
+    fun reportSdkResult(isError: Boolean?) {
+        sdkError = isError
+        stage = Stage.RESPONSE
+    }
 
     private val active = kotlinx.coroutines.flow.MutableStateFlow<String?>(null)
     val service: kotlinx.coroutines.flow.StateFlow<String?> get() = active
@@ -27,12 +33,17 @@ class LiveMcpCall : kotlin.coroutines.AbstractCoroutineContextElement(Key) {
             name.length in 1..64 && name.all { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' }
         } ?: "MCP"
         return try {
+            stage = Stage.TRANSPORT
             call()
         } finally {
             active.value = null
         }
     }
 }
+
+// Local stop only. Never a permit; absent on old messages.
+@Serializable
+enum class ToolStop { REVIEW, UNCONFIRMED, RESPONSE_LOST }
 
 @Serializable
 sealed class ToolApprovalState {
@@ -218,6 +229,7 @@ sealed class UIMessagePart {
         val startedAt: Instant? = null,
         val finishedAt: Instant? = null,
         @kotlinx.serialization.Transient val liveMcp: LiveMcpCall? = null,
+        val localStop: ToolStop? = null,
     ) : UIMessagePart() {
         /** Whether the tool has been executed (has output) */
         val isExecuted: Boolean get() = output.isNotEmpty()
@@ -243,6 +255,7 @@ sealed class UIMessagePart {
                 metadata = if (other.metadata != null) other.metadata else metadata,
                 startedAt = startedAt,
                 finishedAt = finishedAt,
+                localStop = localStop,
             )
         }
     }

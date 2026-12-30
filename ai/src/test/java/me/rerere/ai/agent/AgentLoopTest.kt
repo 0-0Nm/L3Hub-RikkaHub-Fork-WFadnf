@@ -20,6 +20,8 @@ import me.rerere.ai.provider.Provider
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.provider.TextGenerationParams
 import me.rerere.ai.provider.TextGenerationResult
+import me.rerere.ai.ui.LiveMcpCall
+import me.rerere.ai.ui.ToolStop
 import me.rerere.ai.ui.StreamChunk
 import me.rerere.ai.ui.ToolApprovalState
 import me.rerere.ai.ui.UIMessage
@@ -54,10 +56,11 @@ class AgentLoopTest {
         val req = request(messages = listOf(message), tools = listOf(local))
         val denied = runCatching { runToEnd(req.copy(admitCall = { _, _ -> "expired" })) }
         assertTrue(denied.exceptionOrNull() is ToolReviewRequired && observed.isEmpty())
-        provider.stream { text("done"); finish() }
-        val events = runToEnd(req)
+        // Even a wrapper swallowing a transport failure cannot turn it into success.
+        val stopped = stopSnapshot(req)
         assertEquals(listOf<String?>(null) + List(5) { listOf("MCP", null) }.flatten(), observed)
-        assertNull(events.finished().message.tool("call-1").liveMcp)
+        assertNull(stopped.tool("call-1").liveMcp)
+        assertEquals(ToolStop.UNCONFIRMED, stopped.tool("call-1").localStop)
     }
 
     @Test fun `fresh proposal parks at preview without executor or second model step`() = runTest {
@@ -165,6 +168,180 @@ class AgentLoopTest {
         assertEquals(2, admissions)
         assertEquals(0, executions)
         assertTrue(provider.requests.isEmpty())
+    }
+
+    private suspend fun stopSnapshot(req: AgentRequest): UIMessage {
+        val events = mutableListOf<AgentEvent>()
+        val failure = runCatching { runAgent(req, hooks).toList(events) }.exceptionOrNull()
+        assertTrue(failure is ToolReviewRequired)
+        assertTrue(provider.requests.isEmpty())
+        return events.filterIsInstance<AgentEvent.MessageUpdated>().last().message
+    }
+
+    private fun reopen(message: UIMessage): UIMessage {
+        val codec = me.rerere.ai.util.json
+        return codec.decodeFromString(UIMessage.serializer(), codec.encodeToString(UIMessage.serializer(), message))
+    }
+
+    @Test fun rejectionSealsRemainingSerialCallsAndSurvivesRestore() = runTest {
+        var calls = 0
+        val admitted = mutableListOf<String>()
+        val batch = assistant(*listOf("a", "b", "c").map { UIMessagePart.Tool(it, "write", "{}") }.toTypedArray())
+        val req = request(listOf(batch), listOf(tool("write") { calls++; ok() })).copy(admitCall = { _, part ->
+            admitted.add(part.toolCallId)
+            if (part.toolCallId == "b") "许可过期" else null
+        })
+        val saved = reopen(stopSnapshot(req))
+        assertEquals("ok", saved.tool("a").outputText())
+        assertTrue(saved.tool("b").outputText().contains("许可过期"))
+        assertTrue(saved.tool("c").outputText().contains("未执行"))
+        assertNull(saved.tool("c").startedAt)
+        assertTrue(runCatching { runToEnd(req.copy(messages = listOf(saved))) }.exceptionOrNull() is ToolReviewRequired)
+        assertEquals(listOf("a", "b"), admitted)
+        assertEquals(1, calls)
+        assertTrue(provider.requests.isEmpty())
+    }
+
+    @Test fun parallelRejectionKeepsRunningPeerButFencesSuspendedAdmissionAndSerialTail() = runTest {
+        val started = CompletableDeferred<Unit>()
+        val checking = CompletableDeferred<Unit>()
+        val closed = CompletableDeferred<Unit>()
+        val ran = mutableListOf<String>()
+        val names = listOf("running", "waiting", "reject", "tail")
+        val defs = names.map { name -> tool(name) {
+            ran.add(name)
+            if (name == "running") { started.complete(Unit); closed.await() }
+            ok()
+        }.copy(isReadOnly = name != "tail") }
+        val batch = assistant(*names.map { UIMessagePart.Tool(it, it, "{}") }.toTypedArray())
+        val saved = stopSnapshot(request(listOf(batch), defs).copy(
+            onReviewBlocked = { _, _ -> closed.complete(Unit) },
+            admitCall = { _, part -> when (part.toolName) {
+                "waiting" -> { checking.complete(Unit); closed.await(); null }
+                "reject" -> { started.await(); checking.await(); "许可过期" }
+                else -> null
+            } },
+        ))
+        assertEquals(listOf("running"), ran)
+        assertEquals("ok", saved.tool("running").outputText())
+        assertTrue(saved.tool("reject").outputText().contains("许可过期"))
+        for (name in listOf("waiting", "tail")) {
+            assertTrue(saved.tool(name).outputText().contains("未执行"))
+            assertNull(saved.tool(name).startedAt)
+        }
+    }
+
+    @Test fun sdkGateIsNotASendAndReconnectCannotReplayUnknown() = runTest {
+        val name = "mcp__Local__write"
+        val phases = mutableListOf<ToolPhase>()
+        var connected = false
+        var sends = 0
+        var entries = 0
+        val def = tool(name) {
+            entries++
+            if (!connected) throw ToolReviewRequired("MCP 连接失效")
+            val live = checkNotNull(kotlinx.coroutines.currentCoroutineContext()[LiveMcpCall])
+            live.duringSdkCall("Local") {
+                sends++
+                connected = false
+                throw IOException("private-token")
+            }
+        }
+        fun attempt(id: String) = request(listOf(assistant(UIMessagePart.Tool(id, name, "{}"))), listOf(def))
+            .copy(beginTrace = { ToolTrace { phase, _ -> phases.add(phase) } })
+        val before = stopSnapshot(attempt("a"))
+        assertEquals(0, sends)
+        assertEquals(ToolPhase.MCP_BEFORE, phases.last())
+        assertEquals(ToolStop.REVIEW, before.tool("a").localStop)
+        connected = true
+        val saved = reopen(stopSnapshot(attempt("b")))
+        assertEquals(ToolPhase.MCP_UNCONFIRMED, phases.last())
+        assertEquals(ToolStop.UNCONFIRMED, saved.tool("b").localStop)
+        assertFalse(saved.tool("b").outputText().contains("private-token"))
+        connected = true
+        val resume = attempt("b").copy(messages = listOf(saved))
+        val failure = runCatching { runToEnd(resume) }.exceptionOrNull() as ToolReviewRequired
+        assertTrue(failure.reason.contains("核对"))
+        assertEquals(2, entries)
+        assertEquals(1, sends)
+        assertTrue(provider.requests.isEmpty())
+    }
+
+    @Test fun cancellationPropagatesAndRecoveredMcpStartCannotBeResentByNotice() = runTest {
+        val name = "mcp__Local__write"
+        var sends = 0
+        val entered = CompletableDeferred<Unit>()
+        val req = request(listOf(assistant(UIMessagePart.Tool("a", name, "{}"))), listOf(tool(name) {
+            val live = checkNotNull(kotlinx.coroutines.currentCoroutineContext()[LiveMcpCall])
+            live.duringSdkCall("Local") {
+                sends++
+                entered.complete(Unit)
+                awaitCancellation()
+            }
+        }))
+        val events = mutableListOf<AgentEvent>()
+        val job = launch { runAgent(req, hooks).toList(events) }
+        entered.await()
+        job.cancelAndJoin()
+        assertTrue(job.isCancelled)
+        val saved = reopen((events.last() as AgentEvent.MessageUpdated).message)
+        assertFalse(saved.tool("a").isExecuted)
+        assertNull(saved.tool("a").liveMcp)
+        val notice = UIMessage.user("online").copy(isSubAgentNotice = true)
+        val next = req.copy(messages = listOf(saved, notice))
+        assertTrue(runCatching { runToEnd(next) }.exceptionOrNull() is ToolReviewRequired)
+        assertEquals(1, sends)
+        assertTrue(provider.requests.isEmpty())
+    }
+
+    @Test fun rejectionPreservesAnswersAndUserDenialsWithoutRunningEither() = runTest {
+        var calls = 0
+        val batch = assistant(UIMessagePart.Tool("a", "write", "{}"),
+            UIMessagePart.Tool("b", "ask_user", "{}", approvalState = ToolApprovalState.Answered("blue")),
+            UIMessagePart.Tool("c", "write", "{}", approvalState = ToolApprovalState.Denied("no")))
+        val defs = listOf("write", "ask_user").map { name -> tool(name) { calls++; ok() } }
+        val stopped = stopSnapshot(request(listOf(batch), defs).copy(admitCall = { _, _ -> "许可过期" }))
+        assertEquals("blue", stopped.tool("b").outputText())
+        assertTrue(stopped.tool("c").outputText().contains("denied"))
+        assertEquals(0, calls)
+    }
+
+    @Test fun protocolReplyIncludesNullableFlagAndReadOnlyFailureDoesNotPark() = runTest {
+        val name = "mcp__Local__read"
+        val phases = mutableListOf<ToolPhase>()
+        var calls = 0
+        for (flag in listOf(false, true, null, null)) {
+            val def = tool(name) {
+                val live = checkNotNull(kotlinx.coroutines.currentCoroutineContext()[LiveMcpCall])
+                live.duringSdkCall("Local") {
+                    if (++calls == 4) throw IOException("disconnect")
+                    live.reportSdkResult(flag)
+                    ok()
+                }
+            }.copy(isReadOnly = true)
+            provider.stream { text("done"); finish() }
+            val req = request(listOf(assistant(UIMessagePart.Tool("r", name, "{}"))), listOf(def))
+                .copy(beginTrace = { ToolTrace { phase, _ -> phases.add(phase) } })
+            assertNull(runToEnd(req).finished().message.tool("r").localStop)
+        }
+        assertEquals(4, calls)
+        assertEquals(4, provider.requests.size)
+        assertEquals(listOf(ToolPhase.MCP_OK, ToolPhase.MCP_ERROR, ToolPhase.MCP_RESPONSE,
+            ToolPhase.MCP_UNCONFIRMED), phases.filterNot { it == ToolPhase.ENTER })
+    }
+
+    @Test fun reviewedNewTurnDoesNotReenterOldTool() = runTest {
+        val old = UIMessagePart.Tool("a", "write", "{}", output = ok())
+        assertNull(reopen(assistant(old)).tool("a").localStop)
+        val saved = reopen(assistant(old.copy(localStop = ToolStop.UNCONFIRMED)))
+        assertNotNull(listOf(saved, UIMessage.user("go").copy(isSynthetic = true)).toolStopReason())
+        var calls = 0
+        provider.stream { text("new"); finish() }
+        val req = request(listOf(saved, UIMessage.user("已核对，结束本轮"), UIMessage.user("new")),
+            listOf(tool("write") { calls++; ok() }))
+        assertEquals(AgentFinishReason.Completed, runToEnd(req).finished().reason)
+        assertEquals(0, calls)
+        assertEquals(1, provider.requests.size)
     }
 
     private val model = Model(modelId = "test-model")

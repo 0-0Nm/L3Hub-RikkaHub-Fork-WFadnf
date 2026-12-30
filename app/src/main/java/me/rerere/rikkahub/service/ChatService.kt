@@ -43,6 +43,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
@@ -51,6 +52,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.withLock
 import me.rerere.ai.agent.AgentEvent
 import me.rerere.ai.agent.AgentFinishReason
+import me.rerere.ai.agent.toolStopReason
 import me.rerere.ai.agent.RetryAttempt
 import me.rerere.ai.agent.runAgent
 import me.rerere.ai.core.MessageRole
@@ -1058,6 +1060,25 @@ class ChatService(
         }
     }
 
+    // Direct composer gesture only. Never queue, invoke the model, issue a permit or resume old work.
+    internal fun endReviewedBatch(shown: Conversation, content: List<UIMessagePart>): Boolean {
+        val session = sessionManager.get(shown.id) ?: return false
+        synchronized(session) {
+            if (session.movingFolder || !session.isInitialized || session.hasGenerationWork ||
+                session.submittingMessage != null) return false
+            session.tryUpdate { live ->
+                if (shown.messageNodes != live.messageNodes) null else live.endReviewedBatch(content)
+            } ?: return false
+            session.inbox.pause()
+        }
+        appScope.launch {
+            try { session.flush() }
+            catch (e: CancellationException) { throw e }
+            catch (e: Exception) { addError(e, shown.id) }
+        }
+        return true
+    }
+
     fun sendMessage(
         conversationId: Uuid,
         content: List<UIMessagePart>,
@@ -1069,6 +1090,11 @@ class ChatService(
         val session = sessionManager.getOrCreate(conversationId)
         return synchronized(session) {
             if (session.movingFolder) return@synchronized false
+            val stop = session.state.value.currentMessages.toolStopReason()
+            if (stop != null && !session.hasGenerationWork) {
+                reviewError(conversationId, stop)
+                return@synchronized false
+            }
             if (session.maxContextReached() && !autoCompressEnabled(session)) {
                 reportContextLimit(conversationId)
                 return@synchronized false
@@ -1874,6 +1900,10 @@ class ChatService(
                 hasUserMessage = session.inbox.state.value.messages.isNotEmpty(),
             )
             if (!canDispatch) return null
+            if (session.state.value.currentMessages.toolStopReason() != null) {
+                session.inbox.pause()
+                return null
+            }
             // 队列里还有消息但已经到达 MAX: 暂停队列, 压缩上下文后可以手动恢复
             if (session.inbox.state.value.messages.isNotEmpty() &&
                 session.maxContextReached() &&
@@ -1907,6 +1937,11 @@ class ChatService(
             try {
                 ensureInitialized(session)
                 checkWorkspace(session)
+                session.state.value.currentMessages.toolStopReason()?.let {
+                    session.inbox.holdForReview(queued)
+                    reviewError(conversationId, it)
+                    return@launchGenerationJob
+                }
                 if (session.state.value.isAwaitingToolApproval) {
                     session.inbox.holdForReview(queued)
                     reportUnqueueableSend(conversationId, R.string.chat_page_voice_tool_approval)
@@ -2013,6 +2048,10 @@ class ChatService(
                 )
                 // 加载前不知道是否在等审批；审批后执行完工具，这一轮会自己取走通知
                 if (session.state.value.isAwaitingToolApproval) return@launchGenerationJob
+                if (session.state.value.currentMessages.toolStopReason() != null) {
+                    session.inbox.pause()
+                    return@launchGenerationJob
+                }
                 checkWorkspace(session)
                 val notices = session.inbox.takeNotices()
                 if (notices.isEmpty()) return@launchGenerationJob
@@ -2144,6 +2183,10 @@ class ChatService(
                     val node = session.state.value.getMessageNodeByMessageId(messageId)
                         ?: return@launchGenerationJob
 
+                    session.state.value.currentMessages.toolStopReason()?.let {
+                        reviewError(conversationId, it)
+                        return@launchGenerationJob
+                    }
                     if (node.role == MessageRole.USER) {
                         var todosCleared = false
                         session.tryUpdate { conversation ->
@@ -2229,7 +2272,9 @@ class ChatService(
     }
 
     private fun reviewError(owner: Uuid, reason: String) {
-        addError(IllegalStateException("$reason；请检查执行会话，不会自动重试"), owner)
+        val exit = if (sessionManager.get(owner)?.state?.value?.currentMessages?.toolStopReason() != null)
+            "；核对原操作后，在聊天输入框单独发送「$END_REVIEW」。仅本地结束，不确认成功、不重发；旧队列仍暂停" else ""
+        addError(IllegalStateException("$reason；请检查执行会话，不会自动重试$exit"), owner)
     }
 
     internal fun decideNative(owner: Uuid, ticket: NativeTicket, allow: Boolean) {
@@ -2430,6 +2475,9 @@ class ChatService(
                     ?.let { nodeId -> latest.messageNodes.indexOfFirst { it.id == nodeId } }
                     ?.takeIf { it != -1 }
                     ?: latest.messageNodes.size
+                latest.currentMessages.toolStopReason()?.let {
+                    throw me.rerere.ai.agent.ToolReviewRequired(it)
+                }
                 latest.copy(chatSuggestions = emptyList(),
                     subAgentState = if (latest.parentConversationId != null) SUB_AGENT_STATE_RUNNING else latest.subAgentState,
                 ).withoutUnresumableToolCalls(untilNode)
@@ -2608,7 +2656,12 @@ class ChatService(
                         }
                         failure
                     })
-                    runAgent(guarded, hooks).flowOn(Dispatchers.IO).collect { event ->
+                    // Drain all prior MessageUpdated frames before propagating the terminal gate.
+                    var blockedTurn: me.rerere.ai.agent.ToolReviewRequired? = null
+                    runAgent(guarded, hooks).catch { failure ->
+                        if (failure !is me.rerere.ai.agent.ToolReviewRequired) throw failure
+                        blockedTurn = failure
+                    }.flowOn(Dispatchers.IO).collect { event ->
                         when (event) {
                             is AgentEvent.MessageUpdated -> {
                                 // 生成过程中只有网络重试的提示会留着，收到新内容说明重试已经成功
@@ -2652,6 +2705,7 @@ class ChatService(
                         }
                     }
                     currentCoroutineContext().ensureActive()
+                    blockedTurn?.let { throw it }
                     if (finishReason == AgentFinishReason.WaitingForWorkspace) throw WorkspaceHold()
                     checkWorkspace(session, pinned)
                     if (finishReason != AgentFinishReason.Paused) {
@@ -2750,7 +2804,7 @@ class ChatService(
         } catch (e: me.rerere.ai.agent.ToolReviewRequired) {
             session.noteGenerationFailure(currentCoroutineContext()[Job], e)
             session.inbox.pause()
-            DevelopmentBackup.abandon(context, runId, "工具授权核验未通过")
+            DevelopmentBackup.abandon(context, runId, e.reason)
             reviewError(conversationId, e.reason)
             return TurnResult.Failed
         } catch (e: InvalidMcpServerNamesException) {
@@ -4382,7 +4436,30 @@ internal fun Conversation.containsHandoff(claim: SubAgentClaim): Boolean = hando
 internal fun earlierResult(text: String) =
     "This result was produced before the wait started and has not been delivered yet; it is from an earlier round, not a new one.\n\n$text"
 
-internal fun Conversation.receiptBlocked(): Boolean = isAwaitingToolApproval ||
+internal const val END_REVIEW = "已核对，结束本轮"
+
+internal fun Conversation.endReviewedBatch(content: List<UIMessagePart>): Conversation? {
+    if ((content.singleOrNull() as? UIMessagePart.Text)?.text?.trim() != END_REVIEW ||
+        isAwaitingToolApproval) return null
+    val reason = currentMessages.toolStopReason() ?: return null
+    val node = messageNodes.lastOrNull { it.currentMessage.getTools().any { call -> call.localStop != null } }
+        ?: return null
+    val reply = node.currentMessage
+    val closed = reply.copy(parts = reply.parts.map { part ->
+        if (part !is UIMessagePart.Tool || part.isExecuted) part else {
+            val text = when (val state = part.approvalState) {
+                is ToolApprovalState.Answered -> state.answer
+                is ToolApprovalState.Denied -> "Tool execution denied by user."
+                else -> "$reason；本轮已结束，不重试，未确认完成"
+            }
+            part.copy(output = listOf(UIMessagePart.Text(text)), liveMcp = null)
+        }
+    })
+    val settled = upsertMessage(node.id, closed)
+    return settled.copy(messageNodes = settled.messageNodes + UIMessage.user(END_REVIEW).toMessageNode())
+}
+
+internal fun Conversation.receiptBlocked(): Boolean = isAwaitingToolApproval || currentMessages.toolStopReason() != null ||
     currentMessages.lastOrNull()?.getTools()?.any { !it.isExecuted } == true
 
 internal fun ConversationSession.readyForReceipts(): Boolean = existsInDatabase && !hasGenerationWork &&

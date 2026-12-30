@@ -1501,7 +1501,15 @@ private fun ChatPageContent(
 
     // 发送入口：模型、上下文门限检查都走这里
     val sendInput: () -> Unit = {
-        if (busyAction() == BusyComposerAction.TEMPORARY) {
+        if (!inputState.isEditing() && inputState.messageContent.isEmpty() &&
+            inputState.textContent.text.toString().trim() == me.rerere.rikkahub.service.END_REVIEW &&
+            conversation.currentMessages.any { msg -> msg.getTools().any { it.localStop != null } }) {
+            val snapshot = inputState.captureSendSnapshot(conversation.id)
+            if (vm.endReviewedBatch(conversation, snapshot.parts)) {
+                clearAcceptedComposerSnapshot(snapshot)
+                toaster.show("已结束本轮，未重发；旧队列仍暂停")
+            } else toaster.show("没有可结束的暂停批次，或会话已变化；未发送", type = ToastType.Error)
+        } else if (busyAction() == BusyComposerAction.TEMPORARY) {
             submitBusyGuidance(inputState.captureSendSnapshot(conversation.id))
         } else if (busyAction() == BusyComposerAction.CHOOSER) {
             openSendChoices()

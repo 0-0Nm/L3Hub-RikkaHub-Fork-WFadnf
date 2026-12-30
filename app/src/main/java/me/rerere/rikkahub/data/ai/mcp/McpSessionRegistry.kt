@@ -21,6 +21,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
@@ -165,17 +166,16 @@ internal class McpSessionRegistry(
             !hasSameConnectionParameters(config, expected) || !hasSameConnectionParameters(freshConfig, expected)) {
             throw McpClientUnavailableException("MCP 连接变化")
         }
-        Log.i(TAG, "Calling tool $toolName on $serverId (${config.commonOptions.name})")
-        val live = currentCoroutineContext()[me.rerere.ai.ui.LiveMcpCall]
-        suspend fun invokeSdk() = sdkClient.callTool(
-            request = CallToolRequest(
-                params = CallToolRequestParams(name = toolName, arguments = args),
-            ),
-            options = RequestOptions(timeout = 120.seconds),
-        )
+        val context = currentCoroutineContext()
+        val live = context[me.rerere.ai.ui.LiveMcpCall]
+        val request = CallToolRequest(params = CallToolRequestParams(name = toolName, arguments = args))
+        val options = RequestOptions(timeout = 120.seconds)
+        context.ensureActive()
         return try {
-            if (live == null) invokeSdk() else live.duringSdkCall(expected.commonOptions.name) { invokeSdk() }
-                .also { live.reportSdkResult(it.isError) }
+            if (live == null) sdkClient.callTool(request = request, options = options)
+            else live.duringSdkCall(expected.commonOptions.name) {
+                sdkClient.callTool(request = request, options = options).also { live.reportSdkResult(it.isError) }
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {

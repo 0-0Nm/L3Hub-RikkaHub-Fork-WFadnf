@@ -29,7 +29,10 @@ internal enum class Signal(val label: String) {
     HIT("任务树 · 命中缓存，刷新"), COLD("任务树 · 未命中，读取"), READ_ERROR("任务树 · 读取失败"),
     ENTER("工具执行入口 · 结果未知"), RETURNED("执行器正常返回 · 业务结果未知"),
     MCP_OK("MCP 协议返回成功"), MCP_ERROR("MCP 返回错误"),
-    UNKNOWN("执行异常 · 结果未知"), CANCELLED("调用中取消 · 结果未知")
+    UNKNOWN("执行异常 · 结果未知"), CANCELLED("调用中取消 · 结果未知"),
+    MCP_BEFORE("MCP 未调用 SDK"), MCP_UNCONFIRMED("MCP 可能已发送 · 结果未知"),
+    MCP_RESPONSE("MCP 协议已返回 · 无明确成功标志"), MCP_OUTPUT_LOST("MCP 已返回 · 本地处理未完成"),
+    MCP_CANCELLED("MCP 传输中取消 · 结果未知")
 }
 
 internal fun rejection(value: String): Signal = when (value) {
@@ -98,6 +101,11 @@ internal fun decodeDiary(input: DataInputStream): List<Observation> {
 internal fun toolRow(time: Long, phase: ToolPhase, reason: String?, group: Int, tool: Int, attempt: Int): Observation {
     val signal = when (phase) {
         ToolPhase.BLOCKED, ToolPhase.BLOCKED_INSIDE -> rejection(reason.orEmpty())
+        ToolPhase.MCP_BEFORE -> Signal.MCP_BEFORE
+        ToolPhase.MCP_UNCONFIRMED -> Signal.MCP_UNCONFIRMED
+        ToolPhase.MCP_RESPONSE -> Signal.MCP_RESPONSE
+        ToolPhase.MCP_OUTPUT_LOST -> Signal.MCP_OUTPUT_LOST
+        ToolPhase.MCP_CANCELLED -> Signal.MCP_CANCELLED
         ToolPhase.ENTER -> Signal.ENTER
         ToolPhase.RETURNED -> Signal.RETURNED
         ToolPhase.MCP_OK -> Signal.MCP_OK
@@ -106,23 +114,32 @@ internal fun toolRow(time: Long, phase: ToolPhase, reason: String?, group: Int, 
         ToolPhase.CANCELLED -> Signal.CANCELLED
     }
     return Observation(time, signal, group,
-        if (phase == ToolPhase.BLOCKED) EntryPoint.BEFORE else EntryPoint.INSIDE,
+        when (phase) {
+            ToolPhase.BLOCKED -> EntryPoint.BEFORE
+            ToolPhase.MCP_BEFORE -> EntryPoint.NONE
+            else -> EntryPoint.INSIDE
+        },
         tool = tool, attempt = attempt)
 }
 
 internal val Observation.incident: Boolean get() = signal in Signal.USER_DENIED..Signal.CHILD_FAILED ||
     signal in Signal.MCP_ERROR..Signal.CANCELLED || signal == Signal.DOWN || signal == Signal.OFFLINE ||
-    signal == Signal.LIMIT || signal == Signal.READ_ERROR
+    signal == Signal.LIMIT || signal == Signal.READ_ERROR || signal == Signal.MCP_BEFORE ||
+    signal == Signal.MCP_UNCONFIRMED || signal == Signal.MCP_OUTPUT_LOST || signal == Signal.MCP_CANCELLED
 
 internal data class IncidentView(val rows: List<Observation>, val focus: Observation, val success: Observation?) {
     val finding: String get() = when {
+        focus.signal == Signal.MCP_BEFORE -> "本次未调用 SDK，重连不代表执行"
+        focus.signal == Signal.MCP_UNCONFIRMED || focus.signal == Signal.MCP_CANCELLED ->
+            "原操作结果未知；重连或同工具后续成功不能确认原操作，请先核对"
+        focus.signal == Signal.MCP_OUTPUT_LOST -> "原调用已有协议返回，本地结果不完整，请核对"
         focus.tool == 0 || focus.group == 0 -> "无工具关联证据"
         success != null -> "同会话同工具后续有 MCP 协议成功记录，不证明原操作完成"
         else -> "未见可配对的后续成功，结果未知"
     }
 
     fun preview(): String = buildString {
-        appendLine("Studio 482 · 相对时间，节选；先后非因果，入口非成功")
+        appendLine("Studio · 相对时间，节选；先后非因果，入口非成功")
         append(finding)
         rows.forEach { row ->
             append(if (row === focus) "\n▶ " else "\n  ")
@@ -154,6 +171,8 @@ internal fun incidentView(rows: List<Observation>, focus: Observation): Incident
         if (row.signal in Signal.CHILD_EMPTY..Signal.CHILD_DONE) children.add(index)
         if (focus.tool == 0 || focus.tool != row.tool || row.attempt == 0) return@forEachIndexed
         related.add(index)
+        if (focus.signal == Signal.MCP_UNCONFIRMED || focus.signal == Signal.MCP_CANCELLED ||
+            focus.signal == Signal.MCP_OUTPUT_LOST || focus.signal == Signal.MCP_BEFORE) return@forEachIndexed
         if (index <= at || row.attempt == focus.attempt || row.time < focus.time) return@forEachIndexed
         if (row.signal == Signal.ENTER) entered[row.attempt] = index
         else {

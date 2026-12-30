@@ -5,6 +5,15 @@ import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import me.rerere.ai.agent.ToolPhase
+import me.rerere.ai.agent.toolStopReason
+import me.rerere.ai.core.MessageRole
+import me.rerere.ai.ui.ToolStop
+import me.rerere.ai.ui.UIMessage
+import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkahub.data.model.Conversation
+import me.rerere.rikkahub.data.model.toMessageNode
+import me.rerere.rikkahub.service.endReviewedBatch
+import me.rerere.rikkahub.service.receiptBlocked
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -12,9 +21,42 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class Studio482Test {
+    @Test fun reviewExitClosesInterruptedBatchLocallyWithoutClaimingSuccess() {
+        val call = UIMessagePart.Tool("a", "mcp__Local__write", "{}", localStop = ToolStop.UNCONFIRMED)
+        val reply = UIMessage(role = MessageRole.ASSISTANT, parts = listOf(call))
+        val notice = UIMessage.user("online").copy(isSubAgentNotice = true)
+        val chat = Conversation(assistantId = kotlin.uuid.Uuid.random(),
+            messageNodes = listOf(reply.toMessageNode(), notice.toMessageNode()))
+        assertTrue(chat.receiptBlocked())
+        assertNull(chat.endReviewedBatch(listOf(UIMessagePart.Text("继续"))))
+        val end = listOf(UIMessagePart.Text("已核对，结束本轮"))
+        val closed = checkNotNull(chat.endReviewedBatch(end))
+        assertNull(closed.currentMessages.toolStopReason())
+        assertFalse(closed.receiptBlocked())
+        assertNull(closed.endReviewedBatch(end))
+        val record = closed.currentMessages.first().getTools().single()
+        assertTrue(record.isExecuted)
+        assertEquals(ToolStop.UNCONFIRMED, record.localStop)
+        assertTrue((record.output.single() as UIMessagePart.Text).text.contains("结果未知"))
+    }
+
     private val block = toolRow(10, ToolPhase.BLOCKED, "许可过期", 1, 2, 3)
     private val enter = toolRow(11, ToolPhase.ENTER, null, 1, 2, 4)
     private val ok = toolRow(12, ToolPhase.MCP_OK, null, 1, 2, 4)
+
+    @Test fun reconnectAndLaterSuccessNeverResolveAnUnconfirmedAttempt() {
+        val unknown = toolRow(10, ToolPhase.MCP_UNCONFIRMED, "private-token", 1, 2, 3)
+        val rows = listOf(unknown, Observation(11, Signal.RECOVERED), enter, ok)
+        val bytes = ByteArrayOutputStream().also { encodeDiary(DataOutputStream(it), rows) }.toByteArray()
+        val saved = decodeDiary(DataInputStream(ByteArrayInputStream(bytes)))
+        assertEquals(rows, saved)
+        val view = incidentView(saved, saved.first())!!
+        assertNull(view.success)
+        assertTrue(view.finding.contains("原操作结果未知"))
+        assertTrue(view.rows.contains(ok))
+        assertFalse(view.preview().contains("private-token"))
+        assertEquals(Signal.MCP_BEFORE, toolRow(1, ToolPhase.MCP_BEFORE, null, 1, 2, 3).signal)
+    }
 
     @Test fun parallelSessionsAndOtherToolsNeverRepairEachOther() {
         val rows = listOf(enter.copy(time = 9), block, ok, enter.copy(group = 8), ok.copy(group = 8),

@@ -43,7 +43,8 @@ data class AgentRequest(
     val admitCall: (suspend (UIMessage, UIMessagePart.Tool) -> String?)? = null,
 )
 
-enum class ToolPhase { BLOCKED, ENTER, BLOCKED_INSIDE, RETURNED, MCP_OK, MCP_ERROR, UNKNOWN, CANCELLED }
+enum class ToolPhase { BLOCKED, ENTER, BLOCKED_INSIDE, RETURNED, MCP_OK, MCP_ERROR, UNKNOWN, CANCELLED,
+    MCP_BEFORE, MCP_UNCONFIRMED, MCP_RESPONSE, MCP_OUTPUT_LOST, MCP_CANCELLED }
 
 fun interface ToolTrace {
     fun event(phase: ToolPhase, safeReason: String?)

@@ -363,6 +363,9 @@ class ChatVM(
      * @return 是否已被受理；false 时调用方应把内容留在输入框里（关闭消息队列后正在压缩上下文、
      * 或者队列暂停还压着旧消息时会拒绝，不再退化成排队）
      */
+    internal fun endReviewedBatch(shown: me.rerere.rikkahub.data.model.Conversation, parts: List<UIMessagePart>) =
+        shown.id == _conversationId && chatService.endReviewedBatch(shown, parts)
+
     fun handleMessageSend(
         content: List<UIMessagePart>,
         answer: Boolean = true,

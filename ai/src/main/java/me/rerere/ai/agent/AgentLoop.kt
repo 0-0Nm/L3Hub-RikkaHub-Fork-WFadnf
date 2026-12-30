@@ -4,6 +4,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.FlowCollector
@@ -14,6 +15,7 @@ import kotlinx.serialization.json.put
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.core.sum
 import me.rerere.ai.provider.TextGenerationParams
+import me.rerere.ai.ui.ToolStop
 import me.rerere.ai.ui.LiveMcpCall
 import me.rerere.ai.ui.StreamChunkHandler
 import me.rerere.ai.ui.ToolApprovalState
@@ -31,7 +33,26 @@ private const val EMPTY_TOOL_OUTPUT = "(no output)"
 
 private class StreamChunkHandlingException(override val cause: Throwable) : RuntimeException(cause)
 
-private val reviewReasons = setOf(
+private const val VERIFY = "MCP 可能已发送，结果未知；请先核对原操作，勿重发"
+private const val LOST = "MCP 已返回但本地结果不完整；请先核对原操作，勿重发"
+private const val STOPPED = "原批次已停止，请先核对各项结果"
+
+// Notices are not a new user instruction and cannot lift a stop.
+fun List<UIMessage>.toolStopReason(): String? {
+    val last = lastOrNull { !it.isSubAgentNotice && !it.isNoticeOnly && !it.isSynthetic &&
+        !it.isContextCheckpoint && (it.role == MessageRole.USER || it.getTools().any { t -> t.localStop != null })
+    } ?: return null
+    if (last.role != MessageRole.ASSISTANT) return null
+    val calls = last.getTools()
+    return when {
+        calls.any { it.localStop == ToolStop.UNCONFIRMED } -> VERIFY
+        calls.any { it.localStop == ToolStop.RESPONSE_LOST } -> LOST
+        calls.any { it.localStop == ToolStop.REVIEW } -> STOPPED
+        else -> null
+    }
+}
+
+private val reviewReasons = setOf(VERIFY, LOST, STOPPED, "MCP 调用准备失败",
     "工具不可用", "参数无效", "调用标识不唯一", "缺少用户许可", "工具不可用或不唯一", "执行身份变化",
     "缺少一次性许可", "任务或调用变化", "执行范围变化", "许可过期", "执行会话变化", "助手身份变化",
     "超出授权范围", "权限无法核实", "任务变化", "工作区绑定变化", "会话权限变化", "工作目录变化",
@@ -63,12 +84,14 @@ internal class AgentLoop(
         runCatching { request.onReviewBlocked?.invoke(reason, entered) }
     }
 
-    private fun requireReview(reason: String, entered: Boolean = false): List<UIMessagePart> {
-        val safe = safeReviewReason(reason)
-        observeBlock(safe, entered)
-        reviewBlocked.compareAndSet(null, safe)
-        return errorOutput("$safe，本轮已停止；请勿自动重试")
-    }
+    private val stops = java.util.concurrent.ConcurrentHashMap<String, ToolStop>()
+    private val notStarted = java.util.Collections.newSetFromMap(java.util.concurrent.ConcurrentHashMap<String, Boolean>())
+
+    private fun UIMessagePart.Tool.settle(result: List<UIMessagePart>, end: kotlin.time.Instant?) = copy(
+        output = result, liveMcp = null, localStop = stops[toolCallId],
+        startedAt = if (toolCallId in notStarted) null else startedAt,
+        finishedAt = if (toolCallId in notStarted) null else end,
+    )
 
     private val history: List<UIMessage>
 
@@ -107,6 +130,8 @@ internal class AgentLoop(
     }
 
     private suspend fun drive() {
+        currentCoroutineContext().ensureActive()
+        request.messages.toolStopReason()?.let { throw ToolReviewRequired(it) }
         var steps = 0
         while (true) {
             checkpoint()
@@ -140,8 +165,9 @@ internal class AgentLoop(
                 val pending = requestApprovals(current)
                 if (pending.isNotEmpty()) return finish(AgentFinishReason.AwaitingApproval(pending))
                 executeTools()
-                checkpoint()
+                currentCoroutineContext().ensureActive()
                 reviewBlocked.get()?.let { throw ToolReviewRequired(it) }
+                checkpoint()
                 toolsExecuted = true
             } else if (current != null && steps > 0) {
                 return finish(AgentFinishReason.Completed)
@@ -279,11 +305,22 @@ internal class AgentLoop(
         return generated
     }
 
-    // 连续的只读调用并发跑，写操作仍按顺序；中途取消时已完成的结果都会写回
+    // 连续只读调用并发跑，整组收齐再写回；写操作仍按顺序逐项写回。
     private suspend fun executeTools() {
         val tools = checkNotNull(message).getTools().filter { !it.isExecuted }
         var index = 0
         while (index < tools.size) {
+            currentCoroutineContext().ensureActive()
+            if (reviewBlocked.get() != null) {
+                // Do not consult the workspace or consume another permit to settle the tail.
+                val tail = tools.drop(index).associate { it.toolCallId to execute(it) }
+                val current = checkNotNull(message)
+                update(current.copy(parts = current.parts.map { part ->
+                    if (part is UIMessagePart.Tool && part.toolCallId in tail)
+                        part.settle(tail.getValue(part.toolCallId), null) else part
+                }))
+                return
+            }
             checkpoint()
             // A gated task cannot pre-start siblings, even for read-only definitions.
             if (request.workspaceWaiting == null && canRunInParallel(tools[index])) {
@@ -302,13 +339,18 @@ internal class AgentLoop(
         // 只给真正运行的工具计时；开始时先写一次，界面才能在执行中实时显示耗时
         val runs = tool.approvalState == ToolApprovalState.Auto || tool.approvalState == ToolApprovalState.Approved
         if (runs) updateTool(tool.toolCallId) {
-            // Registered MCP definitions are serial. The empty channel is not execution evidence.
+            // The empty channel is not execution evidence.
             val live = if (findTool(tool.toolName)?.name?.startsWith("mcp__") == true) LiveMcpCall() else null
-            it.copy(startedAt = Clock.System.now(), finishedAt = null, liveMcp = live)
+            it.copy(startedAt = Clock.System.now(), finishedAt = null, liveMcp = live,
+                // A recovered start frame is not evidence that it is safe to retry.
+                localStop = when {
+                    live != null && findTool(tool.toolName)?.isReadOnly != true -> ToolStop.UNCONFIRMED
+                    else -> null
+                })
         }
         val output = execute(tool)
         updateTool(tool.toolCallId) {
-            it.copy(output = output, finishedAt = if (runs) Clock.System.now() else it.finishedAt, liveMcp = null)
+            it.settle(output, if (runs) Clock.System.now() else it.finishedAt)
         }
     }
 
@@ -316,7 +358,10 @@ internal class AgentLoop(
         val started = Clock.System.now()
         group.forEachIndexed { index, tool ->
             updateTool(tool.toolCallId, parallelBatch = group.size > 1 && index == group.lastIndex) {
-                it.copy(startedAt = started, finishedAt = null)
+                // Never resume a partial guarded group while a sibling decision is outstanding.
+                it.copy(startedAt = started, finishedAt = null,
+                    liveMcp = if (tool.toolName.startsWith("mcp__")) LiveMcpCall() else null,
+                    localStop = if (group.size > 1 && request.admitCall != null) ToolStop.REVIEW else null)
             }
         }
         val results = coroutineScope {
@@ -325,9 +370,13 @@ internal class AgentLoop(
             }.awaitAll()
         }
         val finished = Clock.System.now()
-        results.forEach { (toolCallId, output) ->
-            updateTool(toolCallId) { it.copy(output = output, finishedAt = finished) }
-        }
+        // Publish all outcomes together; no resumable prefix between a rejection and its peers.
+        val outputs = results.toMap()
+        val current = checkNotNull(message)
+        update(current.copy(parts = current.parts.map { part ->
+            if (part is UIMessagePart.Tool && part.toolCallId in outputs)
+                part.settle(outputs.getValue(part.toolCallId), finished) else part
+        }))
     }
 
     private fun canRunInParallel(tool: UIMessagePart.Tool): Boolean {
@@ -368,12 +417,47 @@ internal class AgentLoop(
 
     private suspend fun runTool(tool: UIMessagePart.Tool): List<UIMessagePart> {
         val sink = trace(tool.toolName)
+        val live = if (tool.toolName.startsWith("mcp__"))
+            message?.getTools()?.singleOrNull { it.toolCallId == tool.toolCallId }?.liveMcp else null
         var entered = false
         fun blocked(reason: String): List<UIMessagePart> {
-            sink.note(if (entered) ToolPhase.BLOCKED_INSIDE else ToolPhase.BLOCKED, safeReviewReason(reason))
-            return requireReview(reason, entered)
+            val safe = safeReviewReason(reason)
+            // Publish before diagnostics or any observer (which may unblock a sibling).
+            reviewBlocked.compareAndSet(null, safe)
+            stops[tool.toolCallId] = ToolStop.REVIEW
+            if (!entered || live != null) notStarted.add(tool.toolCallId)
+            val phase = when {
+                live != null -> ToolPhase.MCP_BEFORE
+                entered -> ToolPhase.BLOCKED_INSIDE
+                else -> ToolPhase.BLOCKED
+            }
+            sink.note(phase, safe)
+            observeBlock(safe, entered)
+            val status = when {
+                live != null -> "未执行远端工具，未调用 MCP SDK"
+                entered -> "已进入执行器，未确认完成"
+                else -> "未执行"
+            }
+            return errorOutput("$safe，$status；本轮已停止，请勿自动重试")
+        }
+        fun skipped(): List<UIMessagePart> {
+            stops[tool.toolCallId] = ToolStop.REVIEW
+            notStarted.add(tool.toolCallId)
+            sink.note(ToolPhase.BLOCKED, STOPPED)
+            return errorOutput("同批已停止，本调用未执行；请勿自动重试")
+        }
+        val readOnly = findTool(tool.toolName)?.isReadOnly == true
+        fun incomplete(response: Boolean): List<UIMessagePart> {
+            val reason = if (response) LOST else VERIFY
+            if (!readOnly) {
+                reviewBlocked.compareAndSet(null, reason)
+                stops[tool.toolCallId] = if (response) ToolStop.RESPONSE_LOST else ToolStop.UNCONFIRMED
+            }
+            sink.note(if (response) ToolPhase.MCP_OUTPUT_LOST else ToolPhase.MCP_UNCONFIRMED)
+            return errorOutput(reason)
         }
         try {
+            if (reviewBlocked.get() != null) return skipped()
             val definition = findTool(tool.toolName) ?: if (request.admitCall != null) {
                 return blocked("工具不可用")
             } else error("Tool ${tool.toolName} not found")
@@ -389,34 +473,52 @@ internal class AgentLoop(
                 if (tool.approvalState == ToolApprovalState.Auto &&
                     runCatching { definition.needsApproval(args) }.getOrDefault(true))
                     return blocked("缺少用户许可")
+                if (reviewBlocked.get() != null) return skipped()
                 admit(current, tool)?.let { return blocked(it) }
             }
             checkpoint()
-            val live = message?.getTools()?.singleOrNull { it.toolCallId == tool.toolCallId }?.liveMcp
-            val result = if (live == null) {
+            suspend fun start(): List<UIMessagePart> {
+                // Atomic read is the start linearization point; no suspension before entry.
+                currentCoroutineContext().ensureActive()
+                if (reviewBlocked.get() != null) return skipped()
                 entered = true
                 sink.note(ToolPhase.ENTER)
-                definition.execute(args)
-            } else {
-                kotlinx.coroutines.withContext(live) {
-                    entered = true
-                    sink.note(ToolPhase.ENTER)
-                    definition.execute(args)
-                }
+                return definition.execute(args)
             }
+            val result = if (live == null) start() else kotlinx.coroutines.withContext(live) { start() }
+            if (!entered) return result
+            if (live?.stage == LiveMcpCall.Stage.TRANSPORT) return incomplete(false)
             sink.note(when (live?.sdkError) {
                 false -> ToolPhase.MCP_OK
                 true -> ToolPhase.MCP_ERROR
-                null -> ToolPhase.RETURNED
+                null -> if (live?.stage == LiveMcpCall.Stage.RESPONSE) ToolPhase.MCP_RESPONSE else ToolPhase.RETURNED
             })
             return result.ifEmpty { listOf(UIMessagePart.Text(EMPTY_TOOL_OUTPUT)) }
-        } catch (e: ToolReviewRequired) {
-            return blocked(e.reason)
         } catch (e: CancellationException) {
-            // 取消必须向上传播，否则停止生成会被误报为工具执行错误
-            if (entered) sink.note(ToolPhase.CANCELLED)
+            // SDK timeouts can cancel a nested scope without cancelling the parent.
+            if (e is kotlinx.coroutines.TimeoutCancellationException &&
+                live?.stage == LiveMcpCall.Stage.TRANSPORT && currentCoroutineContext().isActive)
+                return incomplete(false)
+            if (entered) sink.note(when (live?.stage) {
+                LiveMcpCall.Stage.TRANSPORT -> ToolPhase.MCP_CANCELLED
+                LiveMcpCall.Stage.RESPONSE -> ToolPhase.MCP_OUTPUT_LOST
+                else -> ToolPhase.CANCELLED
+            })
             throw e
         } catch (e: Throwable) {
+            currentCoroutineContext().ensureActive()
+            when (live?.stage) {
+                LiveMcpCall.Stage.TRANSPORT -> return incomplete(false)
+                LiveMcpCall.Stage.RESPONSE -> return incomplete(true)
+                else -> Unit
+            }
+            if (e is ToolReviewRequired) return blocked(e.reason)
+            if (!entered && request.admitCall != null) return blocked("权限无法核实")
+            if (live != null) {
+                if (!readOnly) return blocked("MCP 调用准备失败")
+                sink.note(ToolPhase.MCP_BEFORE)
+                return errorOutput("MCP 调用准备失败，未调用 SDK")
+            }
             if (entered) sink.note(ToolPhase.UNKNOWN)
             return errorOutput("[${e.javaClass.name}] ${e.message}\n${e.stackTraceToString()}")
         }
