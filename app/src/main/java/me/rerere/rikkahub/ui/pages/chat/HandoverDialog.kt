@@ -34,7 +34,7 @@ internal fun HandoverDialog(conversation: Conversation, assistantName: String, b
     createRelay: suspend (Conversation, String, RelayPlan, String, RelaySelection) -> kotlin.uuid.Uuid,
     preparedNote: List<String>?,
     verifyPrior: suspend (kotlin.uuid.Uuid, kotlin.uuid.Uuid) -> Boolean,
-    findRelay: suspend (kotlin.uuid.Uuid) -> kotlin.uuid.Uuid?,
+    findRelay: suspend (kotlin.uuid.Uuid) -> Conversation?,
     onCreated: (kotlin.uuid.Uuid) -> Unit, onClose: () -> Unit,
     preparedCandidate: me.rerere.rikkahub.data.ai.tools.Candidate? = null,
 ): Unit = key(conversation.id) {
@@ -183,7 +183,10 @@ internal fun HandoverDialog(conversation: Conversation, assistantName: String, b
     }
     val stale = tasksFrom != null && tasksFrom != conversation.todos
     val oversized = remember(body) { body != null && body.encodeToByteArray().size > 131072 }
-    val extensions = if (body != null) relayPreview(baseline) else null
+    var options by remember(body, baseline) { mutableStateOf(RelayChoices()) }
+    var attempted by remember { mutableStateOf<RelaySelection?>(null) }
+    var attemptedPlan by remember { mutableStateOf<RelayPlan?>(null) }
+    val extensions = if (body != null) relayPreview(baseline, plan.entry, options) else null
     LaunchedEffect(extensions) { armed = false }
     val issue = when {
         body == null -> null
@@ -388,12 +391,12 @@ internal fun HandoverDialog(conversation: Conversation, assistantName: String, b
                             scope.launch {
                                 try {
                                     val target = findRelay(kotlin.uuid.Uuid.parse(raw))
-                                    if (target == null) notice = "未找到对应会话，请检查会话列表。" else onCreated(target)
+                                    if (target == null) notice = "未找到对应会话，请检查会话列表。" else onCreated(target.id)
                                 } catch (e: CancellationException) { throw e }
                                 catch (_: Exception) { notice = "暂时无法核对接力记录。" }
                                 finally { busy = false }
                             }
-                        }) { Text("核对并打开上次接力会话") }
+                        }) { Text("打开上次接力（仅核对关联）") }
                     } else if (body == null) {
                         Text("$sourceLabel · 引用 ${excerpts.size} · 来源${if (includeFacts) "已附" else "未附"}",
                             style = MaterialTheme.typography.labelMedium)
@@ -415,6 +418,23 @@ internal fun HandoverDialog(conversation: Conversation, assistantName: String, b
                             style = MaterialTheme.typography.bodySmall)
                         HorizontalDivider()
                         Text(extensions?.label.orEmpty(), color = colors.primary)
+                        val available = extensions?.selection?.available
+                        if (available != null && !uncertain && created == null) {
+                            Text("仅本次沿用来源已开启项；不选则重置。提示可能随后续请求发出，搜索可能联网。",
+                                style = MaterialTheme.typography.bodySmall)
+                            @Composable fun option(label: String, enabled: Boolean, checked: Boolean, change: (Boolean) -> Unit) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Checkbox(checked = checked && enabled, enabled = !busy && enabled, onCheckedChange = {
+                                        armed = false
+                                        change(it)
+                                    })
+                                    Text(label + if (enabled) "" else "（来源为空或关闭）")
+                                }
+                            }
+                            option("自定义系统提示", available.prompt, options.prompt) { options = options.copy(prompt = it) }
+                            option("联网搜索", available.web, options.web) { options = options.copy(web = it) }
+                            option("内置搜索", available.builtin, options.builtin) { options = options.copy(builtin = it) }
+                        }
                         Text("仅沿用选择，世界书按原规则匹配新上下文，技能按需加载；不可用项跳过。")
                         Text("沿用当前助手、可核实的模型及有效原文件夹。保留有效 MCP 勾选（含全关）和派发限制。仅保存草稿，不复制历史、附件、凭据、工作区或单次审批。")
                         if (rawView) {
@@ -482,10 +502,15 @@ internal fun HandoverDialog(conversation: Conversation, assistantName: String, b
                                 busy = true
                                 scope.launch {
                                     try {
-                                        if (findRelay(pendingId) == pendingId) {
+                                        val stored = findRelay(pendingId)
+                                        if (stored?.id == pendingId) {
                                             created = pendingId
                                             uncertain = false
-                                            notice = "已找到本次目标 · 携带未核验，不会重新创建"
+                                            val original = attempted
+                                            val comparison = original ?: extensions?.selection
+                                            val result = comparison?.receipt(baseline.todos, attemptedPlan?.carry ?: plan.carry, stored)
+                                            notice = "已有目标，不重建 · " + (if (original == null) "原选择未核验，按当前预览比较：" else "") +
+                                                (result ?: "配置未核验")
                                         } else notice = "未找到匹配的目标记录，请检查会话列表"
                                     } catch (e: CancellationException) { throw e }
                                     catch (_: Exception) { notice = "读取失败，请稍后重新核对" }
@@ -498,7 +523,10 @@ internal fun HandoverDialog(conversation: Conversation, assistantName: String, b
                                     scope.launch {
                                         try {
                                             notice = ""
-                                            val id = createRelay(baseline, body, plan, successor, checkNotNull(extensions?.selection))
+                                            val selected = checkNotNull(extensions?.selection)
+                                            attempted = selected
+                                            attemptedPlan = plan
+                                            val id = createRelay(baseline, body, plan, successor, selected)
                                             created = id
                                             onCreated(id)
                                         } catch (e: CancellationException) { throw e }

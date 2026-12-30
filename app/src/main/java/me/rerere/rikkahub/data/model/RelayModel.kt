@@ -56,15 +56,79 @@ internal fun Conversation.relayModelConfig(settings: Settings): ConversationConf
     )
 }
 
-// Only references cross the boundary. Entries and skill bodies are resolved at request time.
+internal data class RelayChoices(val prompt: Boolean = false, val web: Boolean = false, val builtin: Boolean = false)
+
+// A failed lookup never reaches this decision. A published or conflicting row must never be replaced.
+internal enum class RelayRetry { Insert, Reuse, Review, Deleted }
+
+// Extension bodies are resolved at request time; only a manually opted-in chat prompt is copied.
 internal data class RelaySelection(
     val config: ConversationConfig,
     val books: Set<Uuid>,
     val skippedBooks: Int,
     val skippedSkills: Int,
     val skippedServers: Int = 0,
+    val modes: Set<Uuid> = emptySet(),
+    val skippedModes: Int = 0,
+    val choices: RelayChoices = RelayChoices(),
+    private val prompt: String? = null,
+    val available: RelayChoices = RelayChoices(),
+    val owner: Uuid? = null,
 ) {
-    fun applyTo(target: Conversation) = target.copy(config = config, lorebookIds = books)
+    fun applyTo(target: Conversation) = target.copy(config = config, lorebookIds = books,
+        modeInjectionIds = modes, customSystemPrompt = prompt)
+
+    override fun toString() = preview()
+
+    fun preview(): String {
+        fun state(on: Boolean) = if (on) "沿用" else "重置"
+        fun refs(n: Int, skipped: Int) = (if (n == 0) "全关" else "$n") +
+            (if (skipped == 0) "" else "（不可用 $skipped）")
+        return "MCP ${refs(config.mcpServers.size, skippedServers)} · ${summary()}" +
+            " · 推理 ${config.reasoningLevel.name} · 模式 ${refs(modes.size, skippedModes)}" +
+            " · 自定义提示${state(prompt != null)} · 联网${state(config.enableWebSearch)} · 内置搜索${state(config.builtInSearch)}"
+    }
+
+    // One comparison for refreshed selection, retry and Room readback. Labels only, never values.
+    fun differences(stored: Conversation): List<String> = buildList {
+        val actual = stored.config
+        if (owner != null && owner != stored.assistantId) add("助手")
+        if (stored.parentConversationId != null || stored.subAgentTask != null) add("子任务")
+        if (actual == null) add("配置缺失") else {
+            if (!actual.relayIsolated) add("隔离")
+            if (actual.chatModelId != config.chatModelId) add("模型")
+            if (actual.modelRoute != config.modelRoute) add("路由")
+            if (actual.dispatchToolLimit != config.dispatchToolLimit) add("派发限制")
+            if (actual.reasoningLevel != config.reasoningLevel) add("推理")
+            if (actual.mcpServers != config.mcpServers) add("MCP")
+            if (actual.enabledSkills != config.enabledSkills) add("技能")
+            if (actual.enableWebSearch != config.enableWebSearch) add("联网")
+            if (actual.builtInSearch != config.builtInSearch) add("内置搜索")
+            if (actual.liveGuidance != null || actual.liveGuidances.isNotEmpty() || actual.liveGuidanceArchive.isNotEmpty()) add("引导")
+        }
+        if (actual?.workspaceId != null || !actual?.workspaceIds.isNullOrEmpty() ||
+            stored.workspaceCwd != null || stored.workspaceCwds.isNotEmpty()) add("工作区")
+        if (stored.lorebookIds != books) add("世界书")
+        if (stored.modeInjectionIds != modes) add("模式")
+        if (stored.customSystemPrompt?.takeIf { it.isNotBlank() } != prompt) add("自定义提示")
+    }
+
+    fun changes(next: RelaySelection, source: Conversation): List<String> = buildList {
+        addAll(differences(next.applyTo(source.copy(assistantId = next.owner ?: source.assistantId,
+            workspaceCwd = null, workspaceCwds = emptyMap()))))
+        if (choices != next.choices || available != next.available) add("本次选择或可用性")
+        if (skippedModes != next.skippedModes || skippedBooks != next.skippedBooks ||
+            skippedSkills != next.skippedSkills || skippedServers != next.skippedServers) add("失效项")
+    }
+
+    fun mismatch(rows: List<TodoItem>, carry: Boolean, stored: Conversation) =
+        differences(stored) + if (stored.todos == (if (carry) rows else emptyList())) emptyList() else listOf("清单")
+
+    fun retry(rows: List<TodoItem>, carry: Boolean, stored: Conversation?, published: Boolean) = when {
+        stored != null -> if (mismatch(rows, carry, stored).isEmpty()) RelayRetry.Reuse else RelayRetry.Review
+        published -> RelayRetry.Deleted
+        else -> RelayRetry.Insert
+    }
 
     fun summary(): String {
         fun count(kept: Int, skipped: Int) = if (kept + skipped == 0) "全关"
@@ -75,7 +139,8 @@ internal data class RelaySelection(
     }
 }
 
-internal fun Conversation.relaySelection(settings: Settings, catalog: () -> List<String>): RelaySelection {
+internal fun Conversation.relaySelection(settings: Settings, entry: RelayEntry = RelayEntry.Preview,
+    options: RelayChoices = RelayChoices(), catalog: () -> List<String>): RelaySelection {
     val isolated = relayModelConfig(settings)
     // Match loadConversation/bindConfig, including legacy per-chat lorebooks. Never
     // use ifEmpty on a bound chat: an empty selection overrides assistant defaults.
@@ -86,17 +151,27 @@ internal fun Conversation.relaySelection(settings: Settings, catalog: () -> List
     val requested = checkNotNull(bound.config).enabledSkills
     val counts = if (requested.isEmpty()) emptyMap() else catalog().groupingBy { it }.eachCount()
     val skills = requested.filterTo(linkedSetOf()) { it.isNotBlank() && counts[it] == 1 }
-    return RelaySelection(isolated.copy(enabledSkills = skills), books,
+    val modes = bound.modeInjectionIds.filterTo(linkedSetOf()) { id ->
+        settings.modeInjections.singleOrNull { it.id == id }?.enabled == true
+    }
+    val current = checkNotNull(bound.config)
+    val available = RelayChoices(!customSystemPrompt.isNullOrBlank(), current.enableWebSearch,
+        settings.getChatModelOf(this)?.tools?.contains(me.rerere.ai.provider.BuiltInTools.Search) == true)
+    val choice = if (entry == RelayEntry.Preview) options else RelayChoices()
+    val target = isolated.copy(enabledSkills = skills, reasoningLevel = current.reasoningLevel,
+        enableWebSearch = choice.web && available.web, builtInSearch = choice.builtin && available.builtin)
+    return RelaySelection(target, books,
         bound.lorebookIds.size - books.size, requested.size - skills.size,
-        (config?.mcpServers ?: checkNotNull(settings.getAssistantById(assistantId)).mcpServers).size - isolated.mcpServers.size)
+        (config?.mcpServers ?: checkNotNull(settings.getAssistantById(assistantId)).mcpServers).size - isolated.mcpServers.size,
+        modes, bound.modeInjectionIds.size - modes.size, choice,
+        customSystemPrompt.takeIf { choice.prompt && available.prompt }, available, assistantId)
 }
 
 // Compare identities, not just counts. Nothing from the draft or a provider goes into the notice.
 internal fun RelaySelection.receipt(rows: List<TodoItem>, carry: Boolean, stored: Conversation?): String {
     if (stored == null) return "携带未核验"
     val actual = stored.config ?: return "配置缺失 · 携带未核验"
-    if (!actual.relayIsolated || actual.modelRoute != config.modelRoute || actual.chatModelId != config.chatModelId ||
-        actual.dispatchToolLimit != config.dispatchToolLimit) return "配置不符 · 携带未核验"
+    val diff = mismatch(rows, carry, stored)
     val plan = when {
         stored.todos != (if (carry) rows else emptyList()) -> if (stored.todos.isEmpty()) "缺失" else "不符"
         rows.isEmpty() -> "无内容"
@@ -114,7 +189,11 @@ internal fun RelaySelection.receipt(rows: List<TodoItem>, carry: Boolean, stored
     }
     return "清单$plan · 配置：MCP ${selection(config.mcpServers, actual.mcpServers, skippedServers)}" +
         " · 技能 ${selection(config.enabledSkills, actual.enabledSkills, skippedSkills)}" +
-        " · 世界书 ${selection(books, stored.lorebookIds, skippedBooks)}"
+        " · 世界书 ${selection(books, stored.lorebookIds, skippedBooks)}" +
+        (if (owner == null) "" else " · 模式 ${selection(modes, stored.modeInjectionIds, skippedModes)}" +
+            " · 推理 ${actual.reasoningLevel.name} · 自定义提示${if (stored.customSystemPrompt.isNullOrBlank()) "空" else "有"}" +
+            " · 联网${if (actual.enableWebSearch) "开" else "关"} · 内置搜索${if (actual.builtInSearch) "开" else "关"}") +
+        (if (diff.isEmpty()) "" else " · 不符：${diff.joinToString("、")}")
 }
 
 internal class RelayNotice(val source: Uuid, val target: Uuid, val summary: String, val existing: Boolean) {

@@ -242,7 +242,7 @@ class ChatVM(
     internal suspend fun verifyRelayPrior(prior: Uuid, current: Uuid): Boolean =
         current == _conversationId && chatService.findRelay(prior, current) == current
 
-    internal suspend fun findRelay(id: Uuid) = chatService.findRelay(_conversationId, id)
+    internal suspend fun findRelay(id: Uuid) = chatService.readRelay(_conversationId, id)
 
     internal suspend fun createRelay(source: Conversation, body: String, plan: me.rerere.rikkahub.data.model.RelayPlan, title: String,
         expected: me.rerere.rikkahub.data.model.RelaySelection): Uuid {

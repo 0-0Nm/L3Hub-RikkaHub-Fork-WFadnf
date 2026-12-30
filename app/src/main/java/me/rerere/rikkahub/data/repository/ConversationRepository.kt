@@ -386,7 +386,10 @@ class ConversationRepository(
         check(source.assistantId == target.assistantId && source.id != target.id)
         insertResolved {
             val stored = checkNotNull(getConversationSummary(source.id))
-            me.rerere.rikkahub.service.requireRelay(stored.config == source.config && stored.lorebookIds == source.lorebookIds, "来源配置已变化，请重新打开会话核对")
+            me.rerere.rikkahub.service.requireRelay(stored.assistantId == source.assistantId &&
+                stored.config == source.config && stored.lorebookIds == source.lorebookIds &&
+                stored.modeInjectionIds == source.modeInjectionIds &&
+                stored.customSystemPrompt.orEmpty() == source.customSystemPrompt.orEmpty(), "来源配置已变化，请重新打开会话核对")
             me.rerere.rikkahub.service.requireRelay(stored.todos == source.todos && stored.folderId == source.folderId && stored.title == source.title, "清单、文件夹或标题已变化，请重新预览")
             val folder = source.folderId?.let { database.folderDao().getFolderById(it.toString()) }
             val titles = if (title.isBlank()) getTitlesOfAssistant(source.assistantId) else emptySet()

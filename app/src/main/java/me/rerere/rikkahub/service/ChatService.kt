@@ -153,6 +153,7 @@ import me.rerere.rikkahub.data.model.getStoredAssistantOf
 import me.rerere.rikkahub.data.model.insertContextCheckpoint
 import me.rerere.rikkahub.data.model.isAwaitingToolApproval
 import me.rerere.rikkahub.data.model.RelaySelection
+import me.rerere.rikkahub.data.model.RelayRetry
 import me.rerere.rikkahub.data.model.RelayNotice
 import me.rerere.rikkahub.data.model.receipt
 import me.rerere.rikkahub.data.model.relayMailbox
@@ -3653,9 +3654,16 @@ class ChatService(
         targetId.takeIf { source.parentConversationId == null && target.assistantId == source.assistantId && target.parentConversationId == null }
     }
 
-    private fun resolveRelay(source: Conversation, settings: Settings) = source.relaySelection(settings) {
-        getKoin().get<SkillManager>().listSkills().map { it.name }
+    internal suspend fun readRelay(sourceId: Uuid, targetId: Uuid): Conversation? = withContext(Dispatchers.IO) {
+        if (findRelay(sourceId, targetId) != targetId) return@withContext null
+        conversationRepo.getConversationSummary(targetId)
     }
+
+    private fun resolveRelay(source: Conversation, settings: Settings,
+        plan: me.rerere.rikkahub.data.model.RelayPlan, expected: RelaySelection) =
+        source.relaySelection(settings, plan.entry, expected.choices) {
+            getKoin().get<SkillManager>().listSkills().map { it.name }
+        }
 
     internal suspend fun createRelay(source: Conversation, body: String, plan: me.rerere.rikkahub.data.model.RelayPlan, title: String,
         expected: RelaySelection): Uuid =
@@ -3693,13 +3701,14 @@ class ChatService(
                     val done = "done:$key"
                     if (state != null && state != pending && state != done) throw RelayUnresolved(id)
                     if (ledger.getString("owner:$key", null) != (if (state == null) null else owner)) throw RelayUnresolved(id)
-                    val resolved = try { resolveRelay(source, settingsStore.awaitLoaded()) }
+                    val resolved = try { resolveRelay(source, settingsStore.awaitLoaded(), plan, expected) }
                     catch (e: Exception) {
                         if (e is CancellationException) throw e
                         if (state != null) throw RelayUnresolved(id)
                         throw RelayBlocked("模型或扩展不可用，请核对来源后重新预览")
                     }
-                    requireRelay(resolved == expected, "模型或扩展选择已变化，请重新预览")
+                    val changed = expected.changes(resolved, source)
+                    requireRelay(changed.isEmpty(), "${changed.joinToString("、")}已变化，请重新预览")
                     val selection = resolved.config
                     if (state == pending) {
                         if (ledger.getString("route:$key", null) != selection.modelRoute) throw RelayUnresolved(id)
@@ -3719,20 +3728,19 @@ class ChatService(
                     }
                     // A lookup error is NOT proof of absence. Never touch a published composer.
                     val existing = try { conversationRepo.getConversationSummary(id) } catch (e: CancellationException) { throw e } catch (_: Exception) { throw RelayUnresolved(id) }
+                    val retry = resolved.retry(source.todos, copyPlan, existing, state == done)
                     if (existing != null) {
                         if (state == null || findRelay(source.id, id) != id) throw RelayUnresolved(id)
                         safe406()
-                        if (existing.todos != (if (copyPlan) source.todos else emptyList())) throw RelayUnresolved(id)
-                        if (!(existing.config?.chatModelId == selection.chatModelId &&
-                            existing.config?.modelRoute == selection.modelRoute && existing.config?.relayIsolated == true &&
-                            existing.lorebookIds == resolved.books && existing.config?.enabledSkills == selection.enabledSkills &&
-                            existing.config?.dispatchToolLimit == selection.dispatchToolLimit && existing.config?.mcpServers == selection.mcpServers
-                        )) throw RelayUnresolved(id)
+                        if (retry != RelayRetry.Reuse) {
+                            announce(existing, true)
+                            throw RelayUnresolved(id)
+                        }
                         try { record406(done) } catch (_: Exception) { throw RelayUnresolved(id) }
                         announce(existing, true)
                         return@withContext id
                     }
-                    requireRelay(state != done, "目标会话已删除，不能重复创建同一份接力")
+                    requireRelay(retry == RelayRetry.Insert, "目标会话已删除，不能重复创建同一份接力")
                     safe406()
                     try { session.flush() }
                     catch (e: CancellationException) { throw e }
@@ -3760,13 +3768,17 @@ class ChatService(
                     }
                     withContext(NonCancellable) {
                         safe406()
-                        requireRelay(runCatching { resolveRelay(source, settingsStore.settingsFlow.value) }.getOrNull() == resolved,
+                        requireRelay(runCatching { resolveRelay(source, settingsStore.settingsFlow.value, plan, expected) }
+                            .getOrNull()?.let { resolved.changes(it, source).isEmpty() } == true,
                             "接力模型、提供商或扩展已变化，请重新确认")
                         requireRelay(drafts.getString(key, null) == draft, "目标草稿已变化，未覆盖")
                         requireRelay(drafts.edit().putString(key, body).commit(),
                             "目标草稿写入失败，请检查存储空间")
                         safe406()
                         try {
+                            val last = runCatching { resolveRelay(source, settingsStore.settingsFlow.value, plan, expected) }.getOrNull()
+                            requireRelay(last != null && resolved.changes(last, source).isEmpty(), "接力配置已变化，请重新预览")
+                            safe406()
                             conversationRepo.insertRelay(source, target, title)
                         } catch (failure: Exception) {
                             // The FTS index can throw after the Room transaction was committed.
@@ -3784,6 +3796,7 @@ class ChatService(
                         // Already committed and linked. A failed optional read must not trigger another create.
                         val stored = try { conversationRepo.getConversationSummary(id) } catch (_: Exception) { null }
                         announce(stored, false)
+                        if (stored == null || resolved.mismatch(source.todos, copyPlan, stored).isNotEmpty()) throw RelayUnresolved(id)
                         id
                     }
                 }

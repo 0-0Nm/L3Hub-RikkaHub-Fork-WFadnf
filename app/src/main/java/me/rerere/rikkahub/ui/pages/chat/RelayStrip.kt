@@ -28,18 +28,16 @@ import me.rerere.rikkahub.data.ai.tools.relayPolicy
 internal data class RelayPreview(val label: String, val selection: RelaySelection? = null)
 
 @Composable
-internal fun relayPreview(source: Conversation): RelayPreview {
+internal fun relayPreview(source: Conversation, entry: RelayEntry, options: RelayChoices = RelayChoices()): RelayPreview {
     val current = me.rerere.rikkahub.ui.context.LocalSettings.current
     val manager = org.koin.compose.koinInject<me.rerere.rikkahub.data.skills.SkillManager>()
-    return key(source.id, source.assistantId, source.config, source.lorebookIds, current) {
+    return key(source.id, source.assistantId, source.config, source.lorebookIds, source.modeInjectionIds, source.customSystemPrompt, current, entry, options) {
         produceState(RelayPreview("正在核对模型与扩展…")) {
             value = try {
                 val selection = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                    source.relaySelection(current) { manager.listSkills().map { it.name } }
+                    source.relaySelection(current, entry, options) { manager.listSkills().map { it.name } }
                 }
-                RelayPreview("MCP ${selection.config.mcpServers.size}" +
-                    (if (selection.skippedServers > 0) "（不可用 ${selection.skippedServers}）" else "") +
-                    " · " + selection.summary(), selection)
+                RelayPreview(selection.preview(), selection)
             } catch (e: CancellationException) { throw e }
             catch (_: Exception) { RelayPreview("无法核对模型或扩展，请检查后重新预览") }
         }.value
@@ -82,24 +80,24 @@ internal fun RelayStrip(source: Conversation, tokens: Int?, capacity: Int?, assi
     val lifecycle by owner.lifecycle.currentStateFlow.collectAsState()
     val window = androidx.compose.ui.platform.LocalWindowInfo.current
     val resumed = androidx.lifecycle.Lifecycle.State.RESUMED
-    val extensions = relayPreview(source)
+    val changedPlan = proposal.originalPlan != null && proposal.originalPlan != source.todos
+    val stale = changedPlan || phase == RelayPhase.Stale || (proposal.requested && proposal.users != source.relayUsers())
+    val eligible = mode == 2 && proposal.requested && proposal.fields.last().isBlank() &&
+        proposal.ticket != null && proposal.ticket == ticket && !proposal.users.isNullOrEmpty()
+    val auto = eligible && !stale && phase == RelayPhase.Ready
+    val countdown = eligible && !stale
+    val plan = remember(source.todos, countdown, settings) {
+        RelayPlan(source.todos, if (countdown) RelayEntry.Countdown else RelayEntry.Quick,
+            settings.policy, ticket = ticket)
+    }
+    val extensions = relayPreview(source, plan.entry)
     val blocked = reason ?: when {
         extensions.selection == null -> extensions.label
         lifecycle != resumed || !window.isWindowFocused -> "等待会话回到前台"
         !relayReady(source, source, false, false) -> "会话尚未就绪"
         else -> null
     }
-    val changedPlan = proposal.originalPlan != null && proposal.originalPlan != source.todos
-    val stale = changedPlan || phase == RelayPhase.Stale || (proposal.requested && proposal.users != source.relayUsers())
-    val eligible = mode == 2 && proposal.requested && proposal.fields.last().isBlank() &&
-        proposal.ticket != null && proposal.ticket == ticket && !proposal.users.isNullOrEmpty()
-    val auto = eligible && !stale && phase == RelayPhase.Ready
     val active = auto && blocked == null
-    val countdown = eligible && !stale
-    val plan = remember(source.todos, countdown, settings) {
-        RelayPlan(source.todos, if (countdown) RelayEntry.Countdown else RelayEntry.Quick,
-            settings.policy, ticket = ticket)
-    }
     var seconds by remember(proposal, source, active, plan) { mutableIntStateOf(5) }
     val latestBlocker by rememberUpdatedState(blocker)
     val latestSource by rememberUpdatedState(source)

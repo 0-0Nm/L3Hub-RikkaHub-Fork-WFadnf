@@ -1,5 +1,6 @@
 package me.rerere.rikkahub.data.model
 
+import me.rerere.ai.core.ReasoningLevel
 import me.rerere.ai.provider.BuiltInTools
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ProviderSetting
@@ -136,5 +137,85 @@ class RelayModelTest {
         val defaults = settings.copy(assistants = listOf(owner.copy(chatModelId = null)), chatModelId = chosen.id)
         assertEquals(chosen.id, source.copy(config = null).relayModelConfig(defaults).chatModelId)
         assertTrue(runCatching { source.relayModelConfig(settings.copy(assistants = emptyList())) }.isFailure)
+    }
+
+    @Test fun allEntriesFreezeReasoningAndFilterModesWithoutFallingBackOnEmpty() {
+        val mode = PromptInjection.ModeInjection(content = "private-mode")
+        val off = mode.copy(id = Uuid.random(), enabled = false)
+        val dup = mode.copy(id = Uuid.random())
+        val defaults = settings.copy(modeInjections = listOf(mode, off, dup, dup), assistants = listOf(
+            owner.copy(modeInjectionIds = setOf(mode.id), reasoningLevel = ReasoningLevel.LOW)))
+        val chat = source.copy(customSystemPrompt = "private-prompt", config = source.config!!.copy(
+            reasoningLevel = ReasoningLevel.OFF, dispatchToolLimit = emptySet()),
+            modeInjectionIds = setOf(mode.id, off.id, dup.id, Uuid.random()))
+        for (entry in RelayEntry.entries) {
+            val selected = chat.relaySelection(defaults, entry) { emptyList() }
+            val target = selected.applyTo(chat.relayTarget(false))
+            assertEquals(ReasoningLevel.OFF, defaults.getAssistantOf(target).reasoningLevel)
+            assertEquals(setOf(mode.id), target.modeInjectionIds)
+            assertEquals(3, selected.skippedModes)
+            assertNull(target.customSystemPrompt)
+            assertTrue(!selected.config.enableWebSearch && !selected.config.builtInSearch)
+            assertTrue(defaults.getAssistantOf(target).allWorkspaceIds.isEmpty())
+            assertEquals(emptySet<String>(), selected.config.dispatchToolLimit)
+            assertTrue("重置" in selected.preview() && "private" !in selected.preview())
+            val closed = chat.copy(modeInjectionIds = emptySet()).relaySelection(defaults, entry) { emptyList() }
+            assertTrue(closed.modes.isEmpty())
+            val legacy = source.copy(config = null).relaySelection(defaults, entry) { emptyList() }
+            assertEquals(setOf(mode.id), legacy.modes)
+            assertEquals(ReasoningLevel.LOW, legacy.config.reasoningLevel)
+            if (entry != RelayEntry.Preview) assertEquals(selected,
+                chat.relaySelection(defaults, entry, RelayChoices(true, true, true)) { emptyList() })
+        }
+    }
+
+    @Test fun promptAndSearchAreSeparateOnceOnlyIntersections() {
+        val flags = listOf(false, true)
+        for (web in flags) for (builtin in flags) for (w in flags) for (b in flags) {
+            val chat = source.copy(config = source.config!!.copy(enableWebSearch = web, builtInSearch = builtin))
+            val selected = chat.relaySelection(settings, RelayEntry.Preview, RelayChoices(web = w, builtin = b)) { emptyList() }
+            val target = selected.applyTo(chat.relayTarget(false))
+            assertEquals(web && w, settings.getAssistantOf(target).enableWebSearch)
+            assertEquals(builtin && b, BuiltInTools.Search in settings.getChatModelOf(target)!!.tools)
+        }
+        for (body in listOf(null, "", "   ", " private-prompt ")) {
+            val chat = source.copy(customSystemPrompt = body)
+            val selected = chat.relaySelection(settings, options = RelayChoices(prompt = true)) { emptyList() }
+            val target = selected.applyTo(chat.relayTarget(false))
+            assertEquals(body?.takeIf { it.isNotBlank() }, target.customSystemPrompt)
+            assertNull(chat.relaySelection(settings) { emptyList() }.applyTo(chat.relayTarget(false)).customSystemPrompt)
+            assertTrue("private" !in selected.toString() + selected.receipt(emptyList(), false, target))
+        }
+    }
+
+    @Test fun driftAndDisconnectedRetryCompareIdentitiesNotCounts() {
+        val one = PromptInjection.ModeInjection()
+        val two = PromptInjection.ModeInjection()
+        val book = Lorebook()
+        val server = me.rerere.rikkahub.data.ai.mcp.McpServerConfig.StreamableHTTPServer()
+        val env = settings.copy(modeInjections = listOf(one, two), lorebooks = listOf(book), mcpServers = listOf(server))
+        val chat = source.copy(modeInjectionIds = setOf(one.id), customSystemPrompt = "private-one",
+            lorebookIds = setOf(book.id), config = source.config!!.copy(mcpServers = setOf(server.id)))
+        fun resolve(c: Conversation) = c.relaySelection(env, options = RelayChoices(true, true, true)) { listOf("private") }
+        val selected = resolve(chat)
+        val row = selected.applyTo(chat.relayTarget(false))
+        val changed = chat.copy(modeInjectionIds = setOf(two.id), customSystemPrompt = "private-two")
+        assertEquals(setOf("模式", "自定义提示"), selected.changes(resolve(changed), changed).toSet())
+        assertTrue(selected.changes(resolve(chat), chat).isEmpty())
+        val altered = row.copy(modeInjectionIds = setOf(two.id), lorebookIds = setOf(Uuid.random()),
+            customSystemPrompt = "private-two", config = selected.config.copy(enabledSkills = setOf("other"),
+                mcpServers = setOf(Uuid.random()), reasoningLevel = ReasoningLevel.LOW,
+                builtInSearch = false, enableWebSearch = false, dispatchToolLimit = emptySet()))
+        val fields = setOf("模式", "世界书", "技能", "MCP", "推理", "联网", "内置搜索", "派发限制", "自定义提示")
+        assertEquals(fields, selected.differences(altered).toSet())
+        val receipt = selected.receipt(emptyList(), false, altered)
+        assertTrue(fields.all { it in receipt } && "private" !in receipt)
+        for (published in listOf(false, true)) {
+            assertEquals(RelayRetry.Reuse, selected.retry(emptyList(), false, row, published))
+            assertEquals(RelayRetry.Review, selected.retry(emptyList(), false, altered, published))
+            assertEquals(RelayRetry.Review, selected.retry(listOf(TodoItem("x")), true, row, published))
+        }
+        assertEquals(RelayRetry.Deleted, selected.retry(emptyList(), false, null, true))
+        assertEquals(RelayRetry.Insert, selected.retry(emptyList(), false, null, false))
     }
 }
