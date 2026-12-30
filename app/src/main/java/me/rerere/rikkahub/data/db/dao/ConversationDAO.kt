@@ -33,6 +33,9 @@ interface ConversationDAO {
     """)
     fun observeBranch(root: String, depth: Int): Flow<List<TaskBranchRow>>
 
+    @Query("SELECT todos FROM conversationentity WHERE id = :id")
+    fun observeTaskTodos(id: String): Flow<String?>
+
     @Query("SELECT sub_agent_state FROM conversationentity WHERE parent_conversation_id = :parentId")
     suspend fun relayChildStates(parentId: String): List<String>
 

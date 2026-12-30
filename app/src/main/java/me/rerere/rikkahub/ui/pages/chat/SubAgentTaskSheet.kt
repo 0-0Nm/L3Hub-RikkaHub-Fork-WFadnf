@@ -2,6 +2,7 @@ package me.rerere.rikkahub.ui.pages.chat
 
 import android.animation.ValueAnimator
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import me.rerere.rikkahub.RuntimeDiary
@@ -144,7 +145,29 @@ internal class TaskTreeMemory(val owner: Uuid) {
     private var epoch = 0L
     var cached: TaskNode? = null
         private set
-    var selected = owner
+    var selected by mutableStateOf(owner)
+        private set
+
+    fun select(id: Uuid) {
+        if (selected == id) return
+        resetDetail()
+        selected = id
+    }
+
+    private fun resetDetail() {
+        openTools.clear()
+        todoOpen = true
+        detailPosition = 0 to 0
+    }
+
+    fun missing(ticket: Long): Boolean {
+        if (ticket != epoch) return false
+        cached = null
+        resetDetail()
+        selected = owner
+        listPosition = 0 to 0
+        return true
+    }
     var listPosition = 0 to 0
     var detailPosition = 0 to 0
     var todoOpen = true
@@ -153,6 +176,7 @@ internal class TaskTreeMemory(val owner: Uuid) {
     fun begin() = ++epoch
     fun accept(ticket: Long, root: TaskNode): Boolean {
         if (ticket != epoch || root.conversation.id != owner) return false
+        if (!root.containsId(selected)) select(owner)
         var remaining = 256
         var chars = 131072
         fun fits(node: TaskNode): Boolean {
@@ -163,6 +187,25 @@ internal class TaskTreeMemory(val owner: Uuid) {
         cached = root.takeIf { fits(it) }
         return true
     }
+}
+
+private fun TaskNode.containsId(id: Uuid): Boolean =
+    conversation.id == id || children.any { it.containsId(id) }
+
+// The resident session can contribute streaming messages only, never persisted metadata or todos.
+internal fun taskDetail(stored: Conversation, streaming: Conversation?): Conversation {
+    if (streaming == null || streaming.id != stored.id ||
+        streaming.parentConversationId != stored.parentConversationId ||
+        streaming.assistantId != stored.assistantId || streaming.subAgentState != stored.subAgentState ||
+        streaming.updateAt < stored.updateAt || streaming.messageNodes.size < stored.messageNodes.size
+    ) return stored
+    // A newer sibling branch does not extend the selected messages.
+    if (streaming.messageNodes.any { it.selectIndex !in it.messages.indices }) return stored
+    for ((index, node) in stored.messageNodes.withIndex()) {
+        val live = streaming.messageNodes[index]
+        if (node.id != live.id || node.messages.getOrNull(node.selectIndex)?.id != live.currentMessage.id) return stored
+    }
+    return stored.copy(messageNodes = streaming.messageNodes)
 }
 
 internal fun buildTaskTree(root: Conversation, rows: List<Conversation>): TaskNode {
@@ -362,6 +405,7 @@ internal fun SubAgentTaskTree(
         settings.assistants.associate { it.id to it.name }
     }
     var tree by remember(memory) { mutableStateOf(memory.cached) }
+    var rootMissing by remember(memory) { mutableStateOf(false) }
     var failed by remember(memory) { mutableStateOf(false) }
     var retry by remember(memory) { mutableStateOf(0) }
     var fresh by remember(memory) { mutableStateOf(false) }
@@ -400,18 +444,25 @@ internal fun SubAgentTaskTree(
         val start = System.nanoTime()
         val hit = tree != null
         var initial = true
+        rootMissing = false
         failed = false
         try {
             repository.taskBranch(conversationId, MAX_TREE_DEPTH).collect { rows ->
                 val loaded = withContext(Dispatchers.Default) {
-                    val root = chatService.residentChat(conversationId) ?: rows.first { it.id == conversationId }
-                    buildTaskTree(root, rows.map { row ->
-                        chatService.residentChat(row.id)?.takeIf { it.parentConversationId == row.parentConversationId }
-                            ?: row
-                    })
+                    rows.firstOrNull { it.id == conversationId }?.let { buildTaskTree(it, rows) }
                 }
                 coroutineContext.ensureActive()
-                if (memory.accept(ticket, loaded)) {
+                if (loaded == null) {
+                    if (memory.missing(ticket)) {
+                        previewId = null
+                        rootMissing = true
+                        tree = null
+                        fresh = false
+                        failed = true
+                    }
+                } else if (memory.accept(ticket, loaded)) {
+                    if (previewId?.let { loaded.containsId(it) } == false) previewId = null
+                    failed = false
                     tree = loaded
                     fresh = true
                     if (initial) RuntimeDiary.tree(if (hit) Signal.HIT else Signal.COLD, start)
@@ -422,6 +473,7 @@ internal fun SubAgentTaskTree(
             throw e
         } catch (_: Exception) {
             coroutineContext.ensureActive()
+            rootMissing = false
             failed = true
             fresh = false
             RuntimeDiary.tree(Signal.READ_ERROR, start)
@@ -436,7 +488,9 @@ internal fun SubAgentTaskTree(
     }
     DisposableEffect(memory) {
         onDispose {
-            memory.listPosition = taskListState.firstVisibleItemIndex to taskListState.firstVisibleItemScrollOffset
+            if (memory.cached != null) {
+                memory.listPosition = taskListState.firstVisibleItemIndex to taskListState.firstVisibleItemScrollOffset
+            }
         }
     }
     val lifecycleState by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
@@ -460,38 +514,70 @@ internal fun SubAgentTaskTree(
             taskListState.scrollToItem(flat.lastIndex, scrollOffset = Int.MAX_VALUE / 4)
         }
     }
-    var selectedId by remember(memory) { mutableStateOf(memory.selected) }
-    val selected = flat.firstOrNull { it.node.conversation.id == selectedId } ?: flat.firstOrNull()
-    // 工具明细只为选中的会话加载：树里存的是不带消息的摘要
-    val selectedConversationId = selected?.node?.conversation?.id
-    val phase = selected?.node?.conversation?.subAgentState
-    var detail by remember(memory, selectedConversationId) {
-        mutableStateOf(selectedConversationId?.let { chatService.residentChat(it) })
-    }
+    val selectedId = memory.selected
+    val selected = flat.firstOrNull { it.node.conversation.id == selectedId }
+    val summary = selected?.node?.conversation
+    val selectedConversationId = summary?.id
+    val phase = summary?.subAgentState
+    val selectedJob = selectedConversationId?.let { jobs[it] }
     var detailRetry by remember(memory, selectedConversationId) { mutableStateOf(0) }
-    var detailFailed by remember(memory, selectedConversationId) { mutableStateOf(false) }
-    LaunchedEffect(memory, selectedConversationId, phase, selectedConversationId?.let { jobs[it] }, detailRetry) {
-        detailFailed = false
+    var detailFailed by remember(memory, summary, selectedJob) { mutableStateOf(false) }
+    var detail by remember(memory, summary, selectedJob) { mutableStateOf<Conversation?>(null) }
+    LaunchedEffect(memory, summary, selectedJob, detailRetry) {
         val id = selectedConversationId ?: return@LaunchedEffect
-        val loaded = runCatching { chatService.getConversation(id) }.getOrNull()
-        coroutineContext.ensureActive()
-        detailFailed = loaded == null
-        if (loaded != null) detail = loaded
-        while (jobs[id] != null) {
-            delay(1000)
-            chatService.residentChat(id)?.let { detail = it; detailFailed = false }
+        detailFailed = false
+        try {
+            var stored: Conversation? = null
+            fun publish() {
+                detail = stored?.let { row ->
+                    taskDetail(row, if (selectedJob?.isActive == true) chatService.residentChat(id) else null)
+                }
+            }
+            // The timer never reads Room and only samples the selected running job.
+            val sampler = launch {
+                while (selectedJob?.isActive == true) {
+                    delay(1000)
+                    coroutineContext.ensureActive()
+                    publish()
+                }
+            }
+            try {
+                repository.taskTodoRevision(id).collectLatest { raw ->
+                    stored = null
+                    detail = null
+                    val row = if (raw == null) null else withContext(Dispatchers.IO) {
+                        repository.readTaskDetail(id)
+                    }
+                    coroutineContext.ensureActive()
+                    stored = row?.takeIf {
+                        it.id == id && it.parentConversationId == summary?.parentConversationId &&
+                            it.assistantId == summary?.assistantId
+                    }
+                    detailFailed = stored == null
+                    publish()
+                }
+            } finally {
+                sampler.cancel()
+            }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            coroutineContext.ensureActive()
+            detail = null
+            detailFailed = true
         }
     }
     val current = detail
-    val selectedJob = selectedConversationId?.let { jobs[it] }
-    var delivery by remember(selectedConversationId, phase, current?.messageNodes?.lastOrNull(), revision, selectedJob) {
+    var delivery by remember(summary, current != null, current?.messageNodes?.lastOrNull(), revision, selectedJob) {
         mutableStateOf("回传未核实")
     }
     LaunchedEffect(current, revision, selectedJob, phase) {
         if (current?.parentConversationId != null && current.subAgentState == phase &&
             (selectedJob == null || phase != SUB_AGENT_STATE_COMPLETED)) {
-            delivery = runCatching { withContext(Dispatchers.IO) { chatService.deliveryLabel(current) } }
+            val label = runCatching { withContext(Dispatchers.IO) { chatService.deliveryLabel(current) } }
                 .getOrDefault("回传未核实")
+            coroutineContext.ensureActive()
+            delivery = label
         }
     }
 
@@ -553,7 +639,7 @@ internal fun SubAgentTaskTree(
         }
         if (failed) {
             androidx.compose.material3.TextButton(onClick = { retry++ }) {
-                Text(if (tree == null) "读取失败 · 点此重试" else "刷新失败，显示上次结果 · 重试")
+                Text(if (rootMissing) "主会话尚未保存或已移除 · 重试" else if (tree == null) "读取失败 · 点此重试" else "刷新失败，显示上次结果 · 重试")
             }
         } else if (!fresh && tree != null) {
             Text("正在更新任务树…", style = MaterialTheme.typography.labelSmall)
@@ -613,15 +699,7 @@ internal fun SubAgentTaskTree(
                                     animateStatusDot = motionEnabled && visible,
                                     assistantName = assistantNames[item.node.conversation.assistantId].orEmpty(),
                                     selected = item.node.conversation.id == selected?.node?.conversation?.id,
-                                    onClick = {
-                                        if (id != selectedId) {
-                                            memory.openTools.clear()
-                                            memory.todoOpen = true
-                                            memory.detailPosition = 0 to 0
-                                            memory.selected = id
-                                            selectedId = id
-                                        }
-                                    },
+                                    onClick = { memory.select(id) },
                                 )
                             }
                         }
@@ -790,7 +868,7 @@ private fun AgentDetail(
     }
     DisposableEffect(memory, conversation.id) {
         onDispose {
-            if (memory.selected == conversation.id) {
+            if (memory.selected == conversation.id && memory.cached != null) {
                 memory.detailPosition = scroll.firstVisibleItemIndex to scroll.firstVisibleItemScrollOffset
             }
         }

@@ -139,17 +139,18 @@ fun LogPage() {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text("本机运行诊断", Modifier.weight(1f))
                             if (diary.ready) {
-                                TextButton(onClick = { RuntimeDiary.reset(diary.enabled) }) { Text("清空") }
-                                Switch(checked = diary.enabled, onCheckedChange = RuntimeDiary::reset)
+                                TextButton(onClick = { RuntimeDiary.clear() }) { Text("清空") }
+                                Switch(checked = diary.enabled, enabled = !diary.pending, onCheckedChange = RuntimeDiary::setEnabled)
                             }
                         }
                         Text("独立于请求日志，不上传。仅保留最近 24 小时、最多 256 条，关闭即清空。" +
-                            "同号只表示同一连接故障或会话，时间相邻不代表因果。进入执行不代表操作成功。",
+                            "随机同号仅供关联参考，时间相邻不代表因果。进入执行不代表操作成功。",
                             style = MaterialTheme.typography.bodySmall)
                     }
                     if (diary.error) item { Text("存储异常，记录或清空未核实，请重试清空。", color = MaterialTheme.colorScheme.error) }
                     if (diary.rows.isEmpty()) item {
                         Text(when {
+                            diary.pending -> "正在更新诊断存储…"
                             !diary.ready -> "读取中…"
                             !diary.enabled -> "未开启"
                             else -> "暂无记录"

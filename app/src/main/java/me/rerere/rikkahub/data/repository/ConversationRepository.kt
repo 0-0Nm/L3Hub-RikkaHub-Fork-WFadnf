@@ -549,6 +549,17 @@ class ConversationRepository(
         return conversationEntityToConversation(entity, emptyList())
     }
 
+    // Exact encoded content includes owner, ordering and status. Never put it in the VM tree.
+    internal fun taskTodoRevision(id: Uuid) = taskTodoChanges(conversationDAO.observeTaskTodos(id.toString()))
+
+    // Read a single snapshot; skipped pages must not appear as empty tasks.
+    internal suspend fun readTaskDetail(id: Uuid): Conversation? = database.withTransaction {
+        val row = conversationDAO.getConversationById(id.toString()) ?: return@withTransaction null
+        val nodes = loadMessageNodes(row.id, strict = true)
+        check(nodes.all { it.selectIndex in it.messages.indices })
+        conversationEntityToConversation(row, nodes).also { verifyTaskTodos(row.todos, it.todos) }
+    }
+
     internal fun taskBranch(root: Uuid, depth: Int) = conversationDAO.observeBranch(root.toString(), depth)
         .distinctUntilChanged().map { rows ->
             rows.map { row ->
@@ -804,4 +815,12 @@ internal suspend fun AppDatabase.writeFolderRows(changes: Map<Uuid, Uuid?>, owne
         dao.updateFolderId(key, destination)
         check(dao.getConversationById(key) == row.copy(folderId = destination))
     }
+}
+
+internal fun taskTodoChanges(source: Flow<String?>): Flow<String?> = source.distinctUntilChanged()
+
+internal fun verifyTaskTodos(raw: String, decoded: List<TodoItem>) {
+    val value = JsonInstant.parseToJsonElement(raw.ifBlank { "[]" })
+    val items = if (value is kotlinx.serialization.json.JsonObject) value.getValue("items") else value
+    check(JsonInstant.decodeFromString<List<TodoItem>>(items.toString()) == decoded)
 }
