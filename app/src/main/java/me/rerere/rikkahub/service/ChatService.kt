@@ -58,6 +58,7 @@ import me.rerere.ai.provider.BuiltInTools
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ModelAbility
 import me.rerere.ai.ui.ToolApprovalState
+import me.rerere.ai.ui.ReplyPhase
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.isEmptyInputMessage
@@ -2447,6 +2448,8 @@ class ChatService(
             lateinit var savedTurn: Conversation
             var previousPlan = session.state.value.todos
             var finishReason: AgentFinishReason? = null
+            var displayedReply: Uuid? = null
+            var terminal = ReplyPhase.Unknown
             // 上一段是压缩后新开的；摘要加系统提示词本身就超过阈值时再压也没用，这一轮不再压缩
             var afterCompression = false
             var compressionUseless = false
@@ -2573,7 +2576,13 @@ class ChatService(
                             is AgentEvent.MessageUpdated -> {
                                 // 生成过程中只有网络重试的提示会留着，收到新内容说明重试已经成功
                                 session.processingStatus.value = null
-                                session.update { it.upsertMessage(replyNodeId, event.message) }
+                                val phase = when {
+                                    event.streamingBody -> ReplyPhase.Typing
+                                    event.parallelBatch -> ReplyPhase.Parallel
+                                    else -> ReplyPhase.Active
+                                }
+                                session.update { it.upsertMessage(replyNodeId, event.message.copy(replyPhase = phase)) }
+                                displayedReply = event.message.id
                                 confirmInjected(session)
                                 session.replyMessageId.value = event.message.id
                                 // 内存更新完就把这一帧投给草稿文件：进程被杀时这一轮还能从这里恢复
@@ -2588,6 +2597,15 @@ class ChatService(
                             is AgentEvent.Retrying -> {
                                 logRetry(event.attempt)
                                 session.processingStatus.value = retryStatus(event.attempt)
+                                displayedReply?.let { id ->
+                                    session.update { current ->
+                                        val reply = current.messageNodes.lastOrNull { it.id == replyNodeId }
+                                            ?.messages?.firstOrNull { it.id == id }
+                                        if (reply?.replyPhase == ReplyPhase.Typing)
+                                            current.upsertMessage(replyNodeId, reply.copy(replyPhase = ReplyPhase.Active))
+                                        else current
+                                    }
+                                }
                             }
 
                             is AgentEvent.Finished -> {
@@ -2599,20 +2617,31 @@ class ChatService(
                     currentCoroutineContext().ensureActive()
                     if (finishReason == AgentFinishReason.WaitingForWorkspace) throw WorkspaceHold()
                     checkWorkspace(session, pinned)
-                    if (finishReason != AgentFinishReason.Paused) break
+                    if (finishReason != AgentFinishReason.Paused) {
+                        terminal = replyEndPhase(finishReason)
+                        break
+                    }
 
                     afterCompression = compressMidTurn(session)
+                    displayedReply = null
                     // 压缩成功：检查点在末尾，新开一条回复；失败：接着刚才那条回复写
                     target = replyTargetOf(session.state.value, regenerateNodeId = null)
                     session.replyMessageId.value = target.continuedMessageId
                 }
+            } catch (e: CancellationException) {
+                terminal = if (e is WorkspaceHold) ReplyPhase.Unknown else ReplyPhase.Stopped
+                throw e
+            } catch (e: Exception) {
+                terminal = ReplyPhase.Failed
+                throw e
             } finally {
                 val active = currentCoroutineContext().isActive
                 withContext(NonCancellable) {
                     session.processingStatus.value = null
                     // 可能被取消了，或者意外结束，兜底保存
                     injecting.remove(conversationId)
-                    val finished = session.finishGeneration()
+                    val finished = session.finishGeneration(displayedReply,
+                        if (active) terminal else ReplyPhase.Stopped)
                     savedTurn = finished
                     // A later provider error must not turn a flushed await into a second notice.
                     val claims = synchronized(claimedInRound) { claimedInRound[conversationId]?.toList().orEmpty() }
@@ -4479,4 +4508,10 @@ internal object NativeApprovals {
         waiting.value = waiting.value.filterNot { it.first.chat == c.id && it.first.call.toolCallId == id }
         if (ticket != null) granted.getOrPut(c.id) { mutableMapOf() }[id] = ticket
     }
+}
+
+internal fun replyEndPhase(reason: AgentFinishReason?): ReplyPhase = when (reason) {
+    AgentFinishReason.Completed -> ReplyPhase.Completed
+    AgentFinishReason.StepLimitReached -> ReplyPhase.Stopped
+    else -> ReplyPhase.Unknown
 }

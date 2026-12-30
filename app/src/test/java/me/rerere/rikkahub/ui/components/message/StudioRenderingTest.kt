@@ -8,6 +8,12 @@ import androidx.compose.ui.unit.LayoutDirection
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import me.rerere.ai.agent.AgentFinishReason
+import me.rerere.ai.ui.ReplyPhase
+import me.rerere.ai.ui.ToolApprovalState
+import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkahub.service.replyEndPhase
+import kotlin.time.Instant
 import me.rerere.rikkahub.data.datastore.BackgroundEffectType
 
 class StudioRenderingTest {
@@ -53,5 +59,55 @@ class StudioRenderingTest {
         assertFalse(bubbleLayerFits(400, 9000))
         assertFalse(bubbleLayerFits(0, 60))
         assertFalse(bubbleLayerFits(Int.MAX_VALUE, Int.MAX_VALUE))
+    }
+}
+
+class ReplySteps474Test {
+    private val now = Instant.fromEpochMilliseconds(1000)
+    private val call = UIMessagePart.Tool("id", "get_time_info", "private", startedAt = now)
+    private val text = UIMessagePart.Text("body")
+    private val done = call.copy(output = listOf(text), finishedAt = now)
+    private fun summary(vararg parts: UIMessagePart) = parts.toList().groupMessageParts().stepSummary()
+
+    @Test fun onlyConfirmedEndCounts() {
+        val rows = summary(UIMessagePart.Reasoning("private"), done, text)
+        assertTrue(rows.steps == 2 && rows.running == 0)
+        assertTrue(rows.title(replyEndPhase(AgentFinishReason.Completed)) == StepTitle.Done)
+        assertTrue(rows.title(replyEndPhase(AgentFinishReason.StepLimitReached)) == StepTitle.Stopped)
+        assertTrue(rows.title(ReplyPhase.Stopped) == StepTitle.Stopped)
+        assertTrue(rows.title(ReplyPhase.Failed) == StepTitle.Failed)
+        assertTrue(rows.title(replyEndPhase(null)) == StepTitle.History)
+        assertTrue(rows.title(replyEndPhase(AgentFinishReason.Paused)) == StepTitle.History)
+        assertFalse(summary(call).title(ReplyPhase.Completed) == StepTitle.Done)
+        val rejected = done.copy(approvalState = ToolApprovalState.Denied())
+        assertFalse(summary(rejected).title(ReplyPhase.Completed) == StepTitle.Done)
+    }
+
+    @Test fun streamingCanReturnToTools() {
+        repeat(3) { assertTrue(summary(done, text).title(ReplyPhase.Typing) == StepTitle.Typing) }
+        val next = summary(done, text, call.copy(toolCallId = "next"))
+        assertTrue(next.title(ReplyPhase.Active) == StepTitle.Tool && next.label == "get_time_info")
+        assertTrue(summary(call.copy(toolName = "private")).label == null)
+        assertTrue(summary(call.copy(startedAt = null)).running == 0)
+        assertTrue(summary(call).title(ReplyPhase.Unknown) == StepTitle.History)
+    }
+
+    @Test fun parallelRequiresSharedStartAndDistinctRunningCalls() {
+        val other = call.copy(toolCallId = "other")
+        val batch = summary(call, other, call.copy(toolCallId = "queued", startedAt = null))
+        assertFalse(batch.title(ReplyPhase.Active) == StepTitle.Parallel)
+        assertTrue(batch.title(ReplyPhase.Parallel) == StepTitle.Parallel && batch.running == 2 && batch.steps == 3)
+        assertTrue(summary(done, other).running == 1)
+        assertFalse(summary(call, call).running > 1)
+        assertFalse(summary(call, other.copy(startedAt = Instant.fromEpochMilliseconds(1200))).running > 1)
+    }
+
+    @Test fun pendingBeatsCompletionAndTyping() {
+        val review = call.copy(approvalState = ToolApprovalState.Pending)
+        val ask = review.copy(toolCallId = "ask", toolName = "ask_user")
+        assertTrue(summary(review, text).title(ReplyPhase.Typing) == StepTitle.Approval)
+        val both = summary(review, ask, text)
+        assertTrue(both.pending && both.approval && both.answer && both.running == 0)
+        assertTrue(both.title(ReplyPhase.Completed) == StepTitle.Answer)
     }
 }

@@ -103,7 +103,14 @@ import me.rerere.ai.ui.isEmptyUIMessage
 import me.rerere.hugeicons.HugeIcons
 import coil3.compose.AsyncImage
 import me.rerere.hugeicons.stroke.ArrowDown01
-import me.rerere.hugeicons.stroke.ArrowUp01
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
+import me.rerere.ai.ui.ReplyPhase
 import me.rerere.hugeicons.stroke.File02
 import me.rerere.hugeicons.stroke.Files02
 import me.rerere.hugeicons.stroke.MusicNote03
@@ -404,6 +411,7 @@ fun ChatMessage(
                                 messageKey = "${node.id}:${message.id}",
                                 assistant = assistant,
                                 role = message.role,
+                                phase = message.replyPhase,
                                 parts = message.parts,
                                 annotations = message.annotations,
                                 loading = loading,
@@ -545,35 +553,49 @@ fun ChatMessage(
 // 最后一段正文之前的步骤整体折叠时显示的开关
 @Composable
 private fun EarlierStepsToggle(
+    summary: StepSummary,
+    phase: ReplyPhase,
     collapsed: Boolean,
-    count: Int,
-    onToggle: () -> Unit,
+    onToggle: (() -> Unit)?,
 ) {
+    val title = when (summary.title(phase)) {
+        StepTitle.Answer -> stringResource(R.string.steps_answer)
+        StepTitle.Approval -> stringResource(R.string.steps_approval)
+        StepTitle.Tool -> if (summary.label == null) stringResource(R.string.steps_tool)
+            else stringResource(R.string.steps_named, "\u2066${summary.label}\u2069")
+        StepTitle.Parallel -> stringResource(R.string.steps_parallel, summary.running)
+        StepTitle.Typing -> stringResource(R.string.steps_typing)
+        StepTitle.Active -> stringResource(R.string.steps_active)
+        StepTitle.Done -> stringResource(R.string.steps_done, summary.steps)
+        StepTitle.Stopped -> stringResource(R.string.steps_stopped)
+        StepTitle.Failed -> stringResource(R.string.steps_failed)
+        StepTitle.History -> if (summary.steps > 0) stringResource(R.string.steps_history, summary.steps)
+            else stringResource(R.string.steps_details)
+    }
+    val control = if (onToggle == null) Modifier else {
+        val action = stringResource(if (collapsed) R.string.chat_message_expand_content else R.string.chat_message_collapse_content)
+        val state = stringResource(if (collapsed) R.string.steps_closed else R.string.steps_open)
+        Modifier.semantics { stateDescription = state }
+            .clickable(role = Role.Button, onClickLabel = action, onClick = onToggle)
+    }
     Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(MaterialTheme.shapes.small)
-            .clickable(onClick = onToggle)
-            .padding(vertical = 6.dp, horizontal = 4.dp),
+        modifier = Modifier.fillMaxWidth().clip(MaterialTheme.shapes.small).then(control)
+            .heightIn(min = 48.dp).padding(vertical = 6.dp, horizontal = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        Icon(
-            imageVector = if (collapsed) HugeIcons.ArrowDown01 else HugeIcons.ArrowUp01,
-            contentDescription = null,
-            modifier = Modifier.size(16.dp),
-            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
+        if (onToggle != null) {
+            // Compose observes the system duration scale; no height transition on token changes.
+            val angle by animateFloatAsState(if (collapsed) 0f else 180f, tween(140), label = "steps")
+            Icon(HugeIcons.ArrowDown01, null, Modifier.size(18.dp).rotate(angle),
+                tint = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
         Text(
-            text = stringResource(
-                if (collapsed) {
-                    R.string.chat_message_expand_earlier_steps
-                } else {
-                    R.string.chat_message_collapse_earlier_steps
-                },
-                count,
-            ),
-            style = MaterialTheme.typography.labelMedium,
+            text = title,
+            modifier = Modifier.weight(1f),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            style = MaterialTheme.typography.labelLarge,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
     }
@@ -585,6 +607,7 @@ private const val COLLAPSED_VISIBLE_STEPS = 2
 @Composable
 private fun MessagePartsBlock(
     messageKey: String,
+    phase: ReplyPhase,
     assistant: Assistant?,
     role: MessageRole,
     model: Model?,
@@ -657,51 +680,38 @@ private fun MessagePartsBlock(
         return
     }
 
-    // Render parts in original order (group thinking/tool as chain-of-thought)
-    val groupedParts = remember(parts) { parts.groupMessageParts() }
-    // 最后一段正文之前的内容整体再折叠一层；展开后思考和工具仍按原来的方式折叠
-    val lastBodyIndex = groupedParts.indexOfLast { block ->
-        block is MessagePartBlock.ContentBlock && (block.part as? UIMessagePart.Text)?.text?.isNotBlank() == true
-    }
-    // 流式过程中也参与折叠：正在输出的正文留在外面，之前的思考和工具先收起来
-    val blocksBeforeBody = if (role == MessageRole.ASSISTANT) {
+    // Cache the stable prefix including approval checks and chart parsing. Never key expansion by tokens.
+    val body = (parts.lastOrNull() as? UIMessagePart.Text)?.takeIf { it.text.isNotBlank() }
+    val prefix = if (body == null) parts else parts.subList(0, parts.lastIndex)
+    val blocks = remember(prefix) { prefix.groupMessageParts() }
+    val summary = remember(blocks) { blocks.stepSummary() }
+    val hidden = remember(blocks, body != null, role) {
         when {
-            lastBodyIndex > 0 -> groupedParts.subList(0, lastBodyIndex)
-            // 还没有正文（只有一段思考或一次工具调用）时整段内容都参与折叠
-            lastBodyIndex <= 0 && groupedParts.isNotEmpty() &&
-                groupedParts.none { it is MessagePartBlock.ContentBlock } -> groupedParts
-            else -> emptyList()
+            role != MessageRole.ASSISTANT || summary.pending -> 0
+            body != null || blocks.none { it is MessagePartBlock.ContentBlock } -> blocks.size
+            else -> blocks.indexOfLast { it is MessagePartBlock.ContentBlock &&
+                (it.part as? UIMessagePart.Text)?.text?.isNotBlank() == true }.coerceAtLeast(0)
         }
-    } else {
-        emptyList()
     }
-    // 正文之前的思考/工具内容整体再折叠一层；单个纯思考链或单张工具卡也走这层折叠
-    val hiddenBlocks = blocksBeforeBody
-    // 等待审批的工具不能藏起来，否则用户看不到审批按钮
-    val hiddenPendingTool = hiddenBlocks.any { block ->
-        block is MessagePartBlock.ThinkingBlock && block.steps.any { it is ThinkingStep.ToolStep && it.tool.isPending }
+    var expanded by rememberSaveable(messageKey) { mutableStateOf(false) }
+    if (role == MessageRole.ASSISTANT && (hidden > 0 || summary.pending || summary.steps > 0)) {
+        EarlierStepsToggle(summary, phase, !expanded, if (hidden > 0) ({ expanded = !expanded }) else null)
     }
-    val collapsibleCount = if (hiddenPendingTool) 0 else hiddenBlocks.size
-    // 不能按 parts 记住：流式时每个 chunk 都会重建列表，展开状态会被重置
-    var showEarlierSteps by remember { mutableStateOf(false) }
-
-    if (collapsibleCount > 0) {
-        EarlierStepsToggle(
-            collapsed = !showEarlierSteps,
-            count = collapsibleCount,
-            onToggle = { showEarlierSteps = !showEarlierSteps },
-        )
-    }
-    groupedParts.fastForEachIndexed { index, block ->
-        if (collapsibleCount > 0 && !showEarlierSteps && index < collapsibleCount) {
-            return@fastForEachIndexed
-        }
+    val start = if (expanded) 0 else hidden
+    val end = blocks.size + if (body == null) 0 else 1
+    for (index in start until end) {
+        val block = if (index < blocks.size) blocks[index]
+            else MessagePartBlock.ContentBlock(checkNotNull(body), parts.lastIndex)
         when (block) {
             is MessagePartBlock.ThinkingBlock -> {
                 if (block.steps.isNotEmpty()) {
                     // 等待审批的工具不能折叠起来，否则用户看不到审批按钮，这一轮会一直卡在等待审批
-                    val firstPendingIndex = block.steps.indexOfFirst { it is ThinkingStep.ToolStep && it.tool.isPending }
-                    val collapsedVisibleCount = if (firstPendingIndex == -1) {
+                    val firstPendingIndex = remember(block.steps) {
+                        block.steps.indexOfFirst { it is ThinkingStep.ToolStep && it.tool.isPending }
+                    }
+                    val collapsedVisibleCount = if (expanded && index < hidden) {
+                        block.steps.size
+                    } else if (firstPendingIndex == -1) {
                         COLLAPSED_VISIBLE_STEPS
                     } else {
                         maxOf(COLLAPSED_VISIBLE_STEPS, block.steps.size - firstPendingIndex)
@@ -765,7 +775,8 @@ private fun MessagePartsBlock(
                                     ChatMessageToolStep(
                                         messageKey = messageKey,
                                         tool = step.tool,
-                                        loading = loading && !step.tool.isExecuted,
+                                        loading = (phase == ReplyPhase.Active || phase == ReplyPhase.Parallel) &&
+                                            step.tool.isExecutingStep(),
                                         assistant = assistant,
                                         onToolApproval = onToolApproval,
                                         onToolAnswer = onToolAnswer,
@@ -775,7 +786,7 @@ private fun MessagePartsBlock(
 
                             is ThinkingStep.ServerToolStep -> {
                                 key(step.tool.toolCallId.ifBlank { step.hashCode().toString() }) {
-                                    ChatMessageServerToolStep(tool = step.tool)
+                                    ChatMessageServerToolStep(tool = step.tool, live = phase == ReplyPhase.Active)
                                 }
                             }
 

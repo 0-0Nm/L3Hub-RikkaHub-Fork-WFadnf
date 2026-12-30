@@ -13,6 +13,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import me.rerere.ai.ui.ReplyPhase
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.finishReasoning
@@ -277,11 +278,14 @@ class ConversationSession(
     }
 
     // 失败和取消也必须保存已收到的内容，且保存完成前不能释放生成任务。
-    suspend fun finishGeneration(): Conversation = withContext(NonCancellable) {
+    suspend fun finishGeneration(replyId: Uuid? = null, phase: ReplyPhase = ReplyPhase.Unknown): Conversation = withContext(NonCancellable) {
         update { current ->
             current.copy(
                 messageNodes = current.messageNodes.map { node ->
-                    node.copy(messages = node.messages.map { it.finishReasoning() })
+                    node.copy(messages = node.messages.map { message ->
+                        val closed = message.finishReasoning()
+                        if (message.id == replyId) closed.copy(replyPhase = phase) else closed
+                    })
                 },
                 updateAt = Instant.now(),
             )

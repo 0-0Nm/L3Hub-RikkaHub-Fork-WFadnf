@@ -91,7 +91,11 @@ data class StepRequest(
 
 sealed interface AgentEvent {
     /** 本轮助手消息的最新内容，整次运行 id 不变 */
-    data class MessageUpdated(val message: UIMessage) : AgentEvent
+    data class MessageUpdated(
+        val message: UIMessage,
+        val streamingBody: Boolean = false,
+        val parallelBatch: Boolean = false,
+    ) : AgentEvent
 
     /** 请求失败，即将重试；之后再收到 [MessageUpdated] 说明重试的请求已经返回内容 */
     data class Retrying(val attempt: RetryAttempt) : AgentEvent

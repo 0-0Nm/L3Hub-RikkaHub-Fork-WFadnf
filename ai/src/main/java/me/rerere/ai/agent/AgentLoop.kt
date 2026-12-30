@@ -219,7 +219,7 @@ internal class AgentLoop(
                             outputReported = true
                             onProviderOutput()
                         }
-                        preview(attempt.withStepStats(base, mark.elapsedNow()), newPartsFrom = base.parts.size)
+                        preview(attempt.withStepStats(base, mark.elapsedNow()), newPartsFrom = base.parts.size, streaming = true)
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Throwable) {
@@ -294,8 +294,10 @@ internal class AgentLoop(
 
     private suspend fun executeParallel(group: List<UIMessagePart.Tool>) {
         val started = Clock.System.now()
-        group.forEach { tool ->
-            updateTool(tool.toolCallId) { it.copy(startedAt = started, finishedAt = null) }
+        group.forEachIndexed { index, tool ->
+            updateTool(tool.toolCallId, parallelBatch = group.size > 1 && index == group.lastIndex) {
+                it.copy(startedAt = started, finishedAt = null)
+            }
         }
         val results = coroutineScope {
             group.map { tool ->
@@ -315,14 +317,19 @@ internal class AgentLoop(
         return definition.isReadOnly
     }
 
-    private suspend fun updateTool(toolCallId: String, transform: (UIMessagePart.Tool) -> UIMessagePart.Tool) {
+    private suspend fun updateTool(
+        toolCallId: String,
+        parallelBatch: Boolean = false,
+        transform: (UIMessagePart.Tool) -> UIMessagePart.Tool,
+    ) {
         val current = checkNotNull(message)
         update(
             current.copy(
                 parts = current.parts.map { part ->
                     if (part is UIMessagePart.Tool && part.toolCallId == toolCallId) transform(part) else part
                 }
-            )
+            ),
+            parallelBatch = parallelBatch,
         )
     }
 
@@ -371,14 +378,17 @@ internal class AgentLoop(
     private fun findTool(name: String) =
         request.tools.find { it.name == name } ?: request.executorOnlyTools.find { it.name == name }
 
-    private suspend fun update(updated: UIMessage) {
+    private suspend fun update(updated: UIMessage, parallelBatch: Boolean = false) {
         message = updated
-        events.emit(AgentEvent.MessageUpdated(updated))
+        events.emit(AgentEvent.MessageUpdated(updated, parallelBatch = parallelBatch))
     }
 
     // 生成中途的内容只发给调用方，这一步结束前循环内部一直基于原始内容合并
-    private suspend fun preview(generating: UIMessage, newPartsFrom: Int) {
-        events.emit(AgentEvent.MessageUpdated(hooks.previewStep(generating, newPartsFrom)))
+    private suspend fun preview(generating: UIMessage, newPartsFrom: Int, streaming: Boolean = false) {
+        val frame = hooks.previewStep(generating, newPartsFrom)
+        val body = frame.parts.lastOrNull() as? UIMessagePart.Text
+        events.emit(AgentEvent.MessageUpdated(frame,
+            streamingBody = streaming && frame.parts.size > newPartsFrom && body != null && body.text.isNotBlank()))
     }
 
     private suspend fun finish(reason: AgentFinishReason) {

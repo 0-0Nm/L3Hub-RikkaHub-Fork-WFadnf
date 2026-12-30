@@ -4,6 +4,11 @@ import androidx.compose.ui.util.fastForEachIndexed
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
+import me.rerere.ai.ui.ReplyPhase
+import me.rerere.ai.ui.ServerToolStatus
+import me.rerere.ai.ui.ToolApprovalState
+import me.rerere.rikkahub.data.ai.isInjectedTool
+import me.rerere.rikkahub.data.ai.tools.local.ASK_USER_TOOL_NAME
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.utils.JsonInstant
 
@@ -96,4 +101,72 @@ private fun UIMessagePart.Tool.isSuccessfulChartDisplay(): Boolean {
     val outputText = output.filterIsInstance<UIMessagePart.Text>().joinToString("\n") { it.text }
     val result = runCatching { JsonInstant.parseToJsonElement(outputText) }.getOrNull() as? JsonObject
     return (result?.get("success") as? JsonPrimitive)?.booleanOrNull == true
+}
+
+internal enum class StepTitle { Answer, Approval, Tool, Parallel, Typing, Active, Done, Stopped, Failed, History }
+
+internal data class StepSummary(
+    val steps: Int,
+    val answer: Boolean,
+    val approval: Boolean,
+    val incomplete: Boolean,
+    val running: Int,
+    val label: String?,
+) {
+    val pending get() = answer || approval
+
+    fun title(phase: ReplyPhase): StepTitle = when {
+        answer -> StepTitle.Answer
+        approval -> StepTitle.Approval
+        phase == ReplyPhase.Stopped -> StepTitle.Stopped
+        phase == ReplyPhase.Failed -> StepTitle.Failed
+        phase == ReplyPhase.Completed && !incomplete && steps > 0 -> StepTitle.Done
+        phase == ReplyPhase.Parallel -> if (running > 1) StepTitle.Parallel else StepTitle.Active
+        phase != ReplyPhase.Active && phase != ReplyPhase.Typing -> StepTitle.History
+        running == 1 -> StepTitle.Tool
+        phase == ReplyPhase.Typing -> StepTitle.Typing
+        else -> StepTitle.Active
+    }
+}
+
+// Count timeline rows, not blocks, model requests, or synthetic reminders.
+internal fun List<MessagePartBlock>.stepSummary(): StepSummary {
+    var steps = 0
+    var answer = false
+    var approval = false
+    var incomplete = false
+    var first: UIMessagePart.Tool? = null
+    val ids = mutableSetOf<String>()
+    var ambiguous = false
+    for (block in this) when (block) {
+        is MessagePartBlock.ChartBlock -> steps++
+        is MessagePartBlock.ContentBlock -> Unit
+        is MessagePartBlock.ThinkingBlock -> for (row in block.steps) when (row) {
+            is ThinkingStep.NoticeStep -> Unit
+            is ThinkingStep.ReasoningStep -> steps++
+            is ThinkingStep.ServerToolStep -> {
+                steps++
+                if (row.tool.status != ServerToolStatus.COMPLETED) incomplete = true
+            }
+            is ThinkingStep.ToolStep -> {
+                val tool = row.tool
+                if (tool.isPending) {
+                    if (tool.toolName == ASK_USER_TOOL_NAME) answer = true else approval = true
+                }
+                if (tool.isInjectedTool()) continue
+                steps++
+                val output = (tool.output.singleOrNull() as? UIMessagePart.Text)?.text
+                if (!tool.isExecuted || tool.approvalState is ToolApprovalState.Denied ||
+                    output?.startsWith("{\"error\":") == true) incomplete = true
+                if (!tool.isExecutingStep()) continue
+                // AgentLoop.executeParallel stamps one shared start on its read-only batch.
+                val batch = first ?: tool.also { first = it }
+                if (tool.startedAt != batch.startedAt || tool.toolCallId.isBlank() || !ids.add(tool.toolCallId)) {
+                    ambiguous = true
+                }
+            }
+        }
+    }
+    return StepSummary(steps, answer, approval, incomplete, if (ambiguous) 0 else ids.size,
+        if (ids.size == 1 && !ambiguous) first?.safeStepLabel() else null)
 }

@@ -102,8 +102,8 @@ import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.DurationUnit
 
 @Composable
-fun ChainOfThoughtScope.ChatMessageServerToolStep(tool: UIMessagePart.ServerTool) {
-    val loading = !tool.isFinished
+fun ChainOfThoughtScope.ChatMessageServerToolStep(tool: UIMessagePart.ServerTool, live: Boolean = false) {
+    val loading = live && !tool.isFinished
     ChainOfThoughtStep(
         icon = {
             if (loading) {
@@ -436,11 +436,11 @@ fun ChainOfThoughtScope.ChatMessageToolStep(
 private fun rememberToolDuration(tool: UIMessagePart.Tool, loading: Boolean): Duration? {
     val startedAt = tool.startedAt
     val finishedAt = tool.finishedAt
-    val running = loading && startedAt != null && finishedAt == null
-    val now by produceState(Clock.System.now(), running) {
+    val running = loading && tool.isExecutingStep()
+    val now by produceState(Clock.System.now(), running, startedAt) {
         while (running) {
             value = Clock.System.now()
-            delay(100)
+            delay(500)
         }
     }
     return when {
@@ -839,3 +839,20 @@ private fun ToolDenyReasonDialog(
         }
     )
 }
+
+internal fun UIMessagePart.Tool.isExecutingStep() = !isExecuted && startedAt != null && finishedAt == null &&
+    (approvalState == ToolApprovalState.Auto || approvalState == ToolApprovalState.Approved)
+
+// Only fixed local identifiers, never renderer.title(context), arguments or a remote tool name.
+private val stepLabels = listOf(
+    "search_web", "get_time_info", "eval_javascript", "chart_display", "calendar_query", "calendar_create",
+    "clipboard_tool", "get_screen_time", "phone_use", "dispatch_sub_agent", "await_sub_agent", "text_to_speech",
+    "memory_read", "memory_write", "memory_list", "memory_append", "memory_str_replace", "memory_delete",
+    "todo_read", "todo_write", "todo_update", "todo_append", "todo_edit", "use_skill",
+    "conversation_search", "conversation_read", "recent_chats", "web_search", "scrape_web", "request_child_review",
+    "workspace_read_file", "workspace_write_file", "workspace_edit_file", "workspace_apply_patch",
+    "workspace_list", "workspace_glob", "workspace_grep", "workspace_repo_map", "workspace_git", "workspace_test",
+    "workspace_shell", "workspace_shell_output", "workspace_shell_kill",
+).associateBy { it }
+
+internal fun UIMessagePart.Tool.safeStepLabel(): String? = stepLabels[toolName]
