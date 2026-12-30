@@ -14,6 +14,7 @@ import kotlinx.serialization.json.put
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.core.sum
 import me.rerere.ai.provider.TextGenerationParams
+import me.rerere.ai.ui.LiveMcpCall
 import me.rerere.ai.ui.StreamChunkHandler
 import me.rerere.ai.ui.ToolApprovalState
 import me.rerere.ai.ui.UIMessage
@@ -285,10 +286,14 @@ internal class AgentLoop(
     private suspend fun executeOne(tool: UIMessagePart.Tool) {
         // 只给真正运行的工具计时；开始时先写一次，界面才能在执行中实时显示耗时
         val runs = tool.approvalState == ToolApprovalState.Auto || tool.approvalState == ToolApprovalState.Approved
-        if (runs) updateTool(tool.toolCallId) { it.copy(startedAt = Clock.System.now(), finishedAt = null) }
+        if (runs) updateTool(tool.toolCallId) {
+            // Registered MCP definitions are serial. The empty channel is not execution evidence.
+            val live = if (findTool(tool.toolName)?.name?.startsWith("mcp__") == true) LiveMcpCall() else null
+            it.copy(startedAt = Clock.System.now(), finishedAt = null, liveMcp = live)
+        }
         val output = execute(tool)
         updateTool(tool.toolCallId) {
-            it.copy(output = output, finishedAt = if (runs) Clock.System.now() else it.finishedAt)
+            it.copy(output = output, finishedAt = if (runs) Clock.System.now() else it.finishedAt, liveMcp = null)
         }
     }
 
@@ -364,7 +369,11 @@ internal class AgentLoop(
                 admit(current, tool)?.let { return requireReview(it) }
             }
             checkpoint()
-            return definition.execute(args).ifEmpty { listOf(UIMessagePart.Text(EMPTY_TOOL_OUTPUT)) }
+            val live = message?.getTools()?.singleOrNull { it.toolCallId == tool.toolCallId }?.liveMcp
+            val result = if (live == null) definition.execute(args) else {
+                kotlinx.coroutines.withContext(live) { definition.execute(args) }
+            }
+            return result.ifEmpty { listOf(UIMessagePart.Text(EMPTY_TOOL_OUTPUT)) }
         } catch (e: ToolReviewRequired) {
             return requireReview(e.reason)
         } catch (e: CancellationException) {

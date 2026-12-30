@@ -9,6 +9,26 @@ import kotlin.time.Clock
 import kotlin.time.Instant
 import kotlin.uuid.Uuid
 
+// One in-memory execution only. No service identity in message JSON or provider history.
+class LiveMcpCall : kotlin.coroutines.AbstractCoroutineContextElement(Key) {
+    companion object Key : kotlin.coroutines.CoroutineContext.Key<LiveMcpCall>
+
+    private val active = kotlinx.coroutines.flow.MutableStateFlow<String?>(null)
+    val service: kotlinx.coroutines.flow.StateFlow<String?> get() = active
+
+    suspend fun <T> duringSdkCall(registeredName: String, call: suspend () -> T): T {
+        // Match the local registration alphabet, with a bounded display length.
+        active.value = registeredName.takeIf { name ->
+            name.length in 1..64 && name.all { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' }
+        } ?: "MCP"
+        return try {
+            call()
+        } finally {
+            active.value = null
+        }
+    }
+}
+
 @Serializable
 sealed class ToolApprovalState {
     @Serializable
@@ -192,6 +212,7 @@ sealed class UIMessagePart {
         // 本地执行的起止时间，只统计真正运行工具的耗时；拒绝、问答和旧消息都为空
         val startedAt: Instant? = null,
         val finishedAt: Instant? = null,
+        @kotlinx.serialization.Transient val liveMcp: LiveMcpCall? = null,
     ) : UIMessagePart() {
         /** Whether the tool has been executed (has output) */
         val isExecuted: Boolean get() = output.isNotEmpty()

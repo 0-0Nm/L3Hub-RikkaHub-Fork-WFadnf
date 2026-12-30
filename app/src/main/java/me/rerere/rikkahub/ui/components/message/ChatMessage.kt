@@ -1,5 +1,9 @@
 package me.rerere.rikkahub.ui.components.message
 
+import androidx.compose.foundation.basicMarquee
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import me.rerere.rikkahub.ui.components.ai.chatInputHaze
 import me.rerere.rikkahub.data.datastore.effectiveBackgroundEffect
 import me.rerere.rikkahub.data.datastore.BackgroundEffectType
@@ -558,7 +562,10 @@ private fun EarlierStepsToggle(
     collapsed: Boolean,
     onToggle: (() -> Unit)?,
 ) {
-    val title = when (summary.title(phase)) {
+    val service = summary.calling(phase, collapsed)?.let { flow ->
+        key(flow) { flow.collectAsStateWithLifecycle().value }
+    }
+    val title = if (service != null) stringResource(R.string.steps_calling) else when (summary.title(phase)) {
         StepTitle.Answer -> stringResource(R.string.steps_answer)
         StepTitle.Approval -> stringResource(R.string.steps_approval)
         StepTitle.Tool -> if (summary.label == null) stringResource(R.string.steps_tool)
@@ -592,12 +599,31 @@ private fun EarlierStepsToggle(
         }
         Text(
             text = title,
-            modifier = Modifier.weight(1f),
+            modifier = if (service == null) Modifier.weight(1f) else Modifier,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
             style = MaterialTheme.typography.labelLarge,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
+        if (service != null) key(service) {
+            val scale = rememberCoroutineScope().coroutineContext[androidx.compose.ui.MotionDurationScale]
+            val moving = !LocalSettings.current.displaySetting.disableAnimations &&
+                (scale?.scaleFactor ?: 1f) > 0f && LocalWindowInfo.current.isWindowFocused &&
+                android.animation.ValueAnimator.areAnimatorsEnabled()
+            // basicMarquee measures the unwrapped name and only runs when it exceeds its slot.
+            Text(
+                text = "\u2066$service\u2069",
+                modifier = Modifier.weight(1f).then(
+                    if (moving) Modifier.basicMarquee(iterations = Int.MAX_VALUE, velocity = 22.dp)
+                    else Modifier
+                ),
+                softWrap = false,
+                maxLines = 1,
+                overflow = if (moving) TextOverflow.Clip else TextOverflow.Ellipsis,
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
     }
 }
 

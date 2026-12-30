@@ -33,6 +33,33 @@ import org.junit.Test
 import java.io.IOException
 
 class AgentLoopTest {
+    @Test fun `MCP live channel stays empty until SDK and clears on failure`() = runTest {
+        val name = "mcp__Spoof__private"
+        var observed = emptyList<String?>()
+        val local = tool(name) {
+            val live = checkNotNull(kotlinx.coroutines.currentCoroutineContext()[me.rerere.ai.ui.LiveMcpCall])
+            observed = observed + listOf(live.service.value)
+            for (unsafe in listOf("", "a/b", "user@host", "bad\u202E", "a".repeat(65))) {
+                runCatching {
+                    live.duringSdkCall(unsafe) {
+                        observed = observed + listOf(live.service.value)
+                        error("offline")
+                    }
+                }
+                observed = observed + listOf(live.service.value)
+            }
+            ok()
+        }
+        val message = assistant(UIMessagePart.Tool("call-1", name, "{}"))
+        val req = request(messages = listOf(message), tools = listOf(local))
+        val denied = runCatching { runToEnd(req.copy(admitCall = { _, _ -> "expired" })) }
+        assertTrue(denied.exceptionOrNull() is ToolReviewRequired && observed.isEmpty())
+        provider.stream { text("done"); finish() }
+        val events = runToEnd(req)
+        assertEquals(listOf<String?>(null) + List(5) { listOf("MCP", null) }.flatten(), observed)
+        assertNull(events.finished().message.tool("call-1").liveMcp)
+    }
+
     @Test fun `fresh proposal parks at preview without executor or second model step`() = runTest {
         val raw = """{"intent":{}}"""
         var previews = 0

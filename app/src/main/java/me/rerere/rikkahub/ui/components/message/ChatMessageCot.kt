@@ -112,8 +112,12 @@ internal data class StepSummary(
     val incomplete: Boolean,
     val running: Int,
     val label: String?,
+    val liveMcp: me.rerere.ai.ui.LiveMcpCall? = null,
 ) {
     val pending get() = answer || approval
+
+    fun calling(phase: ReplyPhase, collapsed: Boolean) =
+        liveMcp.takeIf { collapsed && title(phase) == StepTitle.Tool }?.service
 
     fun title(phase: ReplyPhase): StepTitle = when {
         answer -> StepTitle.Answer
@@ -167,6 +171,7 @@ internal fun List<MessagePartBlock>.stepSummary(): StepSummary {
             }
         }
     }
+    val single = first.takeIf { ids.size == 1 && !ambiguous }
     return StepSummary(steps, answer, approval, incomplete, if (ambiguous) 0 else ids.size,
-        if (ids.size == 1 && !ambiguous) first?.safeStepLabel() else null)
+        single?.safeStepLabel(), single?.liveMcp)
 }

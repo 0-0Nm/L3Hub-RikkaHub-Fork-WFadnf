@@ -2295,6 +2295,7 @@ mDNS 地址：使用 .local 主机名，同一网络中的其他设备可通过�
   <string name="steps_answer">等待回答</string>
   <string name="steps_approval">等待审批</string>
   <string name="steps_tool">正在执行工具</string>
+  <string name="steps_calling">正在调用</string>
   <string name="steps_named">正在执行 %1$s</string>
   <string name="steps_parallel">正在并行执行 %1$d 个工具</string>
   <string name="steps_typing">正在输入</string>

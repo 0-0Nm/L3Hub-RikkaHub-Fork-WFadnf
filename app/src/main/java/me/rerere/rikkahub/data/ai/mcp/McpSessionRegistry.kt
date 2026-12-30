@@ -162,13 +162,15 @@ internal class McpSessionRegistry(
             throw McpClientUnavailableException("MCP 连接变化")
         }
         Log.i(TAG, "Calling tool $toolName on $serverId (${config.commonOptions.name})")
+        val live = currentCoroutineContext()[me.rerere.ai.ui.LiveMcpCall]
+        suspend fun invokeSdk() = sdkClient.callTool(
+            request = CallToolRequest(
+                params = CallToolRequestParams(name = toolName, arguments = args),
+            ),
+            options = RequestOptions(timeout = 120.seconds),
+        )
         return try {
-            sdkClient.callTool(
-                request = CallToolRequest(
-                    params = CallToolRequestParams(name = toolName, arguments = args),
-                ),
-                options = RequestOptions(timeout = 120.seconds),
-            )
+            if (live == null) invokeSdk() else live.duringSdkCall(expected.commonOptions.name) { invokeSdk() }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {

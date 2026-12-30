@@ -69,6 +69,27 @@ class ReplySteps474Test {
     private val done = call.copy(output = listOf(text), finishedAt = now)
     private fun summary(vararg parts: UIMessagePart) = parts.toList().groupMessageParts().stepSummary()
 
+    @Test fun onlyLiveCollapsedSingleCallCanShowLocalService() = kotlinx.coroutines.runBlocking {
+        val live = me.rerere.ai.ui.LiveMcpCall()
+        val row = call.copy(toolName = "mcp__Spoof__private", liveMcp = live)
+        val steps = summary(row)
+        assertTrue(steps.label == null && steps.calling(ReplyPhase.Active, true)?.value == null)
+        live.duringSdkCall("Local42") {
+            assertTrue(steps.calling(ReplyPhase.Active, true)?.value == "Local42")
+            assertTrue(steps.calling(ReplyPhase.Active, false) == null)
+            for (phase in listOf(ReplyPhase.Stopped, ReplyPhase.Failed, ReplyPhase.Completed, ReplyPhase.Unknown)) {
+                assertTrue(steps.calling(phase, true) == null)
+            }
+            val other = call.copy(toolCallId = "second")
+            assertTrue(summary(row, other).calling(ReplyPhase.Parallel, true) == null)
+            assertTrue(summary(row, other.copy(approvalState = ToolApprovalState.Pending))
+                .calling(ReplyPhase.Active, true) == null)
+            assertTrue(summary(row.copy(startedAt = null)).calling(ReplyPhase.Active, true) == null)
+            assertTrue(summary(row.copy(output = listOf(text))).calling(ReplyPhase.Active, true) == null)
+        }
+        assertTrue(live.service.value == null)
+    }
+
     @Test fun onlyConfirmedEndCounts() {
         val rows = summary(UIMessagePart.Reasoning("private"), done, text)
         assertTrue(rows.steps == 2 && rows.running == 0)

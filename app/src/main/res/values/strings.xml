@@ -2293,6 +2293,7 @@
   <string name="steps_answer">Waiting for an answer</string>
   <string name="steps_approval">Waiting for approval</string>
   <string name="steps_tool">Running tool</string>
+  <string name="steps_calling">Calling</string>
   <string name="steps_named">Running %1$s</string>
   <string name="steps_parallel">Running %1$d tools in parallel</string>
   <string name="steps_typing">Typing</string>
