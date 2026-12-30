@@ -908,6 +908,9 @@ private fun AgentDetail(
                 if (isSubAgent) {
                     Text(delivery, style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.primary)
+                    androidx.compose.runtime.key(conversation.parentConversationId, conversation.id) {
+                        ChildFeedback(conversation, tools)
+                    }
                     Text(
                         text = stringResource(R.string.task_tree_open),
                         style = MaterialTheme.typography.labelMedium,
@@ -962,6 +965,53 @@ private fun AgentDetail(
             }
         }
     }
+}
+
+@Composable
+private fun ChildFeedback(conversation: Conversation, tools: List<UIMessagePart.Tool>) {
+    val parent = conversation.parentConversationId ?: return
+    val failed = conversation.subAgentState == SUB_AGENT_STATE_FAILED
+    val denied = remember(tools) { tools.any { it.approvalState is me.rerere.ai.ui.ToolApprovalState.Denied } }
+    var open by remember { mutableStateOf(false) }
+    if (denied) {
+        Text("当前分支有审批拒绝记录，仅针对所拒调用，其他操作需分别核对。",
+            style = MaterialTheme.typography.bodySmall)
+    }
+    if (failed) {
+        Text("子任务失败不代表工具未执行。未确认的操作请先到目标端核对，勿直接重试。",
+            style = MaterialTheme.typography.bodySmall)
+    }
+    androidx.compose.material3.TextButton(onClick = { open = true }) { Text("查看子任务脱敏时间线") }
+    if (!open) return
+    val diary by RuntimeDiary.view.collectAsState()
+    // Recheck expiry even while the diary is idle. Never save the selection or rows.
+    var tick by remember { mutableStateOf(0L) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            kotlinx.coroutines.delay(1000L)
+            tick++
+        }
+    }
+    val history = remember(diary, tick, parent, conversation.id) {
+        RuntimeDiary.childHistory(me.rerere.rikkahub.ChildOwner(parent, conversation.id))
+    }
+    androidx.compose.material3.AlertDialog(
+        onDismissRequest = { open = false },
+        title = { Text("子任务脱敏时间线") },
+        text = {
+            LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                item { Text(history.notice, style = MaterialTheme.typography.bodySmall) }
+                items(history.rows.size) { index ->
+                    val row = history.rows[index]
+                    Column {
+                        Text(row.summary(), style = MaterialTheme.typography.labelMedium)
+                        Text(me.rerere.rikkahub.childFinding(row), style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            }
+        },
+        confirmButton = { androidx.compose.material3.TextButton(onClick = { open = false }) { Text("关闭") } },
+    )
 }
 
 @Composable

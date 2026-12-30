@@ -19,11 +19,11 @@ import kotlinx.coroutines.withTimeoutOrNull
 internal enum class Signal(val label: String) {
     FOREGROUND("进入前台"), BACKGROUND("进入后台"), DOWN("MCP 连接中断"),
     RECONNECT("MCP 安排重连"), OFFLINE("MCP 连接失败"), UP("MCP 连接并同步成功"),
-    RECOVERED("MCP 中断后连接并同步成功"), LIMIT("MCP 重连次数已达上限"),
+    RECOVERED("MCP 仅连接与同步恢复 · 不代表原调用完成"), LIMIT("MCP 重连次数已达上限"),
     USER_DENIED("用户拒绝"), PERMIT("许可缺失或失效"), EXPIRED("许可过期"), SCOPE("授权范围变化"),
     IDENTITY("身份或会话变化"), CALL("调用或参数无效"), MISSING("工具不可用或不唯一"),
-    MCP("MCP 配置、权限或连接变化"), REVIEW("权限未通过核验"),
-    CHILD_EMPTY("子任务失败 · 无文本"), CHILD_GATE("子任务失败 · 权限核验"),
+    MCP("MCP 配置、权限或连接变化"), REVIEW("核验未通过或同批停止，需核对"),
+    CHILD_EMPTY("子任务失败 · 无文本"), CHILD_GATE("子任务中断 · 需核对，原因未确定"),
     CHILD_TIMEOUT("子任务失败 · 超时"), CHILD_IO("子任务失败 · 读写或通信"),
     CHILD_FAILED("子任务失败 · 其他"), CHILD_DONE("子任务完成"),
     HIT("任务树 · 命中缓存，刷新"), COLD("任务树 · 未命中，读取"), READ_ERROR("任务树 · 读取失败"),
@@ -129,6 +129,7 @@ internal val Observation.incident: Boolean get() = signal in Signal.USER_DENIED.
 
 internal data class IncidentView(val rows: List<Observation>, val focus: Observation, val success: Observation?) {
     val finding: String get() = when {
+        focus.signal == Signal.CHILD_GATE -> "中断原因未确定，不代表用户拒绝或原操作成功，请核对"
         focus.signal == Signal.MCP_BEFORE -> "本次未调用 SDK，重连不代表执行"
         focus.signal == Signal.MCP_UNCONFIRMED || focus.signal == Signal.MCP_CANCELLED ->
             "原操作结果未知；重连或同工具后续成功不能确认原操作，请先核对"
@@ -284,6 +285,11 @@ internal object RuntimeDiary {
     private val state = MutableStateFlow(DiaryView())
     val view = state.asStateFlow()
     private val gate = DiaryGate()
+    private val childLinks = ChildLinks()
+
+    @Synchronized
+    fun childHistory(owner: ChildOwner): ChildHistory =
+        childLinks.history(state.value, owner, System.currentTimeMillis())
     private val wake = Channel<Unit>(Channel.CONFLATED)
     private val queue = ArrayDeque<Observation>()
     @Volatile private var files: DiaryFiles? = null
@@ -291,14 +297,22 @@ internal object RuntimeDiary {
 
     @Synchronized
     fun record(signal: Signal, group: Int = 0, stage: EntryPoint = EntryPoint.NONE, ms: Int = -1) {
+        recordChild(signal, group, null, stage, ms)
+    }
+
+    @Synchronized
+    fun recordChild(signal: Signal, group: Int, owner: ChildOwner?,
+                    stage: EntryPoint = EntryPoint.NONE, ms: Int = -1) {
         if (!gate.accepts(gate.epoch) || queue.size >= 64) return
-        queue.addLast(Observation(System.currentTimeMillis(), signal, gate.alias(group), stage,
-            ms.coerceIn(-1, 3600000)))
+        val row = Observation(System.currentTimeMillis(), signal, gate.alias(group), stage,
+            ms.coerceIn(-1, 3600000))
+        queue.addLast(row)
+        childLinks.bind(row, owner)
         wake.trySend(Unit)
     }
 
     @Synchronized
-    fun trace(tag: Int, name: String): ToolTrace? {
+    fun trace(tag: Int, name: String, owner: ChildOwner? = null): ToolTrace? {
         val ticket = gate.epoch
         if (!gate.accepts(ticket)) return null
         val tool = gate.toolAlias(name, System.currentTimeMillis())
@@ -307,7 +321,9 @@ internal object RuntimeDiary {
         return ToolTrace { phase, reason ->
             synchronized(this@RuntimeDiary) {
                 if (gate.accepts(ticket) && queue.size < 64) {
-                    queue.addLast(toolRow(System.currentTimeMillis(), phase, reason, group, tool, attempt))
+                    val row = toolRow(System.currentTimeMillis(), phase, reason, group, tool, attempt)
+                    queue.addLast(row)
+                    childLinks.bind(row, owner)
                     wake.trySend(Unit)
                 }
             }
@@ -332,6 +348,7 @@ internal object RuntimeDiary {
     private fun request(change: Boolean?) {
         if (!state.value.ready) return
         gate.request(change)
+        childLinks.clear()
         queue.clear()
         state.value = DiaryView(ready = true, pending = true)
         // One synchronous metadata barrier; no queued write can remove it after a new request.
@@ -386,6 +403,8 @@ internal object RuntimeDiary {
                     val old = state.value.rows
                     rows = retained(old + queue, System.currentTimeMillis())
                     dirty = reset || (enabled && (dirty || rows != old))
+                    // StateFlow retains the previous instances on structural equality.
+                    if (!dirty && queue.isNotEmpty()) childLinks.keep(old)
                     queue.clear()
                 }
                 if (dirty) {
@@ -397,12 +416,15 @@ internal object RuntimeDiary {
                             if (ticket == gate.epoch) {
                                 if (reset) disk.release()
                                 gate.finish(ticket, enabled)
-                                state.value = DiaryView(enabled, retained(rows, System.currentTimeMillis()), ready = true)
+                                val visible = retained(rows, System.currentTimeMillis())
+                                state.value = DiaryView(enabled, visible, ready = true)
+                                childLinks.keep(state.value.rows + queue)
                             }
                         }
                     } catch (_: Exception) {
                         synchronized(this@RuntimeDiary) {
                             if (gate.finish(ticket, false)) {
+                                childLinks.clear()
                                 queue.clear()
                                 runCatching { files?.revoke() }
                                 state.value = DiaryView(ready = true, error = true)

@@ -1211,9 +1211,13 @@ class ChatService(
         incidentTags.getOrPut(session) { kotlin.random.Random.nextInt(1, Int.MAX_VALUE) }
     }
 
+    private fun diaryOwner(session: ConversationSession) = session.state.value.parentConversationId?.let {
+        me.rerere.rikkahub.ChildOwner(it, session.id)
+    }
+
     private fun observeSession(session: ConversationSession, signal: Signal) {
         if (!RuntimeDiary.view.value.enabled) return
-        runCatching { RuntimeDiary.record(signal, incidentTag(session)) }
+        runCatching { RuntimeDiary.recordChild(signal, incidentTag(session), diaryOwner(session)) }
     }
 
     /**
@@ -2621,7 +2625,7 @@ class ChatService(
                     }
                     val guarded = request.copy(
                         beginTrace = { name ->
-                            if (RuntimeDiary.view.value.enabled) RuntimeDiary.trace(incidentTag(session), name) else null
+                            if (RuntimeDiary.view.value.enabled) RuntimeDiary.trace(incidentTag(session), name, diaryOwner(session)) else null
                         },
                         tools = if (heartbeat == null) request.tools else emptyList(),
                         maxSteps = if (background == null && heartbeat == null) request.maxSteps else 1,

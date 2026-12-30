@@ -1,6 +1,8 @@
 package me.rerere.rikkahub.ui.pages.log
 
 import me.rerere.rikkahub.RuntimeDiary
+import me.rerere.rikkahub.DiaryIssue
+import me.rerere.rikkahub.diaryOverview
 import me.rerere.rikkahub.Observation
 import me.rerere.rikkahub.incident
 import me.rerere.rikkahub.incidentView
@@ -136,8 +138,11 @@ fun LogPage() {
             }
             if (runtime) {
                 val diary by RuntimeDiary.view.collectAsStateWithLifecycle()
-                var focus by remember(diary.enabled) { mutableStateOf<Observation?>(null) }
-                val detail = focus?.let { incidentView(diary.rows, it) }
+                val overview = diaryOverview(diary, System.currentTimeMillis())
+                var filter by remember(overview.rows.isEmpty()) { mutableStateOf<DiaryIssue?>(null) }
+                var focus by remember(overview.rows.isEmpty()) { mutableStateOf<Observation?>(null) }
+                val visible = overview.timeline(filter)
+                val detail = focus?.let { incidentView(overview.rows, it) }
                 if (detail != null) {
                     val preview = remember(detail) { mutableStateOf<String?>(null) }
                     ModalBottomSheet(onDismissRequest = { focus = null }) {
@@ -179,24 +184,47 @@ fun LogPage() {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text("本机运行诊断", Modifier.weight(1f))
                             if (diary.ready) {
-                                TextButton(onClick = { RuntimeDiary.clear() }) { Text("清空") }
-                                Switch(checked = diary.enabled, enabled = !diary.pending, onCheckedChange = RuntimeDiary::setEnabled)
+                                TextButton(onClick = { filter = null; RuntimeDiary.clear() }) { Text("清空") }
+                                Switch(checked = diary.enabled, enabled = !diary.pending, onCheckedChange = {
+                                    filter = null
+                                    RuntimeDiary.setEnabled(it)
+                                })
                             }
                         }
-                        Text("独立于请求日志，不上传。仅保留最近 24 小时、最多 256 条，关闭即清空。" +
+                        Text("独立于请求日志，不上传。近 24 小时最多保留 256 条，不是完整统计。关闭即清空。" +
                             "随机同号仅供关联参考，时间相邻不代表因果。进入执行不代表操作成功。点异常查看前后记录；记录可能缺失，别名可轮换。",
                             style = MaterialTheme.typography.bodySmall)
                     }
                     if (diary.error) item { Text("存储异常，记录或清空未核实，请重试清空。", color = MaterialTheme.colorScheme.error) }
-                    if (diary.rows.isEmpty()) item {
+                    if (overview.rows.isNotEmpty()) item {
+                        Column {
+                            Text("本机异常概览 · 近 24 小时", style = MaterialTheme.typography.titleMedium)
+                            Text("按会话、工具、调用别名去重，缺关联只计条数。准入拒绝含执行前同批拦截；分类冲突计入待核实；连接恢复不代表调用成功。",
+                                style = MaterialTheme.typography.bodySmall)
+                            FilterChip(selected = filter == null, onClick = { filter = null },
+                                label = { Text("全部记录 · ${overview.rows.size} 条") })
+                            DiaryIssue.entries.forEach { issue ->
+                                val count = overview.count(issue)
+                                FilterChip(selected = filter == issue,
+                                    onClick = { filter = if (filter == issue) null else issue },
+                                    label = { Text("${issue.title} · ${count.calls} 次调用 · ${count.events} 条未关联") })
+                            }
+                            Text(if (overview.empty) "保留记录中未见异常或拦截"
+                                else "筛选显示原始脱敏记录，同次调用可有多条。结果未知请先核对原操作。",
+                                style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
+                    if (visible.isEmpty()) item {
                         Text(when {
                             diary.pending -> "正在更新诊断存储…"
                             !diary.ready -> "读取中…"
+                            diary.error -> "概览暂不可用"
                             !diary.enabled -> "未开启"
+                            filter != null -> "该分类暂无记录"
                             else -> "暂无记录"
                         })
                     }
-                    items(diary.rows.asReversed()) { row ->
+                    items(visible.asReversed()) { row ->
                         if (row.incident) TextButton(onClick = { focus = row }, modifier = Modifier.fillMaxWidth()) {
                             Text(row.summary() + " · 查看前后", Modifier.fillMaxWidth(), style = MaterialTheme.typography.bodySmall)
                         } else Text(row.summary(), style = MaterialTheme.typography.bodySmall)
