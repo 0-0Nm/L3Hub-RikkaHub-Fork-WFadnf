@@ -14,7 +14,17 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.basicMarquee
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.withFrameNanos
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.graphics.drawscope.translate
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.LayoutDirection
+import kotlinx.coroutines.delay
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -467,6 +477,7 @@ internal fun ConversationItem(
     loading: Boolean,
     editing: Boolean = false,
     allowTitleMotion: Boolean = false,
+    pauseTitle: Boolean = false,
     selectionMode: Boolean = false,
     checked: Boolean = false,
     onToggleSelection: () -> Unit = {},
@@ -549,19 +560,17 @@ internal fun ConversationItem(
                     }
                 }
             }
-            val moving = allowTitleMotion && selected && !selectionMode && !showDropdownMenu &&
+            val moving = allowTitleMotion && !selectionMode && !showDropdownMenu &&
                 renameTarget == null && android.animation.ValueAnimator.areAnimatorsEnabled()
             if (!editing) ConversationTitleBadges(conversation.id)
             Column(Modifier.weight(1f)) {
                 if (editing) ConversationTitleBadges(conversation.id, editing = true)
-                Text(
-                    modifier = if (moving) Modifier.basicMarquee(
-                        iterations = 1, initialDelayMillis = 1800, velocity = 22.dp,
-                    ) else Modifier,
-                    text = conversation.title.ifBlank { stringResource(id = R.string.chat_page_new_message) },
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                val title = conversation.title.ifBlank { stringResource(id = R.string.chat_page_new_message) }
+                if (moving) {
+                    androidx.compose.runtime.key(conversation.id, title) { TravelingTitle(title, pauseTitle) }
+                } else {
+                    Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
             }
 
             // 置顶图标
@@ -768,4 +777,43 @@ internal fun SelectionBar(
             )
         }
     }
+}
+
+// No scrollable modifier: row hit testing and the full Text semantics stay in place.
+@Composable
+private fun TravelingTitle(title: String, paused: Boolean) {
+    val density = LocalDensity.current.density
+    var distance by remember { mutableIntStateOf(0) }
+    var progress by remember(distance, density) { mutableFloatStateOf(0f) }
+    if (distance > 0) {
+        val trip = remember(distance, density) { TitleTrip(distance, density) }
+        val clock = remember(trip) { TitleClock() }
+        LaunchedEffect(trip, paused) {
+            if (paused) return@LaunchedEffect
+            clock.resume(android.os.SystemClock.uptimeMillis())
+            try {
+                while (true) {
+                    val frame = trip.sample(clock.elapsed(android.os.SystemClock.uptimeMillis()))
+                    progress = frame.fraction
+                    if (frame.waitMs > 0) delay(frame.waitMs) else withFrameNanos { }
+                }
+            } finally {
+                clock.pause(android.os.SystemClock.uptimeMillis())
+            }
+        }
+    }
+    Text(
+        text = title,
+        maxLines = 1,
+        softWrap = false,
+        modifier = Modifier.drawWithContent {
+            val dx = distance * progress * if (layoutDirection == LayoutDirection.Rtl) 1f else -1f
+            clipRect { translate(left = dx) { this@drawWithContent.drawContent() } }
+        }.layout { measurable, constraints ->
+            val line = measurable.measure(constraints.copy(minWidth = 0, maxWidth = Constraints.Infinity))
+            val width = line.width.coerceIn(constraints.minWidth, constraints.maxWidth)
+            distance = if (width > 0) (line.width - width).coerceAtLeast(0) else 0
+            layout(width, line.height) { line.placeRelative(0, 0) }
+        },
+    )
 }

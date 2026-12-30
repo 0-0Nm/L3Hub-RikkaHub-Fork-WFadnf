@@ -63,7 +63,7 @@ internal fun SlideOverDrawer(
     gesturesEnabled: Boolean = true,
     scrimColor: Color = MaterialTheme.colorScheme.scrim.copy(alpha = 0.4f),
     animationSpec: AnimationSpec<Float> = DefaultSlideSpec,
-    sheet: @Composable () -> Unit,
+    sheet: @Composable (Boolean) -> Unit,
     content: @Composable () -> Unit,
 ) {
     BoxWithConstraints(modifier = modifier.fillMaxSize()) {
@@ -236,7 +236,7 @@ internal fun SlideOverDrawer(
                         if (!open && !animating) offset = -width
                     },
             ) {
-                sheet()
+                sheet(open && !animating && !dragging)
             }
         }
     }

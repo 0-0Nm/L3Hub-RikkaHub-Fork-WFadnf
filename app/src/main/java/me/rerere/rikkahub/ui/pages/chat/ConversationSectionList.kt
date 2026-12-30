@@ -68,12 +68,13 @@ import kotlin.uuid.Uuid
  */
 @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
-fun ColumnScope.ConversationSectionList(
+internal fun ColumnScope.ConversationSectionList(
     currentConversationId: Uuid,
     editingCurrent: Boolean = false,
     sidebarVisible: Boolean = false,
+    titleMode: DrawerTitleMode = DrawerTitleMode.SMART,
     items: List<ConversationListItem>,
-    conversationJobs: Collection<Uuid> = emptyList(),
+    conversationJobs: Map<Uuid, kotlinx.coroutines.Job?> = emptyMap(),
     listState: LazyListState,
     collapsedDates: Set<LocalDate> = emptySet(),
     onToggleDate: (LocalDate) -> Unit = {},
@@ -374,12 +375,27 @@ fun ColumnScope.ConversationSectionList(
                             }
 
                             is ConversationListItem.Item -> {
+                                val current = item.conversation.id == currentConversationId
+                                val eligible = sidebarVisible && visible && !selectionMode &&
+                                    titleMode.allows(current, conversationJobs[item.conversation.id]?.isActive == true)
+                                val inView = eligible && remember(listState, meta?.key) {
+                                    androidx.compose.runtime.derivedStateOf {
+                                        val info = listState.layoutInfo
+                                        val rows = info.visibleItemsInfo
+                                        val entry = rows.firstOrNull { it.key == meta?.key }
+                                        val strip = rows.firstOrNull { it.key == "folder-strip" }
+                                        entry != null && drawerTitleVisible(
+                                            entry.offset, entry.size, info.viewportStartOffset, info.viewportEndOffset,
+                                            strip?.let { it.offset + it.size },
+                                        )
+                                    }
+                                }.value
                                 ConversationItem(
                                     conversation = item.conversation,
                                     selected = item.conversation.id == currentConversationId,
                                     editing = editingCurrent && item.conversation.id == currentConversationId,
-                                    allowTitleMotion = sidebarVisible && item.conversation.id == currentConversationId &&
-                                        !selectionMode && !listState.isScrollInProgress,
+                                    allowTitleMotion = inView,
+                                    pauseTitle = inView && listState.isScrollInProgress,
                                     loading = item.conversation.id in conversationJobs,
                                     selectionMode = selectionMode,
                                     checked = item.conversation.id in selectedIds,

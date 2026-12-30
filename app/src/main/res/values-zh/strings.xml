@@ -1921,7 +1921,12 @@ mDNS 地址：使用 .local 主机名，同一网络中的其他设备可通过�
   <string name="sketch">草图</string>
   <string name="sketch_draw_on_image">在图片上绘制</string>
   <string name="imggen_page_deprecated_warning">此功能已弃用，并将在未来版本中移除。请改用 %1$s</string>
-  <string name="chat_page_sort_conversations">排序方式</string>
+  <string name="chat_page_sort_conversations">排序方式与长标题</string>
+  <string name="drawer_title_motion">长标题显示</string>
+  <string name="drawer_title_ellipsis">省略显示</string>
+  <string name="drawer_title_current">仅当前会话滚动</string>
+  <string name="drawer_title_smart">智能滚动（当前及运行中的会话）</string>
+  <string name="drawer_title_all">所有可见长标题滚动</string>
   <string name="chat_page_sort_by_update_time">按更新时间</string>
   <string name="chat_page_sort_by_create_time">按创建时间</string>
   <string name="memory_dreaming">做梦中…</string>

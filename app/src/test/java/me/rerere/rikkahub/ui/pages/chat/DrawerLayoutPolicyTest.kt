@@ -48,3 +48,48 @@ class DrawerLayoutPolicyTest {
         assertEquals(rows.size, buckets.values.sumOf { it.size })
     }
 }
+
+class DrawerTitleTest {
+    @Test fun preferenceAndEligibility() {
+        assertEquals(DrawerTitleMode.SMART, DrawerTitleMode.read(null))
+        assertEquals(DrawerTitleMode.SMART, DrawerTitleMode.read("unknown"))
+        val cases = listOf(false to false, false to true, true to false, true to true)
+        fun mask(mode: DrawerTitleMode) = cases.map { (current, active) ->
+            DrawerTitleMode.read(mode.name).allows(current, active)
+        }
+        assertEquals(listOf(false, false, false, false), mask(DrawerTitleMode.ELLIPSIS))
+        assertEquals(listOf(false, false, true, true), mask(DrawerTitleMode.CURRENT))
+        assertEquals(listOf(false, true, true, true), mask(DrawerTitleMode.SMART))
+        assertEquals(List(4) { true }, mask(DrawerTitleMode.ALL))
+    }
+
+    @Test fun excludePrefetchCollapsedAndCoveredRows() {
+        assertEquals(false, drawerTitleVisible(100, 10, 0, 100, null))
+        assertEquals(false, drawerTitleVisible(12, 0, 0, 100, null))
+        assertEquals(false, drawerTitleVisible(-10, 30, 0, 100, 20))
+        assertEquals(true, drawerTitleVisible(-10, 31, 0, 100, 20))
+    }
+
+    @Test fun scrollFreezesClockAndReopeningGetsFreshDelay() {
+        val clock = TitleClock()
+        clock.resume(100)
+        clock.resume(500) // same title, unrelated update
+        clock.pause(1400)
+        assertEquals(1300L, clock.elapsed(9900))
+        clock.resume(10000)
+        assertEquals(1400L, clock.elapsed(10100))
+        assertEquals(0L, TitleClock().elapsed(10100))
+    }
+
+    @Test fun activeClockHoldsReversesAndRepeatsWithoutExtraOpenDelay() {
+        val trip = TitleTrip(44, 2f)
+        assertEquals(TitleFrame(0f, 800), trip.sample(0))
+        assertEquals(TitleFrame(.5f), trip.sample(1300))
+        assertEquals(TitleFrame(1f, 2000), trip.sample(1800))
+        assertEquals(TitleFrame(1f, 1), trip.sample(3799))
+        assertEquals(TitleFrame(.5f), trip.sample(4300))
+        assertEquals(TitleFrame(0f, 3000), trip.sample(4800))
+        assertEquals(trip.sample(1300), trip.sample(8300))
+        assertEquals(trip.sample(1300), trip.sample(15300))
+    }
+}

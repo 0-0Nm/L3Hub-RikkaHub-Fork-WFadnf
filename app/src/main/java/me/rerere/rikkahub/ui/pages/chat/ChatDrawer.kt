@@ -55,6 +55,8 @@ import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
@@ -155,6 +157,7 @@ fun ChatDrawerContent(
     onCloseDrawer: (suspend () -> Unit)? = null,
     // 头像能不能当共享元素：抽屉收起时它在屏幕外，参与转场会从界面外侧飞进来
     avatarHero: Boolean = false,
+    settledOpen: Boolean = false,
     // 抽屉底板的玻璃取样源（聊天页的背景层）。没有源时 canGlassPane 返回 false，底板退回实色
     hazeState: HazeState? = null,
     // 横屏三栏的左栏宽度由列宽决定，不再按窗口比例算
@@ -205,6 +208,9 @@ fun ChatDrawerContent(
     val pinStrip = horizontal && scrollableHeader && windowHeight >= 360.dp
     val listHeaderCount = if (pinStrip) 2 else if (scrollableHeader) 1 else 0
 
+    var savedTitleMode by rememberSharedPreferenceString("drawer_title_motion")
+    val titleMode = DrawerTitleMode.read(savedTitleMode)
+    val motionScale = scope.coroutineContext[androidx.compose.ui.MotionDurationScale]
     val drawerSortOrder = settings.displaySetting.conversationSortOrder
     // 换排序方式时重建列表状态，回到顶部，不留在另一种排序下的位置
     val verticalListState = remember(settings.assistantId, drawerSortOrder) {
@@ -362,6 +368,8 @@ fun ChatDrawerContent(
                 )
                 DrawerLayoutToggle(horizontal, grid = false) { horizontal = it }
                 ConversationSortButton(
+                    titleMode = titleMode,
+                    onTitleMode = { savedTitleMode = it.name },
                     sortOrder = settings.displaySetting.conversationSortOrder,
                     onSortOrderChange = { sortOrder ->
                         vm.updateSettings {
@@ -432,9 +440,12 @@ fun ChatDrawerContent(
             ConversationSectionList(
                 currentConversationId = currentConversationId,
                 editingCurrent = vm.inputState.isEditing(),
-                sidebarVisible = avatarHero,
+                sidebarVisible = settledOpen && ready && !settings.displaySetting.disableAnimations &&
+                    (motionScale?.scaleFactor ?: 1f) > 0f && LocalWindowInfo.current.isWindowFocused &&
+                    folderToRename == null,
+                titleMode = titleMode,
                 items = verticalItems,
-                conversationJobs = conversationJobs.keys,
+                conversationJobs = conversationJobs,
                 listState = if (ready) verticalListState else loadingListState,
                 collapsedDates = collapsedDates,
                 onToggleDate = drawerVm::toggleDateCollapsed,
@@ -1092,6 +1103,8 @@ private fun DrawerAction(
 
 @Composable
 private fun ConversationSortButton(
+    titleMode: DrawerTitleMode,
+    onTitleMode: (DrawerTitleMode) -> Unit,
     sortOrder: ConversationSortOrder,
     onSortOrderChange: (ConversationSortOrder) -> Unit,
 ) {
@@ -1138,6 +1151,32 @@ private fun ConversationSortButton(
                         menuExpanded = false
                         if (option != sortOrder) onSortOrderChange(option)
                     }
+                )
+            }
+            androidx.compose.material3.HorizontalDivider()
+            Text(
+                stringResource(R.string.drawer_title_motion),
+                style = MaterialTheme.typography.labelMedium,
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+            )
+            DrawerTitleMode.entries.forEach { mode ->
+                DropdownMenuItem(
+                    modifier = Modifier.semantics { selected = mode == titleMode },
+                    text = {
+                        Text(stringResource(when (mode) {
+                            DrawerTitleMode.ELLIPSIS -> R.string.drawer_title_ellipsis
+                            DrawerTitleMode.CURRENT -> R.string.drawer_title_current
+                            DrawerTitleMode.SMART -> R.string.drawer_title_smart
+                            DrawerTitleMode.ALL -> R.string.drawer_title_all
+                        }))
+                    },
+                    trailingIcon = {
+                        if (mode == titleMode) Icon(HugeIcons.Tick01, null, modifier = Modifier.size(18.dp))
+                    },
+                    onClick = {
+                        menuExpanded = false
+                        if (mode != titleMode) onTitleMode(mode)
+                    },
                 )
             }
         }

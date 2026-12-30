@@ -444,6 +444,7 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null) {
                                 onOpenSettings = openSettingsFromDrawer,
                                 // 不传 onCloseDrawer：点会话时左栏要留着，它是常驻列不是抽屉
                                 avatarHero = sidebarOpen,
+                                settledOpen = sidebarOpen && !sidebarResizing && sidebarWidth == sidebarWidthDp.dp,
                                 hazeState = backgroundHazeState,
                                 widthOverride = sidebarWidthDp.dp,
                             )
@@ -494,7 +495,7 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null) {
                 open = drawerOpen,
                 onOpenChange = { drawerOpen = it },
                 animationSpec = drawerSlideSpec,
-                sheet = {
+                sheet = { settled ->
                     ChatDrawerContent(
                         navController = navController,
                         currentConversationId = conversationId,
@@ -505,6 +506,7 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null) {
                         onCloseDrawer = { drawerOpen = false },
                         // 收起状态的抽屉在屏幕外，这时别让头像参与转场
                         avatarHero = drawerOpen,
+                        settledOpen = settled,
                         hazeState = backgroundHazeState,
                     )
                 },
