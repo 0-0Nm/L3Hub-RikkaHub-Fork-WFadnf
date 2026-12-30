@@ -2300,6 +2300,7 @@
   <string name="steps_active">In progress</string>
   <string name="steps_done">Completed %1$d steps</string>
   <string name="steps_stopped">Stopped</string>
+  <string name="steps_tool_failed">A tool failed</string>
   <string name="steps_failed">Failed</string>
   <string name="steps_history">Steps: %1$d</string>
   <string name="steps_details">Details</string>

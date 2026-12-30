@@ -593,14 +593,16 @@ private fun EarlierStepsToggle(
     ) {
         if (onToggle != null) {
             // Compose observes the system duration scale; no height transition on token changes.
-            val angle by animateFloatAsState(if (collapsed) 0f else 180f, tween(140), label = "steps")
+            val target = if (collapsed) 0f else 180f
+            val angle = if (LocalSettings.current.displaySetting.disableAnimations) target
+                else animateFloatAsState(target, tween(140), label = "steps").value
             Icon(HugeIcons.ArrowDown01, null, Modifier.size(18.dp).rotate(angle),
                 tint = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         Text(
             text = title,
             modifier = if (service == null) Modifier.weight(1f) else Modifier,
-            maxLines = 1,
+            maxLines = if (service == null) Int.MAX_VALUE else 1,
             overflow = TextOverflow.Ellipsis,
             style = MaterialTheme.typography.labelLarge,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -626,9 +628,6 @@ private fun EarlierStepsToggle(
         }
     }
 }
-
-// 思考链折叠时默认保留的尾部步骤数
-private const val COLLAPSED_VISIBLE_STEPS = 2
 
 @Composable
 private fun MessagePartsBlock(
@@ -707,41 +706,36 @@ private fun MessagePartsBlock(
     }
 
     // Cache the stable prefix including approval checks and chart parsing. Never key expansion by tokens.
-    val body = (parts.lastOrNull() as? UIMessagePart.Text)?.takeIf { it.text.isNotBlank() }
-    val prefix = if (body == null) parts else parts.subList(0, parts.lastIndex)
-    val blocks = remember(prefix) { prefix.groupMessageParts() }
-    val summary = remember(blocks) { blocks.stepSummary() }
-    val hidden = remember(blocks, body != null, role) {
-        when {
-            role != MessageRole.ASSISTANT || summary.pending -> 0
-            body != null || blocks.none { it is MessagePartBlock.ContentBlock } -> blocks.size
-            else -> blocks.indexOfLast { it is MessagePartBlock.ContentBlock &&
-                (it.part as? UIMessagePart.Text)?.text?.isNotBlank() == true }.coerceAtLeast(0)
-        }
+    val (prefix, body) = parts.splitStreamingBody()
+    val assistantReply = role == MessageRole.ASSISTANT
+    val timeline = remember(prefix, assistantReply) {
+        if (assistantReply) prefix.chatTimeline() else ChatTimeline(prefix.groupMessageParts())
     }
-    var expanded by rememberSaveable(messageKey) { mutableStateOf(false) }
-    if (role == MessageRole.ASSISTANT && (hidden > 0 || summary.pending || summary.steps > 0)) {
-        EarlierStepsToggle(summary, phase, !expanded, if (hidden > 0) ({ expanded = !expanded }) else null)
-    }
-    val start = if (expanded) 0 else hidden
+    val blocks = timeline.blocks
     val end = blocks.size + if (body == null) 0 else 1
-    for (index in start until end) {
+    for (index in 0 until end) {
         val block = if (index < blocks.size) blocks[index]
             else MessagePartBlock.ContentBlock(checkNotNull(body), parts.lastIndex)
         when (block) {
-            is MessagePartBlock.ThinkingBlock -> {
-                if (block.steps.isNotEmpty()) {
-                    // 等待审批的工具不能折叠起来，否则用户看不到审批按钮，这一轮会一直卡在等待审批
-                    val firstPendingIndex = remember(block.steps) {
-                        block.steps.indexOfFirst { it is ThinkingStep.ToolStep && it.tool.isPending }
+            is MessagePartBlock.ThinkingBlock -> key(stepGroupKey(messageKey, index)) {
+                val group = remember(block) { StepGroup(block) }
+                val groupPhase = timeline.phaseAt(index, phase)
+                var manual by rememberSaveable(messageKey, index) { mutableStateOf<Boolean?>(null) }
+                val expanded = !assistantReply || group.expanded(manual, settings.displaySetting.autoCloseThinking)
+                if (assistantReply) {
+                    EarlierStepsToggle(group.summary, groupPhase, !expanded) { manual = !expanded }
+                    if (group.summary.pending && (groupPhase == ReplyPhase.Stopped || groupPhase == ReplyPhase.Failed)) {
+                        Text(stringResource(if (groupPhase == ReplyPhase.Stopped) R.string.steps_stopped else R.string.steps_failed),
+                            style = MaterialTheme.typography.labelLarge)
                     }
-                    val collapsedVisibleCount = if (expanded && index < hidden) {
-                        block.steps.size
-                    } else if (firstPendingIndex == -1) {
-                        COLLAPSED_VISIBLE_STEPS
-                    } else {
-                        maxOf(COLLAPSED_VISIBLE_STEPS, block.steps.size - firstPendingIndex)
+                    if (group.summary.toolFailed) {
+                        Text(stringResource(R.string.steps_tool_failed), color = MaterialTheme.colorScheme.error,
+                            style = MaterialTheme.typography.labelLarge)
                     }
+                }
+                // Keep the original interactive rows mounted, with their original callbacks and IDs.
+                val visible = group.visible(expanded)
+                if (visible.isNotEmpty()) {
                     val chainEffect = settings.displaySetting.effectiveBackgroundEffect
                     val chainShape = adaptiveShape(20.dp)
                     val chainBaseColor = MaterialTheme.colorScheme.surfaceContainerHigh
@@ -749,7 +743,6 @@ private fun MessagePartsBlock(
                     val chainHasEffect = chainEffect != BackgroundEffectType.OFF && hazeState != null
                     ChainOfThought(
                         modifier = Modifier
-                            .then(if (loading) Modifier else Modifier.animateContentSize())
                             .then(
                                 if (chainHasEffect) {
                                     Modifier
@@ -764,8 +757,8 @@ private fun MessagePartsBlock(
                                     Modifier
                                 }
                             ),
-                        steps = block.steps,
-                        collapsedVisibleCount = collapsedVisibleCount,
+                        steps = visible,
+                        collapsedVisibleCount = visible.size,
                         border = if (chainEffect == BackgroundEffectType.BLUR) {
                             BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
                         } else {
@@ -801,7 +794,7 @@ private fun MessagePartsBlock(
                                     ChatMessageToolStep(
                                         messageKey = messageKey,
                                         tool = step.tool,
-                                        loading = (phase == ReplyPhase.Active || phase == ReplyPhase.Parallel) &&
+                                        loading = (groupPhase == ReplyPhase.Active || groupPhase == ReplyPhase.Parallel) &&
                                             step.tool.isExecutingStep(),
                                         assistant = assistant,
                                         onToolApproval = onToolApproval,
@@ -812,7 +805,7 @@ private fun MessagePartsBlock(
 
                             is ThinkingStep.ServerToolStep -> {
                                 key(step.tool.toolCallId.ifBlank { step.hashCode().toString() }) {
-                                    ChatMessageServerToolStep(tool = step.tool, live = phase == ReplyPhase.Active)
+                                    ChatMessageServerToolStep(tool = step.tool, live = groupPhase == ReplyPhase.Active)
                                 }
                             }
 

@@ -2302,6 +2302,7 @@ mDNS 地址：使用 .local 主机名，同一网络中的其他设备可通过�
   <string name="steps_active">处理中</string>
   <string name="steps_done">已完成 %1$d 个步骤</string>
   <string name="steps_stopped">已停止</string>
+  <string name="steps_tool_failed">有工具执行失败</string>
   <string name="steps_failed">生成失败</string>
   <string name="steps_history">共 %1$d 个步骤</string>
   <string name="steps_details">过程详情</string>

@@ -52,7 +52,7 @@ sealed interface MessagePartBlock {
  * 成功执行的 chart_display 原地替换为 ChartBlock (会切断所在的 ThinkingBlock);
  * 生成中或失败的调用仍作为普通 ToolStep 展示
  */
-fun List<UIMessagePart>.groupMessageParts(): List<MessagePartBlock> {
+fun List<UIMessagePart>.groupMessageParts(ignoreBlankText: Boolean = false): List<MessagePartBlock> {
     val result = mutableListOf<MessagePartBlock>()
     var currentThinkingSteps = mutableListOf<ThinkingStep>()
 
@@ -64,6 +64,7 @@ fun List<UIMessagePart>.groupMessageParts(): List<MessagePartBlock> {
     }
 
     this.fastForEachIndexed { index, part ->
+        if (ignoreBlankText && part is UIMessagePart.Text && part.text.isBlank()) return@fastForEachIndexed
         when (part) {
             is UIMessagePart.Reasoning -> {
                 currentThinkingSteps.add(ThinkingStep.ReasoningStep(part))
@@ -113,6 +114,7 @@ internal data class StepSummary(
     val running: Int,
     val label: String?,
     val liveMcp: me.rerere.ai.ui.LiveMcpCall? = null,
+    val toolFailed: Boolean = false,
 ) {
     val pending get() = answer || approval
 
@@ -139,6 +141,7 @@ internal fun List<MessagePartBlock>.stepSummary(): StepSummary {
     var answer = false
     var approval = false
     var incomplete = false
+    var toolFailed = false
     var first: UIMessagePart.Tool? = null
     val ids = mutableSetOf<String>()
     var ambiguous = false
@@ -147,9 +150,13 @@ internal fun List<MessagePartBlock>.stepSummary(): StepSummary {
         is MessagePartBlock.ContentBlock -> Unit
         is MessagePartBlock.ThinkingBlock -> for (row in block.steps) when (row) {
             is ThinkingStep.NoticeStep -> Unit
-            is ThinkingStep.ReasoningStep -> steps++
+            is ThinkingStep.ReasoningStep -> {
+                steps++
+                if (row.reasoning.finishedAt == null) incomplete = true
+            }
             is ThinkingStep.ServerToolStep -> {
                 steps++
+                if (row.tool.status == ServerToolStatus.FAILED) toolFailed = true
                 if (row.tool.status != ServerToolStatus.COMPLETED) incomplete = true
             }
             is ThinkingStep.ToolStep -> {
@@ -160,8 +167,9 @@ internal fun List<MessagePartBlock>.stepSummary(): StepSummary {
                 if (tool.isInjectedTool()) continue
                 steps++
                 val output = (tool.output.singleOrNull() as? UIMessagePart.Text)?.text
-                if (!tool.isExecuted || tool.approvalState is ToolApprovalState.Denied ||
-                    output?.startsWith("{\"error\":") == true) incomplete = true
+                val error = output?.startsWith("{\"error\":") == true
+                if (error && tool.approvalState !is ToolApprovalState.Denied) toolFailed = true
+                if (!tool.isExecuted || tool.approvalState is ToolApprovalState.Denied || error) incomplete = true
                 if (!tool.isExecutingStep()) continue
                 // AgentLoop.executeParallel stamps one shared start on its read-only batch.
                 val batch = first ?: tool.also { first = it }
@@ -173,5 +181,35 @@ internal fun List<MessagePartBlock>.stepSummary(): StepSummary {
     }
     val single = first.takeIf { ids.size == 1 && !ambiguous }
     return StepSummary(steps, answer, approval, incomplete, if (ambiguous) 0 else ids.size,
-        single?.safeStepLabel(), single?.liveMcp)
+        single?.safeStepLabel(), single?.liveMcp, toolFailed)
+}
+
+internal fun List<UIMessagePart>.splitStreamingBody(): Pair<List<UIMessagePart>, UIMessagePart.Text?> {
+    val body = (lastOrNull() as? UIMessagePart.Text)?.takeIf { it.text.isNotBlank() }
+    return (if (body == null) this else subList(0, lastIndex)) to body
+}
+
+// Chat only: export keeps the original part boundaries. Indices refer to the
+// ordered blocks, never to the changing length or contents of a tool call.
+internal class ChatTimeline(val blocks: List<MessagePartBlock>) {
+    private val lastGroup = blocks.indexOfLast { it is MessagePartBlock.ThinkingBlock }
+
+    fun phaseAt(index: Int, reply: ReplyPhase): ReplyPhase = when {
+        reply == ReplyPhase.Completed -> reply
+        index != lastGroup -> ReplyPhase.Unknown
+        index != blocks.lastIndex && (reply == ReplyPhase.Active || reply == ReplyPhase.Parallel) -> ReplyPhase.Unknown
+        else -> reply
+    }
+}
+
+internal fun List<UIMessagePart>.chatTimeline() = ChatTimeline(groupMessageParts(ignoreBlankText = true))
+
+internal fun stepGroupKey(messageKey: String, index: Int) = "$messageKey:steps:$index"
+
+internal class StepGroup(private val block: MessagePartBlock.ThinkingBlock) {
+    val summary = listOf(block).stepSummary()
+    private val actions = block.steps.filter { it is ThinkingStep.ToolStep && it.tool.isPending }
+
+    fun expanded(manual: Boolean?, autoClose: Boolean) = manual ?: !autoClose
+    fun visible(expanded: Boolean) = if (expanded) block.steps else actions
 }

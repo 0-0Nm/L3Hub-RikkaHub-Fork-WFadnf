@@ -132,3 +132,71 @@ class ReplySteps474Test {
         assertTrue(both.title(ReplyPhase.Completed) == StepTitle.Answer)
     }
 }
+
+class ToolGroups478Test {
+    private val now = Instant.fromEpochMilliseconds(2000)
+    private val body = UIMessagePart.Text("one")
+    private val call = UIMessagePart.Tool("a", "get_time_info", "{}", startedAt = now)
+    private val done = call.copy(output = listOf(body), finishedAt = now)
+    private fun ChatTimeline.group(i: Int) = StepGroup(blocks[i] as MessagePartBlock.ThinkingBlock)
+
+    @Test fun firstMiddleAndSingleTailKeepBodyAndOwnCounts() {
+        val second = UIMessagePart.Text("two")
+        val timeline = listOf(done, body, done, UIMessagePart.Text(" \n"), UIMessagePart.Notice("n", "x"),
+            UIMessagePart.Reasoning("r"), done, second, call).chatTimeline()
+        assertTrue(timeline.blocks.filterIsInstance<MessagePartBlock.ContentBlock>().map { it.part } == listOf(body, second))
+        assertTrue(listOf(0, 2, 4).map { timeline.group(it).summary.steps } == listOf(1, 3, 1))
+        for (i in listOf(0, 2, 4)) {
+            val group = timeline.group(i)
+            assertTrue(group.visible(false).isEmpty() && group.visible(true).isNotEmpty())
+            assertTrue(group.summary.title(timeline.phaseAt(i, ReplyPhase.Active)) ==
+                if (i == 4) StepTitle.Tool else StepTitle.History)
+        }
+    }
+
+    @Test fun appendKeepsManualChoiceAndSeparatesBranches() {
+        val state = mapOf(stepGroupKey("node:a", 0) to true, stepGroupKey("node:a", 2) to false)
+        val parts = listOf(done, body, call)
+        for (frame in listOf(parts, parts + done, parts + done + body, parts + done + body + call)) {
+            val (prefix, tail) = frame.splitStreamingBody()
+            assertTrue(tail == (frame.last() as? UIMessagePart.Text))
+            val timeline = prefix.chatTimeline()
+            assertTrue(timeline.group(0).expanded(state[stepGroupKey("node:a", 0)], true))
+            assertFalse(timeline.group(2).expanded(state[stepGroupKey("node:a", 2)], false))
+            assertFalse(timeline.group(0).expanded(state[stepGroupKey("node:b", 0)], true))
+            assertTrue(timeline.group(0).expanded(null, false))
+        }
+    }
+
+    @Test fun appendedTextKeepsPrefixAndDoesNotReanimateEarlierGroups() {
+        val prefix = listOf(done, body, done)
+        for (text in listOf("t", "typing", "typing more")) {
+            val (stable, tail) = (prefix + UIMessagePart.Text(text)).splitStreamingBody()
+            assertTrue(stable == prefix && tail?.text == text)
+            val timeline = stable.chatTimeline()
+            assertTrue(timeline.phaseAt(0, ReplyPhase.Typing) == ReplyPhase.Unknown)
+            assertTrue(timeline.group(2).summary.title(timeline.phaseAt(2, ReplyPhase.Typing)) == StepTitle.Typing)
+        }
+        val server = UIMessagePart.ServerTool("s", "search", status = me.rerere.ai.ui.ServerToolStatus.FAILED)
+        val group = listOf(server).chatTimeline().group(0)
+        assertTrue(group.summary.toolFailed && group.summary.title(ReplyPhase.Completed) == StepTitle.History)
+    }
+
+    @Test fun onlyPendingRowsSurviveCollapse() {
+        val review = call.copy(approvalState = ToolApprovalState.Pending)
+        val ask = review.copy(toolName = "ask_user", toolCallId = "q")
+        val group = listOf(done, review, done, ask, done).chatTimeline().group(0)
+        assertTrue(group.visible(false).map { (it as ThinkingStep.ToolStep).tool } == listOf(review, ask))
+        assertTrue(group.visible(true).size == 5 && group.summary.answer && group.summary.approval)
+    }
+
+    @Test fun failuresAndTerminalPhasesStayLocal() {
+        val error = done.copy(output = listOf(UIMessagePart.Text("{\"error\":true}")))
+        val timeline = listOf(error, body, call).chatTimeline()
+        assertTrue(timeline.group(0).summary.toolFailed && !timeline.group(2).summary.toolFailed)
+        for (phase in listOf(ReplyPhase.Failed, ReplyPhase.Stopped)) {
+            assertTrue(timeline.phaseAt(0, phase) == ReplyPhase.Unknown && timeline.phaseAt(2, phase) == phase)
+        }
+        for (i in listOf(0, 2)) assertFalse(timeline.group(i).summary.title(ReplyPhase.Completed) == StepTitle.Done)
+    }
+}
