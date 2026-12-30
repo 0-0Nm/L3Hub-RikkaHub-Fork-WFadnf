@@ -175,6 +175,7 @@ internal class McpSessionRegistry(
         )
         return try {
             if (live == null) invokeSdk() else live.duringSdkCall(expected.commonOptions.name) { invokeSdk() }
+                .also { live.reportSdkResult(it.isError) }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {

@@ -1,6 +1,9 @@
 package me.rerere.rikkahub.ui.pages.log
 
 import me.rerere.rikkahub.RuntimeDiary
+import me.rerere.rikkahub.Observation
+import me.rerere.rikkahub.incident
+import me.rerere.rikkahub.incidentView
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 
@@ -133,6 +136,43 @@ fun LogPage() {
             }
             if (runtime) {
                 val diary by RuntimeDiary.view.collectAsStateWithLifecycle()
+                var focus by remember(diary.enabled) { mutableStateOf<Observation?>(null) }
+                val detail = focus?.let { incidentView(diary.rows, it) }
+                if (detail != null) {
+                    val preview = remember(detail) { mutableStateOf<String?>(null) }
+                    ModalBottomSheet(onDismissRequest = { focus = null }) {
+                        LazyColumn(contentPadding = PaddingValues(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                            item {
+                                Text("异常前后 · 按记录顺序节选", style = MaterialTheme.typography.titleMedium)
+                                Text(detail.finding)
+                                Text("# 为会话或连接事件别名，T 为工具，A 为单次调用。相邻事件可能来自其他会话或服务。",
+                                    style = MaterialTheme.typography.bodySmall)
+                            }
+                            val text = preview.value
+                            if (text == null) {
+                                item { TextButton(onClick = { preview.value = detail.preview() }) { Text("预览脱敏摘要") } }
+                                items(detail.rows) { row ->
+                                    Text((if (row === detail.focus) "▶ 异常点 · " else "") + row.summary(),
+                                        style = MaterialTheme.typography.bodySmall)
+                                }
+                            } else {
+                                item { Text(text, style = MaterialTheme.typography.bodySmall) }
+                                item {
+                                    TextButton(onClick = {
+                                        scope.launch {
+                                            if (RuntimeDiary.current(detail)) {
+                                                clipboard.setClipEntry(ClipEntry(ClipData.newPlainText("Studio", text)))
+                                            } else Toast.makeText(context, "记录已更新，请重新预览", Toast.LENGTH_SHORT).show()
+                                        }
+                                    }) { Text("复制以上摘要到系统剪贴板") }
+                                }
+                                item { TextButton(onClick = { preview.value = null }) { Text("返回时间线") } }
+                            }
+                            item { TextButton(onClick = { focus = null }) { Text("关闭详情") } }
+                        }
+                    }
+                }
                 LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(16.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     item {
@@ -144,7 +184,7 @@ fun LogPage() {
                             }
                         }
                         Text("独立于请求日志，不上传。仅保留最近 24 小时、最多 256 条，关闭即清空。" +
-                            "随机同号仅供关联参考，时间相邻不代表因果。进入执行不代表操作成功。",
+                            "随机同号仅供关联参考，时间相邻不代表因果。进入执行不代表操作成功。点异常查看前后记录；记录可能缺失，别名可轮换。",
                             style = MaterialTheme.typography.bodySmall)
                     }
                     if (diary.error) item { Text("存储异常，记录或清空未核实，请重试清空。", color = MaterialTheme.colorScheme.error) }
@@ -156,7 +196,11 @@ fun LogPage() {
                             else -> "暂无记录"
                         })
                     }
-                    items(diary.rows.asReversed()) { row -> Text(row.summary(), style = MaterialTheme.typography.bodySmall) }
+                    items(diary.rows.asReversed()) { row ->
+                        if (row.incident) TextButton(onClick = { focus = row }, modifier = Modifier.fillMaxWidth()) {
+                            Text(row.summary() + " · 查看前后", Modifier.fillMaxWidth(), style = MaterialTheme.typography.bodySmall)
+                        } else Text(row.summary(), style = MaterialTheme.typography.bodySmall)
+                    }
                 }
             } else if (showMcp) {
                 TextButton(

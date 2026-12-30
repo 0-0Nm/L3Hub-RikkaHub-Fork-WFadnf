@@ -37,9 +37,17 @@ data class AgentRequest(
     val previewWorkspace: (suspend (UIMessage, UIMessagePart.Tool) -> Boolean)? = null,
     // Optional observer receives only normalized reasons, never a tool or payload.
     val onReviewBlocked: ((String, Boolean) -> Unit)? = null,
+    // Name is consumed synchronously for aliasing. No arguments, outputs or call IDs.
+    val beginTrace: ((String) -> ToolTrace?)? = null,
     // Studio binds approvals to a live turn, never just the serialized Approved flag.
     val admitCall: (suspend (UIMessage, UIMessagePart.Tool) -> String?)? = null,
 )
+
+enum class ToolPhase { BLOCKED, ENTER, BLOCKED_INSIDE, RETURNED, MCP_OK, MCP_ERROR, UNKNOWN, CANCELLED }
+
+fun interface ToolTrace {
+    fun event(phase: ToolPhase, safeReason: String?)
+}
 
 /** 调用方在循环各个节点上的介入点 */
 interface AgentHooks {

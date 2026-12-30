@@ -1178,16 +1178,13 @@ class ChatService(
 
     // A temporary random tag follows only this live session, never serialized with chat data.
     private val incidentTags = java.util.WeakHashMap<ConversationSession, Int>()
-    private fun observeSession(session: ConversationSession, signal: Signal,
-        stage: me.rerere.rikkahub.EntryPoint = me.rerere.rikkahub.EntryPoint.NONE) {
+    private fun incidentTag(session: ConversationSession) = synchronized(incidentTags) {
+        incidentTags.getOrPut(session) { kotlin.random.Random.nextInt(1, Int.MAX_VALUE) }
+    }
+
+    private fun observeSession(session: ConversationSession, signal: Signal) {
         if (!RuntimeDiary.view.value.enabled) return
-        runCatching {
-            val group = synchronized(incidentTags) {
-                if (signal == Signal.CHILD_DONE) incidentTags.remove(session) ?: 0
-                else incidentTags.getOrPut(session) { kotlin.random.Random.nextInt(1, Int.MAX_VALUE) }
-            }
-            RuntimeDiary.record(signal, group, stage)
-        }
+        runCatching { RuntimeDiary.record(signal, incidentTag(session)) }
     }
 
     /**
@@ -2572,9 +2569,8 @@ class ChatService(
                         waiting
                     }
                     val guarded = request.copy(
-                        onReviewBlocked = { reason, entered ->
-                            observeSession(session, me.rerere.rikkahub.rejection(reason),
-                                if (entered) me.rerere.rikkahub.EntryPoint.INSIDE else me.rerere.rikkahub.EntryPoint.BEFORE)
+                        beginTrace = { name ->
+                            if (RuntimeDiary.view.value.enabled) RuntimeDiary.trace(incidentTag(session), name) else null
                         },
                         tools = if (heartbeat == null) request.tools else emptyList(),
                         maxSteps = if (background == null && heartbeat == null) request.maxSteps else 1,

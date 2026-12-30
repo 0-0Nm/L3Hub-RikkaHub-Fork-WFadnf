@@ -1,5 +1,7 @@
 package me.rerere.rikkahub
 
+import me.rerere.ai.agent.ToolPhase
+import me.rerere.ai.agent.ToolTrace
 import android.content.Context
 import android.util.AtomicFile
 import java.io.DataInputStream
@@ -24,7 +26,10 @@ internal enum class Signal(val label: String) {
     CHILD_EMPTY("子任务失败 · 无文本"), CHILD_GATE("子任务失败 · 权限核验"),
     CHILD_TIMEOUT("子任务失败 · 超时"), CHILD_IO("子任务失败 · 读写或通信"),
     CHILD_FAILED("子任务失败 · 其他"), CHILD_DONE("子任务完成"),
-    HIT("任务树 · 命中缓存，刷新"), COLD("任务树 · 未命中，读取"), READ_ERROR("任务树 · 读取失败")
+    HIT("任务树 · 命中缓存，刷新"), COLD("任务树 · 未命中，读取"), READ_ERROR("任务树 · 读取失败"),
+    ENTER("工具执行入口 · 结果未知"), RETURNED("执行器正常返回 · 业务结果未知"),
+    MCP_OK("MCP 协议返回成功"), MCP_ERROR("MCP 返回错误"),
+    UNKNOWN("执行异常 · 结果未知"), CANCELLED("调用中取消 · 结果未知")
 }
 
 internal fun rejection(value: String): Signal = when (value) {
@@ -42,10 +47,12 @@ internal fun rejection(value: String): Signal = when (value) {
 internal enum class EntryPoint(val label: String) { NONE(""), BEFORE("未进入执行"), INSIDE("已进入执行") }
 
 internal data class Observation(val time: Long, val signal: Signal, val group: Int = 0,
-    val stage: EntryPoint = EntryPoint.NONE, val ms: Int = -1) {
+    val stage: EntryPoint = EntryPoint.NONE, val ms: Int = -1, val tool: Int = 0, val attempt: Int = 0) {
     fun summary(): String = buildString {
         append(android.text.format.DateFormat.format("MM-dd HH:mm:ss", time))
         if (group != 0) append("  #" + group.toUInt().toString(16))
+        if (tool != 0) append(" 工具·" + tool.toUInt().toString(16))
+        if (attempt != 0) append(" 次·" + attempt.toUInt().toString(16))
         append("  " + signal.label)
         if (stage != EntryPoint.NONE) append(" · " + stage.label)
         if (ms >= 0) append(" · $ms ms")
@@ -57,10 +64,11 @@ private const val AGE = 86400000L
 internal fun retained(rows: List<Observation>, now: Long) =
     rows.filter { it.time in (now - AGE + 1)..now }.takeLast(LIMIT)
 
-// Fixed-width v1: 8 header bytes + at most 256 x 18 bytes. No free-form string codec.
+// Preserve v1 for legacy rows. Linked rows use v2 (26 bytes), still no string codec.
 internal fun encodeDiary(out: DataOutputStream, rows: List<Observation>) {
     require(rows.size <= LIMIT)
-    out.writeInt(1)
+    val linked = rows.any { it.tool != 0 || it.attempt != 0 }
+    out.writeInt(if (linked) 2 else 1)
     out.writeInt(rows.size)
     for (row in rows) {
         out.writeLong(row.time)
@@ -68,18 +76,100 @@ internal fun encodeDiary(out: DataOutputStream, rows: List<Observation>) {
         out.writeInt(row.group)
         out.writeByte(row.stage.ordinal)
         out.writeInt(row.ms)
+        if (linked) {
+            out.writeInt(row.tool)
+            out.writeInt(row.attempt)
+        }
     }
     out.flush()
 }
 
 internal fun decodeDiary(input: DataInputStream): List<Observation> {
-    require(input.readInt() == 1)
+    val version = input.readInt().also { require(it in 1..2) }
     val count = input.readInt()
     require(count in 0..LIMIT)
     return List(count) {
         Observation(input.readLong(), Signal.entries[input.readUnsignedByte()], input.readInt(),
-            EntryPoint.entries[input.readUnsignedByte()], input.readInt().also { require(it in -1..3600000) })
+            EntryPoint.entries[input.readUnsignedByte()], input.readInt().also { require(it in -1..3600000) },
+            if (version == 2) input.readInt() else 0, if (version == 2) input.readInt() else 0)
     }.also { require(input.read() == -1) }
+}
+
+internal fun toolRow(time: Long, phase: ToolPhase, reason: String?, group: Int, tool: Int, attempt: Int): Observation {
+    val signal = when (phase) {
+        ToolPhase.BLOCKED, ToolPhase.BLOCKED_INSIDE -> rejection(reason.orEmpty())
+        ToolPhase.ENTER -> Signal.ENTER
+        ToolPhase.RETURNED -> Signal.RETURNED
+        ToolPhase.MCP_OK -> Signal.MCP_OK
+        ToolPhase.MCP_ERROR -> Signal.MCP_ERROR
+        ToolPhase.UNKNOWN -> Signal.UNKNOWN
+        ToolPhase.CANCELLED -> Signal.CANCELLED
+    }
+    return Observation(time, signal, group,
+        if (phase == ToolPhase.BLOCKED) EntryPoint.BEFORE else EntryPoint.INSIDE,
+        tool = tool, attempt = attempt)
+}
+
+internal val Observation.incident: Boolean get() = signal in Signal.USER_DENIED..Signal.CHILD_FAILED ||
+    signal in Signal.MCP_ERROR..Signal.CANCELLED || signal == Signal.DOWN || signal == Signal.OFFLINE ||
+    signal == Signal.LIMIT || signal == Signal.READ_ERROR
+
+internal data class IncidentView(val rows: List<Observation>, val focus: Observation, val success: Observation?) {
+    val finding: String get() = when {
+        focus.tool == 0 || focus.group == 0 -> "无工具关联证据"
+        success != null -> "同会话同工具后续有 MCP 协议成功记录，不证明原操作完成"
+        else -> "未见可配对的后续成功，结果未知"
+    }
+
+    fun preview(): String = buildString {
+        appendLine("Studio 482 · 相对时间，节选；先后非因果，入口非成功")
+        append(finding)
+        rows.forEach { row ->
+            append(if (row === focus) "\n▶ " else "\n  ")
+            append("${row.time - focus.time}ms ")
+            if (row.group != 0) append("#${row.group.toUInt().toString(16)} ")
+            if (row.tool != 0) append("T${row.tool.toUInt().toString(16)} ")
+            if (row.attempt != 0) append("A${row.attempt.toUInt().toString(16)} ")
+            append(row.signal.label)
+            if (row.stage != EntryPoint.NONE) append(" · ${row.stage.label}")
+        }
+    }
+}
+
+// Preserve capture order even when timestamps tie. Never pair a late finish from an earlier start.
+internal fun incidentView(rows: List<Observation>, focus: Observation): IncidentView? {
+    val at = rows.indexOfFirst { it === focus }
+    if (at < 0 || !focus.incident) return null
+    val entered = mutableMapOf<Int, Int>()
+    var success: Int? = null
+    var successfulStart: Int? = null
+    val context = mutableListOf<Int>()
+    val related = mutableListOf<Int>()
+    val children = mutableListOf<Int>()
+    rows.forEachIndexed { index, row ->
+        if (row.signal in Signal.FOREGROUND..Signal.LIMIT || row.incident || row.signal == Signal.CHILD_DONE) {
+            context.add(index)
+        }
+        if (focus.group == 0 || focus.group != row.group) return@forEachIndexed
+        if (row.signal in Signal.CHILD_EMPTY..Signal.CHILD_DONE) children.add(index)
+        if (focus.tool == 0 || focus.tool != row.tool || row.attempt == 0) return@forEachIndexed
+        related.add(index)
+        if (index <= at || row.attempt == focus.attempt || row.time < focus.time) return@forEachIndexed
+        if (row.signal == Signal.ENTER) entered[row.attempt] = index
+        else {
+            val start = entered.remove(row.attempt)
+            if (start != null && row.signal == Signal.MCP_OK && row.time >= rows[start].time && success == null) {
+                success = index
+                successfulStart = start
+            }
+        }
+    }
+    fun near(indices: List<Int>, count: Int) = indices.filter { it < at }.takeLast(count) +
+        indices.filter { it > at }.take(count)
+    val selected = (near(context, 4) + near(related, 3) + near(children, 1) + at).toMutableSet()
+    success?.let { selected.add(it) }
+    successfulStart?.let { selected.add(it) }
+    return IncidentView(selected.sorted().map { rows[it] }, focus, success?.let { rows[it] })
 }
 
 internal data class DiaryView(val enabled: Boolean = false, val rows: List<Observation> = emptyList(),
@@ -95,7 +185,26 @@ internal class DiaryGate {
         private set
     private val aliases = linkedMapOf<Int, Int>()
 
+    private var names: javax.crypto.Mac? = null
+    private var until = 0L
+
+    // Ephemeral keyed aliases: no name table, key never written. Rotate even in long-lived sessions.
+    fun toolAlias(name: String, now: Long): Int {
+        if (name.isBlank() || name.length > 1024) return 0
+        if (names == null || now >= until || now < until - AGE) {
+            val rotateExisting = names != null
+            names = javax.crypto.Mac.getInstance("HmacSHA256").apply {
+                val key = ByteArray(32).also { java.security.SecureRandom().nextBytes(it) }
+                init(javax.crypto.spec.SecretKeySpec(key, "HmacSHA256"))
+            }
+            until = now + AGE
+            if (aliases.isNotEmpty() && rotateExisting) aliases.clear()
+        }
+        return java.nio.ByteBuffer.wrap(checkNotNull(names).doFinal(name.toByteArray())).int
+    }
+
     fun request(change: Boolean? = null) {
+        names = null
         epoch++
         pending = true
         if (change != null) target = change
@@ -169,8 +278,33 @@ internal object RuntimeDiary {
         wake.trySend(Unit)
     }
 
+    @Synchronized
+    fun trace(tag: Int, name: String): ToolTrace? {
+        val ticket = gate.epoch
+        if (!gate.accepts(ticket)) return null
+        val tool = gate.toolAlias(name, System.currentTimeMillis())
+        val group = gate.alias(tag)
+        val attempt = kotlin.random.Random.nextInt(1, Int.MAX_VALUE)
+        return ToolTrace { phase, reason ->
+            synchronized(this@RuntimeDiary) {
+                if (gate.accepts(ticket) && queue.size < 64) {
+                    queue.addLast(toolRow(System.currentTimeMillis(), phase, reason, group, tool, attempt))
+                    wake.trySend(Unit)
+                }
+            }
+        }
+    }
+
     fun tree(signal: Signal, start: Long) = record(signal,
         ms = ((System.nanoTime() - start) / 1000000).coerceIn(0L, 3600000L).toInt())
+
+    fun current(snapshot: IncidentView): Boolean {
+        val value = state.value
+        val now = System.currentTimeMillis()
+        return value.enabled && snapshot.rows.all { row ->
+            row.time in (now - AGE + 1)..now && value.rows.any { it === row }
+        }
+    }
 
     fun clear() = request(null)
     fun setEnabled(enabled: Boolean) = request(enabled)

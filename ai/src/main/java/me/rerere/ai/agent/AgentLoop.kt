@@ -53,6 +53,12 @@ internal class AgentLoop(
 ) {
     private val reviewBlocked = java.util.concurrent.atomic.AtomicReference<String?>(null)
 
+    private fun trace(name: String) = runCatching { request.beginTrace?.invoke(name) }.getOrNull()
+
+    private fun ToolTrace?.note(phase: ToolPhase, reason: String? = null) {
+        runCatching { this?.event(phase, reason) }
+    }
+
     private fun observeBlock(reason: String, entered: Boolean = false) {
         runCatching { request.onReviewBlocked?.invoke(reason, entered) }
     }
@@ -110,6 +116,7 @@ internal class AgentLoop(
                 if (request.admitCall != null) {
                     val ids = current.getTools().map { it.toolCallId }
                     if (ids.any { it.isBlank() } || ids.distinct().size != ids.size) {
+                        trace("").note(ToolPhase.BLOCKED, "调用标识不唯一")
                         observeBlock("调用标识不唯一")
                         throw ToolReviewRequired("调用标识不唯一")
                     }
@@ -349,6 +356,7 @@ internal class AgentLoop(
     private suspend fun execute(tool: UIMessagePart.Tool): List<UIMessagePart> =
         when (val state = tool.approvalState) {
             is ToolApprovalState.Denied -> {
+                trace(tool.toolName).note(ToolPhase.BLOCKED, "用户拒绝")
                 observeBlock("用户拒绝")
                 errorOutput("Tool execution denied by user. Reason: ${state.reason.ifBlank { "No reason provided" }}")
             }
@@ -359,43 +367,57 @@ internal class AgentLoop(
         }
 
     private suspend fun runTool(tool: UIMessagePart.Tool): List<UIMessagePart> {
+        val sink = trace(tool.toolName)
         var entered = false
+        fun blocked(reason: String): List<UIMessagePart> {
+            sink.note(if (entered) ToolPhase.BLOCKED_INSIDE else ToolPhase.BLOCKED, safeReviewReason(reason))
+            return requireReview(reason, entered)
+        }
         try {
             val definition = findTool(tool.toolName) ?: if (request.admitCall != null) {
-                return requireReview("工具不可用")
+                return blocked("工具不可用")
             } else error("Tool ${tool.toolName} not found")
             val args = runCatching { json.parseToJsonElement(tool.input.ifBlank { "{}" }) }
                 .getOrElse {
-                    if (request.admitCall != null) return requireReview("参数无效")
+                    if (request.admitCall != null) return blocked("参数无效")
                     error("Invalid tool arguments JSON for ${tool.toolName}: ${it.message}")
                 }
             request.admitCall?.let { admit ->
                 val current = checkNotNull(message)
                 if (tool.toolCallId.isBlank() || current.getTools().count { it.toolCallId == tool.toolCallId } != 1)
-                    return requireReview("调用标识不唯一")
+                    return blocked("调用标识不唯一")
                 if (tool.approvalState == ToolApprovalState.Auto &&
                     runCatching { definition.needsApproval(args) }.getOrDefault(true))
-                    return requireReview("缺少用户许可")
-                admit(current, tool)?.let { return requireReview(it) }
+                    return blocked("缺少用户许可")
+                admit(current, tool)?.let { return blocked(it) }
             }
             checkpoint()
             val live = message?.getTools()?.singleOrNull { it.toolCallId == tool.toolCallId }?.liveMcp
             val result = if (live == null) {
                 entered = true
+                sink.note(ToolPhase.ENTER)
                 definition.execute(args)
             } else {
                 kotlinx.coroutines.withContext(live) {
                     entered = true
+                    sink.note(ToolPhase.ENTER)
                     definition.execute(args)
                 }
             }
+            sink.note(when (live?.sdkError) {
+                false -> ToolPhase.MCP_OK
+                true -> ToolPhase.MCP_ERROR
+                null -> ToolPhase.RETURNED
+            })
             return result.ifEmpty { listOf(UIMessagePart.Text(EMPTY_TOOL_OUTPUT)) }
         } catch (e: ToolReviewRequired) {
-            return requireReview(e.reason, entered)
+            return blocked(e.reason)
         } catch (e: CancellationException) {
             // 取消必须向上传播，否则停止生成会被误报为工具执行错误
+            if (entered) sink.note(ToolPhase.CANCELLED)
             throw e
         } catch (e: Throwable) {
+            if (entered) sink.note(ToolPhase.UNKNOWN)
             return errorOutput("[${e.javaClass.name}] ${e.message}\n${e.stackTraceToString()}")
         }
     }

@@ -13,6 +13,11 @@ import kotlin.uuid.Uuid
 class LiveMcpCall : kotlin.coroutines.AbstractCoroutineContextElement(Key) {
     companion object Key : kotlin.coroutines.CoroutineContext.Key<LiveMcpCall>
 
+    // This channel is created afresh for each serial MCP execution.
+    @Volatile var sdkError: Boolean? = null
+        private set
+    fun reportSdkResult(isError: Boolean?) { sdkError = isError }
+
     private val active = kotlinx.coroutines.flow.MutableStateFlow<String?>(null)
     val service: kotlinx.coroutines.flow.StateFlow<String?> get() = active
 
