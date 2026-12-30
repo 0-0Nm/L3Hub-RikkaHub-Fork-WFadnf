@@ -130,6 +130,13 @@ internal fun HandoverDialog(conversation: Conversation, assistantName: String, b
     var savedFacts by remember { mutableStateOf(facts.toList()) }
     var successor by remember { mutableStateOf(seed?.title.orEmpty()) }
     var touched by remember { mutableStateOf(seed != null) }
+    val settings by observeRelaySettings(me.rerere.rikkahub.data.ai.tools.relayPrefs(app))
+    val defaults = settings.policy
+    var segment by remember(settings.ticket, defaults.localTitles) {
+        mutableStateOf(seed?.numberChoice?.value?.takeIf { it.first == settings.ticket }?.second)
+    }
+    var manual by remember { mutableStateOf(false) }
+    var savedManual by remember { mutableStateOf(false) }
     var savedTitle by remember { mutableStateOf("") }
     LaunchedEffect(key) {
         if (seed == null && preparedNote != null && fields.all { it.isEmpty() }) {
@@ -138,11 +145,11 @@ internal fun HandoverDialog(conversation: Conversation, assistantName: String, b
             notice = "本地初稿仅据清单生成，没有读取聊天正文或替换已存草稿。"
         }
     }
-    val draftDirty = fields.toList() != savedFields || successor != savedTitle
+    val draftDirty = fields.toList() != savedFields || successor != savedTitle || manual != savedManual
     val factsDirty = facts.toList() != savedFacts
     fun saveDraft(exit: Boolean) {
         if (busy) return
-        val snapshot = SavedHandover(fields.toList(), usedAI, java.time.OffsetDateTime.now().toString(), successor)
+        val snapshot = SavedHandover(fields.toList(), usedAI, java.time.OffsetDateTime.now().toString(), successor, manualTitle = manual)
         busy = true
         scope.launch {
             try {
@@ -151,7 +158,7 @@ internal fun HandoverDialog(conversation: Conversation, assistantName: String, b
                     local.edit().putString(key, raw).commit() && local.getString(key, null) == raw
                 })
                 hasSaved = true
-                savedFields = snapshot.values; savedTitle = snapshot.title
+                savedFields = snapshot.values; savedTitle = snapshot.title; savedManual = snapshot.isManual()
                 notice = "七栏已保存。项目记录需单独保存，引用只用于本次交接。"
                 if (exit && successor == snapshot.title && fields.toList() == snapshot.values && facts.toList() == savedFacts && excerpts.isEmpty()) onClose()
             } catch (e: CancellationException) { throw e }
@@ -177,10 +184,20 @@ internal fun HandoverDialog(conversation: Conversation, assistantName: String, b
         } else saveDraft(exit)
     }
     val filled = fields.count { it.isNotBlank() }
-    val defaults = remember(app) { me.rerere.rikkahub.data.ai.tools.relayPrefs(app).relayPolicy() }
-    val plan = remember(baseline.todos, choice, adopted) {
-        RelayPlan(baseline.todos, RelayEntry.Preview, defaults, choice ?: (adopted != null && defaults.quick))
+    val (registration, ancestor) = rememberRelayRegistration(conversation, defaults.localTitles)
+    val previousOp = registration as? RelayRegistration.Locked
+    var branching by remember(registration, settings.ticket) { mutableStateOf(false) }
+    var inspected by remember(registration) { mutableStateOf(false) }
+    val prior = if (branching) RelayRegistration.Free else registration
+    val input = RelayTitleInput(successor, manual, segment, ancestor, previousOp.takeIf { branching })
+    val plan = remember(baseline.todos, choice, adopted, settings, input) {
+        RelayPlan(baseline.todos, RelayEntry.Preview, defaults, choice ?: (adopted != null && defaults.quick),
+            ticket = settings.ticket, input = input)
     }
+    val locked = prior as? RelayRegistration.Locked
+    var verifiedTitle by remember { mutableStateOf<String?>(null) }
+    val naming = if (prior == RelayRegistration.Free) plan.resolvedTitle(baseline) else null
+    LaunchedEffect(plan, baseline) { armed = false }
     val stale = tasksFrom != null && tasksFrom != conversation.todos
     val oversized = remember(body) { body != null && body.encodeToByteArray().size > 131072 }
     var options by remember(body, baseline) { mutableStateOf(RelayChoices()) }
@@ -191,6 +208,9 @@ internal fun HandoverDialog(conversation: Conversation, assistantName: String, b
     val issue = when {
         body == null -> null
         uncertain -> if (unresolvedTarget != null) "结果待核实，请核对本次目标，勿重复创建" else "暂时无法确认，请先检查会话列表"
+        locked != null -> "已登记，先核对目标；要独立创建请另开分支"
+        prior == RelayRegistration.Review -> "已有接力或登记不完整，请从高级选项或会话列表核对原目标"
+        naming == null -> "原输入已保留。请返回编辑选择有效数字段，或关闭本地编号。"
         extensions?.selection == null -> extensions?.label ?: "等待核对扩展"
         baseline.todos != conversation.todos -> "清单已变化，请返回编辑重新预览。"
         stale -> "清单已变更，请返回编辑，重新填入或手动核对未做栏。"
@@ -358,6 +378,7 @@ internal fun HandoverDialog(conversation: Conversation, assistantName: String, b
                                 if (record == null) notice = "暂时无法读取草稿。" else {
                                     record.values.forEachIndexed { i, text -> fields[i] = text }
                                     successor = record.title; savedTitle = record.title; touched = true
+                                    manual = record.isManual(); savedManual = manual; segment = null
                                     savedFields = record.values; usedAI = record.ai; tasksFrom = null
                             adopted = null; sourceLabel = "已存草稿"
                                     notice = "已载入 ${record.captured} 的七栏快照，请重新核实进度。"
@@ -365,7 +386,7 @@ internal fun HandoverDialog(conversation: Conversation, assistantName: String, b
                             }) { Text("载入交接草稿 · 仅限空白表单") }
                             TextButton(enabled = !busy, onClick = {
                                 if (!confirmDelete) confirmDelete = true else {
-                                    local.edit().remove(key).apply(); hasSaved = false; savedTitle = ""; savedFields = List(fields.size) { "" }; confirmDelete = false; confirmSave = false
+                                    local.edit().remove(key).apply(); hasSaved = false; savedTitle = ""; savedManual = false; savedFields = List(fields.size) { "" }; confirmDelete = false; confirmSave = false
                                     notice = "已移除本机草稿，不改当前编辑。"
                                 }
                             }) { Text(if (confirmDelete) "确认移除本机草稿" else "移除本机草稿") }
@@ -385,8 +406,9 @@ internal fun HandoverDialog(conversation: Conversation, assistantName: String, b
                                 finally { busy = false }
                             }
                         }) { Text("回看上一段会话") }
-                        if (link != null) TextButton(enabled = !busy && !draftDirty && !factsDirty && excerpts.isEmpty(), onClick = {
-                            val raw = link ?: return@TextButton
+                        val linkedKey = locked?.target?.toString() ?: link
+                        if (linkedKey != null) TextButton(enabled = !busy && !draftDirty && !factsDirty && excerpts.isEmpty(), onClick = {
+                            val raw = linkedKey
                             busy = true
                             scope.launch {
                                 try {
@@ -400,11 +422,16 @@ internal fun HandoverDialog(conversation: Conversation, assistantName: String, b
                     } else if (body == null) {
                         Text("$sourceLabel · 引用 ${excerpts.size} · 来源${if (includeFacts) "已附" else "未附"}",
                             style = MaterialTheme.typography.labelMedium)
+                        if (prior == RelayRegistration.Free && defaults.localTitles && !busy && !uncertain && created == null) {
+                            RelayNumberPicker(conversation, segment, ancestor != null) { segment = it }
+                            Text(if (manual && successor.isNotBlank()) "本次保留手改标题，清空可恢复编号"
+                                else "编号替代建议标题，保存草稿不保存选段。")
+                        }
                         OutlinedTextField(value = successor, enabled = !busy, singleLine = true,
                             modifier = Modifier.fillMaxWidth(), label = { Text("后继会话标题") },
-                            placeholder = { Text("留空按原标题续号") }, onValueChange = { value ->
+                            placeholder = { Text(if (defaults.localTitles && prior == RelayRegistration.Free) "留空按所选数字段递增" else "留空按原标题续号") }, onValueChange = { value ->
                                 if (runCatching { checkedRelayTitle(value) }.isSuccess && value.length <= RELAY_TITLE_LIMIT) {
-                                    successor = value; touched = true
+                                    successor = value; touched = true; manual = value.isNotEmpty()
                                 }
                             })
                         HandoverSections(fields, editing, !busy, { editing = it }) { i, value ->
@@ -412,7 +439,9 @@ internal fun HandoverDialog(conversation: Conversation, assistantName: String, b
                             if (i == 3) tasksFrom = null
                         }
                     } else {
-                        Text(successor.ifBlank { "按原会话标题续号" }, style = MaterialTheme.typography.headlineSmall)
+                        val heading = verifiedTitle ?: if (locked != null) "已登记 · 请核对目标标题"
+                            else (naming?.requested ?: successor).ifBlank { "按原会话标题续号" }
+                        Text(heading, style = MaterialTheme.typography.headlineSmall)
                         Text("接力草稿 · 来源：$sourceLabel · 待审阅，未发送", color = colors.primary)
                         if (baseline.todos.isNotEmpty()) Text("原会话清单：" + baseline.todos.executionSummary().explain(),
                             style = MaterialTheme.typography.bodySmall)
@@ -493,17 +522,25 @@ internal fun HandoverDialog(conversation: Conversation, assistantName: String, b
                                     export.launch("Studio-Handover-${System.currentTimeMillis()}.md")
                                 } catch (_: Exception) { busy = false; notice = "无法打开文件选择器。" }
                             }) { Text("导出原文") }
+                            if (locked != null && inspected) TextButton(enabled = !busy, onClick = {
+                                branching = true; armed = false; uncertain = false; created = null
+                                unresolvedTarget = null; verifiedTitle = null; attempted = null; attemptedPlan = null
+                                preview = null; advanced = false; review = false
+                                notice = "另开独立分支，原登记保留，目标可能重名。请重新预览并确认创建。"
+                            }) { Text("另开分支（不是重试）") }
                             val target = created
-                            val pendingId = unresolvedTarget
+                            val pendingId = unresolvedTarget ?: locked?.target
                             if (target != null) TextButton(enabled = !busy, onClick = {
                                 try { onCreated(target) } catch (_: Exception) { notice = "已创建，打开失败，请从列表进入" }
                             }) { Text("打开已创建的草稿") }
-                            else if (uncertain && pendingId != null) TextButton(enabled = !busy, onClick = {
+                            else if ((uncertain || locked != null) && pendingId != null) TextButton(enabled = !busy, onClick = {
                                 busy = true
                                 scope.launch {
                                     try {
                                         val stored = findRelay(pendingId)
+                                        if (pendingId == previousOp?.target) inspected = true
                                         if (stored?.id == pendingId) {
+                                            verifiedTitle = stored.title
                                             created = pendingId
                                             uncertain = false
                                             val original = attempted
@@ -526,7 +563,9 @@ internal fun HandoverDialog(conversation: Conversation, assistantName: String, b
                                             val selected = checkNotNull(extensions?.selection)
                                             attempted = selected
                                             attemptedPlan = plan
-                                            val id = createRelay(baseline, body, plan, successor, selected)
+                                            val requested = checkNotNull(naming).requested
+                                            val id = createRelay(baseline, body, plan, requested, selected)
+                                            if (plan.numbered) verifiedTitle = requested
                                             created = id
                                             onCreated(id)
                                         } catch (e: CancellationException) { throw e }
@@ -542,7 +581,7 @@ internal fun HandoverDialog(conversation: Conversation, assistantName: String, b
                                         finally { busy = false; armed = false }
                                     }
                                 }
-                            }) { Text(if (armed) "确认创建 · 不发送" else "创建未发送草稿") }
+                            }) { Text(if (armed) (if (branching) "确认另开分支 · 不发送" else "确认创建 · 不发送") else "创建未发送草稿") }
                         }
                     }
                 }

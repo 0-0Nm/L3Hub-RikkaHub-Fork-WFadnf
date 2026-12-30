@@ -38,6 +38,8 @@ internal class Candidate(
     val requested: Boolean = false, val ticket: String? = null, val users: List<Uuid>? = null, val planAdvice: String? = null,
     val originalPlan: List<TodoItem>? = null,
 ) {
+    // Per proposal only; never infer a segment from a model response.
+    val numberChoice = MutableStateFlow<Pair<String?, me.rerere.rikkahub.data.model.RelaySegment>?>(null)
     // Keep the latch with the candidate, not with a transient bottom bar.
     private val status = MutableStateFlow(RelayPhase.Ready)
     val phase = status.asStateFlow()
@@ -113,4 +115,5 @@ internal fun relayPrefs(context: android.content.Context) =
 
 internal fun android.content.SharedPreferences.relayPolicy() = RelayPolicy(
     quick = getBoolean("quickPlan", true), automatic = getBoolean("automaticPlan", false),
+    localTitles = getBoolean("localTitles", false),
 )

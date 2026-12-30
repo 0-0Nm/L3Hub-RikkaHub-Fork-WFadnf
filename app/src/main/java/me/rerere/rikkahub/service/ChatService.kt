@@ -152,6 +152,9 @@ import me.rerere.rikkahub.data.model.getChatModelOf
 import me.rerere.rikkahub.data.model.getStoredAssistantOf
 import me.rerere.rikkahub.data.model.insertContextCheckpoint
 import me.rerere.rikkahub.data.model.isAwaitingToolApproval
+import me.rerere.rikkahub.data.model.RelayOperation
+import me.rerere.rikkahub.data.model.RelayRegistration
+import me.rerere.rikkahub.data.model.relayRegistration
 import me.rerere.rikkahub.data.model.RelaySelection
 import me.rerere.rikkahub.data.model.RelayRetry
 import me.rerere.rikkahub.data.model.RelayNotice
@@ -3686,12 +3689,29 @@ class ChatService(
                 }
                 withContext(Dispatchers.IO) {
                     safe406()
-                    val (request, id) = relayIdentity406(source, body, copyPlan, title)
-                    require(id != source.id && source.parentConversationId == null)
                     val ledger = relayLedger406()
                     val owner = source.id.toString()
+                    val entries = ledger.all
+                    val prior = relayRegistration(entries, owner, plan.numbered)
+                    if (!plan.accepts(prior)) {
+                        if (prior is RelayRegistration.Locked) throw RelayUnresolved(prior.target)
+                        throw RelayBlocked("登记已变化或不完整，请重新核对")
+                    }
+                    val naming = plan.resolvedTitle(source)
+                    requireRelay(naming != null && naming.requested == title && plan.currentSeed(entries, source),
+                        "标题或编号来源已变化，请重新预览")
+                    val (request, legacyId) = relayIdentity406(source, body, copyPlan, title)
+                    val isolated = plan.numbered || plan.branch != null
+                    val id = if (isolated) Uuid.random() else legacyId
+                    require(id != source.id && source.parentConversationId == null)
                     val key = id.toString()
-                    val slot = "request:$request"
+                    val operation = if (!isolated) null else RelayOperation(Uuid.random().toString(), owner,
+                        source.assistantId.toString(), request, key, title, checkNotNull(naming).childSeed)
+                    if (operation != null) {
+                        requireRelay(!entries.containsKey("operation:${operation.operation}") &&
+                            !entries.containsKey("origin:$key") && !entries.containsKey(operation.slot), "登记冲突，请核对")
+                    }
+                    val slot = operation?.slot ?: "request:$request"
                     val state = ledger.getString(slot, null)
                     val pending = "pending:$key"
                     val done = "done:$key"
@@ -3711,6 +3731,12 @@ class ChatService(
                     }
                     fun record406(phase: String) {
                         val editor = ledger.edit().putString(slot, phase).putString("owner:$key", owner)
+                        if (operation != null && phase == pending) {
+                            check(plan.accepts(relayRegistration(ledger.all, owner, plan.numbered)))
+                            editor.putString("current:$owner", operation.operation)
+                                .putString("operation:${operation.operation}", operation.encode())
+                                .putString("origin:$key", operation.operation)
+                        }
                         // Force a real prefs write even after commit(false) changed the memory cache.
                         editor.putString("write:$key", Uuid.random().toString())
                         if (phase == pending) editor.putString("route:$key", selection.modelRoute)
@@ -3792,7 +3818,7 @@ class ChatService(
                         // Already committed and linked. A failed optional read must not trigger another create.
                         val stored = try { conversationRepo.getConversationSummary(id) } catch (_: Exception) { null }
                         announce(stored, false)
-                        if (stored == null || resolved.mismatch(source.todos, copyPlan, stored).isNotEmpty()) throw RelayUnresolved(id)
+                        if (stored == null || (plan.numbered && stored.title != title) || resolved.mismatch(source.todos, copyPlan, stored).isNotEmpty()) throw RelayUnresolved(id)
                         id
                     }
                 }

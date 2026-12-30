@@ -84,14 +84,21 @@ internal fun RelayStrip(source: Conversation, tokens: Int?, capacity: Int?, assi
     val stale = changedPlan || phase == RelayPhase.Stale || (proposal.requested && proposal.users != source.relayUsers())
     val eligible = mode == 2 && proposal.requested && proposal.fields.last().isBlank() &&
         proposal.ticket != null && proposal.ticket == ticket && !proposal.users.isNullOrEmpty()
-    val auto = eligible && !stale && phase == RelayPhase.Ready
+    val (prior, ancestor) = rememberRelayRegistration(source, settings.policy.localTitles)
+    val picked = proposal.numberChoice.collectAsState().value
+    val segment = picked?.takeIf { it.first == ticket }?.second
+    val input = RelayTitleInput(proposal.title, false, segment, ancestor)
     val countdown = eligible && !stale
-    val plan = remember(source.todos, countdown, settings) {
+    val plan = remember(source.todos, countdown, settings, input) {
         RelayPlan(source.todos, if (countdown) RelayEntry.Countdown else RelayEntry.Quick,
-            settings.policy, ticket = ticket)
+            settings.policy, ticket = ticket, input = input)
     }
+    val naming = if (prior == RelayRegistration.Free) plan.resolvedTitle(source) else null
+    val auto = eligible && !stale && phase == RelayPhase.Ready && naming != null
     val extensions = relayPreview(source, plan.entry)
     val blocked = reason ?: when {
+        prior != RelayRegistration.Free -> "已有登记或状态待核对，保留原记录 · 请预览"
+        naming == null -> "保留原标题建议 · 请选有效数字段，或关闭本地编号"
         extensions.selection == null -> extensions.label
         lifecycle != resumed || !window.isWindowFocused -> "等待会话回到前台"
         !relayReady(source, source, false, false) -> "会话尚未就绪"
@@ -101,7 +108,8 @@ internal fun RelayStrip(source: Conversation, tokens: Int?, capacity: Int?, assi
     var seconds by remember(proposal, source, active, plan) { mutableIntStateOf(5) }
     val latestBlocker by rememberUpdatedState(blocker)
     val latestSource by rememberUpdatedState(source)
-    fun safe(automatic: Boolean): Boolean = latestSource == source && latestBlocker() == null &&
+    fun safe(automatic: Boolean): Boolean = naming != null && (!plan.numbered || proposal.numberChoice.value == picked) &&
+        latestSource == source && latestBlocker() == null &&
         window.isWindowFocused && owner.lifecycle.currentState == resumed &&
         relayReady(source, source, false, false) && HandoverCandidates.state.value[source.id] === proposal &&
         prefs.getInt("mode", 0) == mode && !stale && automatic == countdown &&
@@ -112,7 +120,7 @@ internal fun RelayStrip(source: Conversation, tokens: Int?, capacity: Int?, assi
         scope.launch {
             if (!safe(automatic) || !proposal.claim(automatic)) return@launch
             try {
-                val id = create(source, "含 AI 候选，需独立核对。\n" + handoverText(proposal.fields), plan, proposal.title, checkNotNull(extensions.selection))
+                val id = create(source, "含 AI 候选，需独立核对。\n" + handoverText(proposal.fields), plan, checkNotNull(naming).requested, checkNotNull(extensions.selection))
                 val navigate = safe(automatic)
                 HandoverCandidates.drop(source.id, proposal)
                 if (navigate) {
@@ -142,7 +150,9 @@ internal fun RelayStrip(source: Conversation, tokens: Int?, capacity: Int?, assi
     RelayCard {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
-                Text("AI 接力候选 · " + proposal.title.ifBlank { "原会话标题续号" }, maxLines = 1,
+                val displayTitle = if (prior is RelayRegistration.Locked) "已登记，待核对目标"
+                    else (naming?.requested ?: proposal.title).ifBlank { "原会话标题续号" }
+                Text("AI 接力候选 · " + displayTitle, maxLines = 1,
                     overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleSmall)
                 if (extensions.selection != null) Text(extensions.label, style = MaterialTheme.typography.bodySmall)
                 if (!stale && !uncertain) Text((if (countdown) "自动 · " else "一键 · ") + plan.label,
@@ -163,6 +173,12 @@ internal fun RelayStrip(source: Conversation, tokens: Int?, capacity: Int?, assi
             }
             if (auto) TextButton(onClick = { proposal.pause() }) { Text("暂停") }
         }
+        if (prior == RelayRegistration.Free && plan.numbered && !busy && !uncertain && !stale && !auto) {
+            RelayNumberPicker(source, segment, ancestor != null) {
+                proposal.pause()
+                proposal.numberChoice.value = ticket to it
+            }
+        }
         if (active) LinearProgressIndicator(progress = { seconds / 5f }, modifier = Modifier.fillMaxWidth())
         if (!auto && !busy) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             TextButton(onClick = {
@@ -182,10 +198,56 @@ internal fun RelayStrip(source: Conversation, tokens: Int?, capacity: Int?, assi
     }
 }
 
-private data class StripSettings(val mode: Int, val ticket: String?, val threshold: Int, val policy: RelayPolicy)
+@Composable
+internal fun rememberRelayRegistration(source: Conversation, numbered: Boolean): Pair<RelayRegistration, RelayOperation?> {
+    val id = source.id
+    val context = LocalContext.current.applicationContext
+    val ledger = remember(context) { context.getSharedPreferences("handover-destination-v1", 0) }
+    fun read() = runCatching {
+        val entries = ledger.all
+        relayRegistration(entries, id.toString(), numbered) to if (numbered) relayAncestor(entries, source) else null
+    }.getOrDefault(RelayRegistration.Review to null)
+    var prior by remember(ledger, id, source.title, source.assistantId, numbered) { mutableStateOf(read()) }
+    DisposableEffect(ledger, id, source.title, source.assistantId, numbered) {
+        val listener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, _ -> prior = read() }
+        ledger.registerOnSharedPreferenceChangeListener(listener)
+        prior = read()
+        onDispose { ledger.unregisterOnSharedPreferenceChangeListener(listener) }
+    }
+    return prior
+}
 
 @Composable
-private fun observeRelaySettings(prefs: android.content.SharedPreferences): State<StripSettings> {
+internal fun RelayNumberPicker(source: Conversation, selected: RelaySegment?, inherited: Boolean, choose: (RelaySegment) -> Unit) {
+    val runs = remember(source.id, source.title) { RelaySegment.choices(source) }
+    var show by remember(source.id, source.title) { mutableStateOf(false) }
+    if (inherited && selected == null) Text("沿用起始主题和数字段；重新选择可改用当前标题。")
+    if (runs.isEmpty()) {
+        if (inherited) return
+        Text("没有可用数字段，保留原输入。请在接力设置关闭本地编号。")
+        return
+    }
+    TextButton(onClick = { show = true }) {
+        Text(selected?.takeIf { it.matches(source) }?.let { "更换数字段 · 第 ${it.range.first + 1} 位起" }
+            ?: "为本次新接力选数字段")
+    }
+    if (show) AlertDialog(onDismissRequest = { show = false }, title = { Text("只递增括号中的数字") },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                runs.forEachIndexed { index, run ->
+                    val r = run.range
+                    TextButton(onClick = { show = false; choose(run) }) {
+                        Text("${index + 1}. " + source.title.replaceRange(r, "【${source.title.substring(r)}】"))
+                    }
+                }
+            }
+        }, confirmButton = { TextButton(onClick = { show = false }) { Text("取消") } })
+}
+
+internal data class StripSettings(val mode: Int, val ticket: String?, val threshold: Int, val policy: RelayPolicy)
+
+@Composable
+internal fun observeRelaySettings(prefs: android.content.SharedPreferences): State<StripSettings> {
     fun read() = StripSettings(prefs.getInt("mode", 0), prefs.getString("ticket", null), prefs.getInt("threshold", 0), prefs.relayPolicy())
     val settings = remember(prefs) { mutableStateOf(read()) }
     DisposableEffect(prefs) {
@@ -230,6 +292,13 @@ internal fun RelayOptions(close: () -> Unit) {
                         }
                     }
                     Text("保留有效 MCP、世界书和技能勾选（含全关）和派发限制。只创建未发送的草稿，不复制凭据、工作区或单次审批。请先核实外部任务已结束。", style = MaterialTheme.typography.bodySmall)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("新接力 · 本地编号", Modifier.weight(1f))
+                        Switch(checked = settings.policy.localTitles, onCheckedChange = {
+                            prefs.edit().putBoolean("localTitles", it).putString("ticket", Uuid.random().toString()).apply()
+                        })
+                    }
+                    Text("默认关闭。选择数字段后沿链递增，手改只影响本次。本机登记标题与编号主题，删除会话后登记可能保留。同源再建请在预览核对后另开分支，可重名。切换会使旧预约失效。", style = MaterialTheme.typography.bodySmall)
                     Text("独立清单", color = MaterialTheme.colorScheme.primary)
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text("一键接力携带清单", Modifier.weight(1f))

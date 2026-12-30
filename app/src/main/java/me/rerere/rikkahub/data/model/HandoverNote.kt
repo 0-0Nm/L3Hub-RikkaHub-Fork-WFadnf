@@ -64,13 +64,18 @@ internal fun Conversation.relayFolderId(
     }
 }
 
-internal data class RelayPolicy(val quick: Boolean = true, val automatic: Boolean = false)
+internal data class RelayPolicy(
+    val quick: Boolean = true, val automatic: Boolean = false, val localTitles: Boolean = false,
+)
 
 // A preview is a local choice, not a change to either persistent default.
+internal data class RelayTitleInput(val raw: String, val manual: Boolean, val segment: RelaySegment?,
+    val ancestor: RelayOperation? = null, val branch: RelayRegistration.Locked? = null)
 internal enum class RelayEntry { Preview, Quick, Countdown }
 internal class RelayPlan(
     rows: List<TodoItem>, val entry: RelayEntry, private val policy: RelayPolicy,
     choice: Boolean? = null, private val ticket: String? = null,
+    private val input: RelayTitleInput? = null,
 ) {
     private val snapshot = rows.toList()
     val carry = snapshot.isNotEmpty() && when (entry) {
@@ -83,8 +88,29 @@ internal class RelayPlan(
         carry -> "独立复制 ${snapshot.size} 项 · 后续请求可能发给模型"
         else -> "不带清单 · 携带 0 / ${snapshot.size} 项"
     }
+    // Same resolver for preview, quick and countdown. A null result requires review.
+    fun naming(source: Conversation, suggested: String, manual: String? = null,
+        segment: RelaySegment? = null, inherited: RelaySequence? = null): RelayNaming? =
+        RelayNaming.resolve(carry, policy.localTitles, source, suggested, manual, segment, inherited)
+
+    val numbered get() = policy.localTitles
+    val branch get() = input?.branch
+    fun accepts(prior: RelayRegistration) = when (prior) {
+        RelayRegistration.Free -> branch == null
+        RelayRegistration.Review -> false
+        is RelayRegistration.Locked -> entry == RelayEntry.Preview && prior == branch
+    }
+    fun currentSeed(entries: Map<String, *>, source: Conversation) = !numbered || input?.segment != null ||
+        input?.ancestor == relayAncestor(entries, source)
+
+    fun resolvedTitle(source: Conversation): RelayNaming? = input?.let { value ->
+        val inherited = value.ancestor?.takeIf { value.segment == null }?.let { RelaySequence.restore(source, it) }
+        naming(source, value.raw, value.raw.takeIf { value.manual }, value.segment, inherited)
+    }
+
     fun valid(rows: List<TodoItem>, current: RelayPolicy, mode: Int, currentTicket: String?): Boolean =
-        rows == snapshot && when (entry) {
+        rows == snapshot && current.localTitles == policy.localTitles &&
+            (!numbered || ticket == currentTicket) && when (entry) {
             RelayEntry.Preview -> true
             RelayEntry.Quick -> mode in 1..2 && current.quick == policy.quick
             RelayEntry.Countdown -> mode == 2 && ticket != null && ticket == currentTicket &&
@@ -119,7 +145,11 @@ internal fun mergeEmpty(current: List<String>, draft: List<String>): List<String
 }
 
 @kotlinx.serialization.Serializable
-internal data class SavedHandover(val values: List<String>, val ai: Boolean, val captured: String, val title: String = "") {
+internal data class SavedHandover(
+    val values: List<String>, val ai: Boolean, val captured: String, val title: String = "",
+    val manualTitle: Boolean? = null,
+) {
+    fun isManual() = manualTitle ?: title.isNotEmpty()
     fun checked(): SavedHandover {
         require(values.size == handoverFields.size && values.any { it.isNotBlank() })
         require(values.sumOf { it.encodeToByteArray().size.toLong() } <= 96L * 1024)
