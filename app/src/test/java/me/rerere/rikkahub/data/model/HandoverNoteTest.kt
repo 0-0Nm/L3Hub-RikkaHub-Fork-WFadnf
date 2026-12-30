@@ -4,6 +4,44 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class HandoverNoteTest {
+    @Test fun relayPlanDefaultsOverridesAndOldReservations() {
+        val rows = listOf(TodoItem("task"))
+        val old = RelayPolicy()
+        val changed = RelayPolicy(quick = false, automatic = true)
+        assertTrue(RelayPlan(rows, RelayEntry.Quick, old).carry)
+        assertFalse(RelayPlan(rows, RelayEntry.Quick, changed).carry)
+        val auto = RelayPlan(rows, RelayEntry.Countdown, old, ticket = "old")
+        assertFalse(auto.carry)
+        assertTrue(auto.valid(rows, old, 2, "old"))
+        assertFalse(auto.valid(rows, changed, 2, "old"))
+        assertFalse(auto.valid(rows, old, 2, "new"))
+        assertFalse(auto.valid(rows, old, 1, "old"))
+        assertTrue(RelayPlan(rows, RelayEntry.Countdown, changed, ticket = "new").carry)
+        assertFalse(RelayPlan(rows, RelayEntry.Preview, old, false).carry)
+        assertTrue(RelayPlan(rows, RelayEntry.Preview, changed, true).carry)
+        for (entry in RelayEntry.values()) {
+            val empty = RelayPlan(emptyList(), entry, RelayPolicy(true, true), true, "t")
+            assertFalse(empty.carry)
+            assertFalse(empty.valid(rows, RelayPolicy(true, true), 2, "t"))
+        }
+    }
+
+    @Test fun nestedCopyKeepsCancelledAndRefusesChangedSnapshot() {
+        val rows = mutableListOf(TodoItem("root", id = "r"),
+            TodoItem("branch", TodoStatus.IN_PROGRESS, "b", "r"),
+            TodoItem("skip", TodoStatus.CANCELLED, "s", "b"),
+            TodoItem("done", TodoStatus.COMPLETED, "d", "b"))
+        val source = Conversation(assistantId = kotlin.uuid.Uuid.random(), messageNodes = emptyList(), todos = rows)
+        val plan = RelayPlan(rows, RelayEntry.Quick, RelayPolicy())
+        val target = source.relayTarget(plan.carry)
+        assertEquals(rows, target.todos)
+        assertNotSame(rows[2], target.todos[2])
+        rows[2] = rows[2].copy(content = "new")
+        assertFalse(plan.valid(rows, RelayPolicy(), 1, null))
+        assertEquals("skip", target.todos[2].content)
+        assertTrue(runCatching { source.copy(todos = rows.drop(1)).relayTarget(true) }.isFailure)
+    }
+
     @Test fun draftLabelNeedsBothRelayLinkAndUnsentHandover() {
         val body = handoverText(handoverFields)
         assertNull(relayReviewLabel(null, true, body))

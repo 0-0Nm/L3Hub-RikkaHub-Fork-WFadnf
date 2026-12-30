@@ -14,6 +14,7 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.basicMarquee
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -464,6 +465,8 @@ internal fun ConversationItem(
     conversation: Conversation,
     selected: Boolean,
     loading: Boolean,
+    editing: Boolean = false,
+    allowTitleMotion: Boolean = false,
     selectionMode: Boolean = false,
     checked: Boolean = false,
     onToggleSelection: () -> Unit = {},
@@ -546,13 +549,20 @@ internal fun ConversationItem(
                     }
                 }
             }
-            ConversationTitleBadges(conversation.id)
-            Text(
-                modifier = Modifier.weight(1f),
-                text = conversation.title.ifBlank { stringResource(id = R.string.chat_page_new_message) },
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
+            val moving = allowTitleMotion && selected && !selectionMode && !showDropdownMenu &&
+                renameTarget == null && android.animation.ValueAnimator.areAnimatorsEnabled()
+            if (!editing) ConversationTitleBadges(conversation.id)
+            Column(Modifier.weight(1f)) {
+                if (editing) ConversationTitleBadges(conversation.id, editing = true)
+                Text(
+                    modifier = if (moving) Modifier.basicMarquee(
+                        iterations = 1, initialDelayMillis = 1800, velocity = 22.dp,
+                    ) else Modifier,
+                    text = conversation.title.ifBlank { stringResource(id = R.string.chat_page_new_message) },
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
 
             // 置顶图标
             AnimatedVisibility(conversation.isPinned) {

@@ -70,6 +70,8 @@ import kotlin.uuid.Uuid
 @Composable
 fun ColumnScope.ConversationSectionList(
     currentConversationId: Uuid,
+    editingCurrent: Boolean = false,
+    sidebarVisible: Boolean = false,
     items: List<ConversationListItem>,
     conversationJobs: Collection<Uuid> = emptyList(),
     listState: LazyListState,
@@ -375,6 +377,9 @@ fun ColumnScope.ConversationSectionList(
                                 ConversationItem(
                                     conversation = item.conversation,
                                     selected = item.conversation.id == currentConversationId,
+                                    editing = editingCurrent && item.conversation.id == currentConversationId,
+                                    allowTitleMotion = sidebarVisible && item.conversation.id == currentConversationId &&
+                                        !selectionMode && !listState.isScrollInProgress,
                                     loading = item.conversation.id in conversationJobs,
                                     selectionMode = selectionMode,
                                     checked = item.conversation.id in selectedIds,

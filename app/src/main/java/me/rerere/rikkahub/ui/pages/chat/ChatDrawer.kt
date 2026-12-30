@@ -431,6 +431,8 @@ fun ChatDrawerContent(
             }
             ConversationSectionList(
                 currentConversationId = currentConversationId,
+                editingCurrent = vm.inputState.isEditing(),
+                sidebarVisible = avatarHero,
                 items = verticalItems,
                 conversationJobs = conversationJobs.keys,
                 listState = if (ready) verticalListState else loadingListState,

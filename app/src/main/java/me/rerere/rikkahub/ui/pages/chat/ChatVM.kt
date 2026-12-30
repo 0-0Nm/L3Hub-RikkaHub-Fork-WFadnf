@@ -243,11 +243,11 @@ class ChatVM(
 
     internal suspend fun findRelay(id: Uuid) = chatService.findRelay(_conversationId, id)
 
-    internal suspend fun createRelay(source: Conversation, body: String, copyPlan: Boolean, title: String,
+    internal suspend fun createRelay(source: Conversation, body: String, plan: me.rerere.rikkahub.data.model.RelayPlan, title: String,
         expected: me.rerere.rikkahub.data.model.RelaySelection): Uuid {
         require(source.id == _conversationId)
         saveComposer()
-        return chatService.createRelay(source, body, copyPlan, title, expected)
+        return chatService.createRelay(source, body, plan, title, expected)
     }
 
     internal suspend fun receivePlan(items: List<TodoItem>) = chatService.receivePlan(_conversationId, items)

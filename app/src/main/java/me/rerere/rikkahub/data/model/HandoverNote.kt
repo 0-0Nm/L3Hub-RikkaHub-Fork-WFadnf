@@ -64,6 +64,34 @@ internal fun Conversation.relayFolderId(
     }
 }
 
+internal data class RelayPolicy(val quick: Boolean = true, val automatic: Boolean = false)
+
+// A preview is a local choice, not a change to either persistent default.
+internal enum class RelayEntry { Preview, Quick, Countdown }
+internal class RelayPlan(
+    rows: List<TodoItem>, val entry: RelayEntry, private val policy: RelayPolicy,
+    choice: Boolean? = null, private val ticket: String? = null,
+) {
+    private val snapshot = rows.toList()
+    val carry = snapshot.isNotEmpty() && when (entry) {
+        RelayEntry.Preview -> choice ?: false
+        RelayEntry.Quick -> policy.quick
+        RelayEntry.Countdown -> policy.automatic
+    }
+    val label = when {
+        snapshot.isEmpty() -> "清单为空 · 携带 0 项"
+        carry -> "独立复制 ${snapshot.size} 项 · 后续请求可能发给模型"
+        else -> "不带清单 · 携带 0 / ${snapshot.size} 项"
+    }
+    fun valid(rows: List<TodoItem>, current: RelayPolicy, mode: Int, currentTicket: String?): Boolean =
+        rows == snapshot && when (entry) {
+            RelayEntry.Preview -> true
+            RelayEntry.Quick -> mode in 1..2 && current.quick == policy.quick
+            RelayEntry.Countdown -> mode == 2 && ticket != null && ticket == currentTicket &&
+                current.automatic == policy.automatic
+        }
+}
+
 internal fun Conversation.relayTarget(copyPlan: Boolean, title: String = ""): Conversation {
     require(parentConversationId == null)
     return Conversation(assistantId = assistantId, title = relayTitle(this.title, title, emptySet()),

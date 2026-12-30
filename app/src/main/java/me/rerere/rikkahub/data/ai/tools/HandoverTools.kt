@@ -8,6 +8,8 @@ import kotlinx.coroutines.*
 import me.rerere.ai.core.InputSchema
 import me.rerere.ai.core.MessageRole
 import me.rerere.rikkahub.data.model.Conversation
+import me.rerere.rikkahub.data.model.TodoItem
+import me.rerere.rikkahub.data.model.RelayPolicy
 import me.rerere.ai.core.Tool
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.data.repository.ConversationRepository
@@ -34,6 +36,7 @@ internal enum class RelayPhase { Ready, Paused, Stale, Creating, Uncertain }
 internal class Candidate(
     val fields: List<String>, val created: Long = System.nanoTime(), val title: String = "",
     val requested: Boolean = false, val ticket: String? = null, val users: List<Uuid>? = null, val planAdvice: String? = null,
+    val originalPlan: List<TodoItem>? = null,
 ) {
     // Keep the latch with the candidate, not with a transient bottom bar.
     private val status = MutableStateFlow(RelayPhase.Ready)
@@ -61,10 +64,10 @@ internal object HandoverCandidates {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val map = MutableStateFlow<Map<Uuid, Candidate>>(emptyMap())
     val state = map.asStateFlow()
-    @Synchronized fun put(id: Uuid, fields: List<String>, title: String = "", requested: Boolean = false, ticket: String? = null, users: List<Uuid>? = null, planAdvice: String? = null) {
+    @Synchronized fun put(id: Uuid, fields: List<String>, title: String = "", requested: Boolean = false, ticket: String? = null, users: List<Uuid>? = null, planAdvice: String? = null, originalPlan: List<TodoItem>? = null) {
         require(id !in map.value) { "Review or discard the existing candidate first" }
         require(map.value.size < 16)
-        val value = Candidate(fields.toList(), title = title, requested = requested, ticket = ticket, users = users?.toList(), planAdvice = planAdvice)
+        val value = Candidate(fields.toList(), title = title, requested = requested, ticket = ticket, users = users?.toList(), planAdvice = planAdvice, originalPlan = originalPlan?.toList())
         map.value = map.value + (id to value)
         scope.launch { delay(1800000L); drop(id, value) }
     }
@@ -93,7 +96,7 @@ internal fun handoverDraftTool(id: Uuid, repo: ConversationRepository,
         val source = requireNotNull(if (request != null) repo.getConversationById(id) else repo.getConversationSummary(id))
         require(source.parentConversationId == null)
         if (request != null) check(relayPrefs(request).getInt("mode", 0) >= 1)
-        HandoverCandidates.put(id, fields, title = draftTitle(it.jsonObject), requested = request != null,
+        HandoverCandidates.put(id, fields, originalPlan = source.todos, title = draftTitle(it.jsonObject), requested = request != null,
             planAdvice = it.jsonObject["planAdvice"]?.jsonPrimitive?.takeIf { p -> p.isString }?.content
                 ?.trim()?.takeIf { text -> text.length in 1..64 && text.none { ch -> ch.isISOControl() } },
             users = if (request != null) source.relayUsers() else null,
@@ -107,3 +110,7 @@ internal fun handoverDraftTool(id: Uuid, repo: ConversationRepository,
 
 internal fun relayPrefs(context: android.content.Context) =
     context.applicationContext.getSharedPreferences("studio.relay.v1", android.content.Context.MODE_PRIVATE)
+
+internal fun android.content.SharedPreferences.relayPolicy() = RelayPolicy(
+    quick = getBoolean("quickPlan", true), automatic = getBoolean("automaticPlan", false),
+)

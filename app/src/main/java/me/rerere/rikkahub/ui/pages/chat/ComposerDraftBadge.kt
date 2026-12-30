@@ -13,7 +13,7 @@ import org.koin.compose.koinInject
 import kotlin.uuid.Uuid
 
 @Composable
-internal fun ConversationTitleBadges(id: Uuid) {
+internal fun ConversationTitleBadges(id: Uuid, editing: Boolean = false) {
     val repository = koinInject<ConversationRepository>()
     key(repository, id) {
         val answers = remember(repository, id) { repository.observePendingAnswerKeys(id) }
@@ -28,8 +28,18 @@ internal fun ConversationTitleBadges(id: Uuid) {
             hasReply = pending.any { prefs.contains(it) }
             onDispose { prefs.unregisterOnSharedPreferenceChangeListener(listener) }
         }
-        ComposerDraftBadge(id, hasReply)
-        if (pending.isNotEmpty()) Text("[待回答] ", color = MaterialTheme.colorScheme.primary, maxLines = 1)
+        if (editing) {
+            val suffix = when {
+                hasReply -> " · 待回答有草稿"
+                pending.isNotEmpty() -> " · 待回答"
+                else -> ""
+            }
+            Text("编辑中$suffix", color = MaterialTheme.colorScheme.tertiary,
+                style = MaterialTheme.typography.labelSmall)
+        } else {
+            ComposerDraftBadge(id, hasReply)
+            if (pending.isNotEmpty()) Text("[待回答] ", color = MaterialTheme.colorScheme.primary, maxLines = 1)
+        }
     }
 }
 

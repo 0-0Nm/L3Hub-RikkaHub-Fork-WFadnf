@@ -1043,7 +1043,7 @@ private fun ChatPageContent(
         if (t.chat == conversation.id) t.matches(conversation) else t.parent == conversation.id
     }
     // A persisted Pending message is not an in-process ticket (e.g. after restart).
-    val missingReview = conversation.messageNodes.lastOrNull()?.currentMessage?.getTools().orEmpty().any { call ->
+    val missingReview = conversation.messageNodes.lastOrNull()?.currentMessage?.getTools().orEmpty().count { call ->
         call.isPending && call.toolName != "ask_user" && reviews.none { (ticket, _) ->
             ticket.chat == conversation.id && ticket.sameCall(call)
         }
@@ -1756,13 +1756,23 @@ private fun ChatPageContent(
                     // Outside the composer: reachable in preview, selection and compact layouts.
                     if (reviews.isNotEmpty()) {
                         val own = reviews.count { it.first.chat == conversation.id }
-                        TextButton(onClick = { reviewId = reviews.first().first.id }) {
-                            Text("工具待批 · 本会话 $own / 直属子任务 ${reviews.size - own} · 逐项查看")
+                        val colors = MaterialTheme.colorScheme
+                        Surface(
+                            onClick = { reviewId = reviews.first().first.id },
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp).fillMaxWidth().heightIn(min = 48.dp),
+                            shape = RoundedCornerShape(14.dp), border = BorderStroke(1.dp, colors.outlineVariant),
+                            color = colors.secondaryContainer, contentColor = colors.onSecondaryContainer,
+                        ) {
+                            Column(Modifier.padding(horizontal = 14.dp, vertical = 8.dp)) {
+                                Text("工具待批 · 逐项查看", style = MaterialTheme.typography.titleSmall)
+                                Text("本会话 $own 项　直属子任务 ${reviews.size - own} 项", style = MaterialTheme.typography.bodyMedium)
+                            }
                         }
                     }
-                    if (missingReview) {
-                        Text("工具暂无有效申请，不能同意。可在原工具消息中拒绝。",
-                            style = MaterialTheme.typography.labelSmall)
+                    if (missingReview > 0) {
+                        Text("本会话另有 $missingReview 项无有效申请，不能批准。可在原消息中拒绝。",
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp),
+                            color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
                     }
                 }
             },

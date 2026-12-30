@@ -23,6 +23,7 @@ import me.rerere.rikkahub.data.ai.tools.RelayPhase
 import me.rerere.rikkahub.data.ai.tools.relayUsers
 import me.rerere.rikkahub.data.ai.tools.HandoverCandidates
 import me.rerere.rikkahub.data.model.*
+import me.rerere.rikkahub.data.ai.tools.relayPolicy
 
 internal data class RelayPreview(val label: String, val selection: RelaySelection? = null)
 
@@ -54,7 +55,7 @@ private fun RelayCard(content: @Composable ColumnScope.() -> Unit) {
 @Composable
 internal fun RelayStrip(source: Conversation, tokens: Int?, capacity: Int?, assistantName: String,
     proposal: Candidate?, blocker: () -> String?, prepare: (List<String>) -> Unit, edit: (Candidate) -> Unit,
-    create: suspend (Conversation, String, Boolean, String, RelaySelection) -> Uuid, open: (Uuid) -> Unit) {
+    create: suspend (Conversation, String, RelayPlan, String, RelaySelection) -> Uuid, open: (Uuid) -> Unit) {
     if (source.parentConversationId != null) return
     val prefs = relayPrefs(LocalContext.current)
     val settings by observeRelaySettings(prefs)
@@ -86,25 +87,32 @@ internal fun RelayStrip(source: Conversation, tokens: Int?, capacity: Int?, assi
         !relayReady(source, source, false, false) -> "会话尚未就绪"
         else -> null
     }
-    val stale = phase == RelayPhase.Stale || (proposal.requested && proposal.users != source.relayUsers())
+    val changedPlan = proposal.originalPlan != null && proposal.originalPlan != source.todos
+    val stale = changedPlan || phase == RelayPhase.Stale || (proposal.requested && proposal.users != source.relayUsers())
     val eligible = mode == 2 && proposal.requested && proposal.fields.last().isBlank() &&
         proposal.ticket != null && proposal.ticket == ticket && !proposal.users.isNullOrEmpty()
     val auto = eligible && !stale && phase == RelayPhase.Ready
     val active = auto && blocked == null
-    var seconds by remember(proposal, source, active) { mutableIntStateOf(5) }
+    val countdown = eligible && !stale
+    val plan = remember(source.todos, countdown, settings) {
+        RelayPlan(source.todos, if (countdown) RelayEntry.Countdown else RelayEntry.Quick,
+            settings.policy, ticket = ticket)
+    }
+    var seconds by remember(proposal, source, active, plan) { mutableIntStateOf(5) }
     val latestBlocker by rememberUpdatedState(blocker)
     val latestSource by rememberUpdatedState(source)
     fun safe(automatic: Boolean): Boolean = latestSource == source && latestBlocker() == null &&
         window.isWindowFocused && owner.lifecycle.currentState == resumed &&
         relayReady(source, source, false, false) && HandoverCandidates.state.value[source.id] === proposal &&
-        prefs.getInt("mode", 0) == mode && !stale &&
+        prefs.getInt("mode", 0) == mode && !stale && automatic == countdown &&
+        plan.valid(source.todos, prefs.relayPolicy(), mode, prefs.getString("ticket", null)) &&
         (!automatic || (eligible && proposal.ticket == prefs.getString("ticket", null)))
 
     fun start(automatic: Boolean) {
         scope.launch {
             if (!safe(automatic) || !proposal.claim(automatic)) return@launch
             try {
-                val id = create(source, "含 AI 候选，需独立核对。\n" + handoverText(proposal.fields), false, proposal.title, checkNotNull(extensions.selection))
+                val id = create(source, "含 AI 候选，需独立核对。\n" + handoverText(proposal.fields), plan, proposal.title, checkNotNull(extensions.selection))
                 val navigate = safe(automatic)
                 if (navigate) {
                     try { open(id) } catch (e: CancellationException) { throw e }
@@ -117,7 +125,7 @@ internal fun RelayStrip(source: Conversation, tokens: Int?, capacity: Int?, assi
             catch (_: Exception) { proposal.uncertain() }
         }
     }
-    LaunchedEffect(proposal, source, active, owner, window, extensions) {
+    LaunchedEffect(proposal, source, active, owner, window, extensions, plan) {
         if (!active) return@LaunchedEffect
         val end = SystemClock.elapsedRealtime() + 5000L
         while (true) {
@@ -137,17 +145,20 @@ internal fun RelayStrip(source: Conversation, tokens: Int?, capacity: Int?, assi
                 Text("AI 接力候选 · " + proposal.title.ifBlank { "原会话标题续号" }, maxLines = 1,
                     overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleSmall)
                 if (extensions.selection != null) Text(extensions.label, style = MaterialTheme.typography.bodySmall)
+                if (!stale && !uncertain) Text((if (countdown) "自动 · " else "一键 · ") + plan.label,
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
                 Text(when {
                     uncertain -> "结果待核对，请打开预览检查本次目标"
                     busy -> "正在创建未发送草稿…"
+                    changedPlan -> "清单已变化 · 请预览核对或撤销"
                     stale -> "用户消息已变化 · 仅可核对或撤销"
                     blocked != null -> (if (paused) "已暂停 · " else "") + blocked
-                    active -> "${seconds} 秒后打开草稿 · 不带清单，不发送"
+                    active -> "${seconds} 秒后打开草稿 · 不发送"
                     paused && proposal.problem != null -> proposal.problem.orEmpty()
                     paused && eligible -> "已暂停 · 恢复后重新计时 5 秒"
                     proposal.fields.last().isNotBlank() -> "在途栏有内容 · 请先核对"
                     proposal.requested && mode == 2 -> "无有效预约 · 仅手动确认"
-                    else -> "AI 候选 · 保留有效 MCP 选择及派发限制，默认不带清单，不继承审批"
+                    else -> "AI 候选 · 保留有效 MCP 选择及派发限制，不继承审批"
                 }, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             if (auto) TextButton(onClick = { proposal.pause() }) { Text("暂停") }
@@ -171,9 +182,11 @@ internal fun RelayStrip(source: Conversation, tokens: Int?, capacity: Int?, assi
     }
 }
 
+private data class StripSettings(val mode: Int, val ticket: String?, val threshold: Int, val policy: RelayPolicy)
+
 @Composable
-private fun observeRelaySettings(prefs: android.content.SharedPreferences): State<Triple<Int, String?, Int>> {
-    fun read() = Triple(prefs.getInt("mode", 0), prefs.getString("ticket", null), prefs.getInt("threshold", 0))
+private fun observeRelaySettings(prefs: android.content.SharedPreferences): State<StripSettings> {
+    fun read() = StripSettings(prefs.getInt("mode", 0), prefs.getString("ticket", null), prefs.getInt("threshold", 0), prefs.relayPolicy())
     val settings = remember(prefs) { mutableStateOf(read()) }
     DisposableEffect(prefs) {
         val listener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, _ -> settings.value = read() }
@@ -202,7 +215,7 @@ internal fun RelayOptions(close: () -> Unit) {
                     Surface(shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.surfaceContainer) {
                         Column(Modifier.selectableGroup()) {
                             listOf("手动接力" to "只准备初稿，在会话菜单里编辑。", "一键接力" to "在聊天中确认后打开新会话。",
-                                "自动接力" to "批准申请后，等待回复结束且会话空闲。倒计时 5 秒，可暂停，不带清单。")
+                                "自动接力" to "批准申请后，等待回复结束且会话空闲。倒计时 5 秒，可暂停。")
                                 .forEachIndexed { i, (title, hint) ->
                                     Row(Modifier.fillMaxWidth().selectable(mode == i, role = androidx.compose.ui.semantics.Role.RadioButton) {
                                         if (mode != i) prefs.edit().putInt("mode", i).putString("ticket", Uuid.random().toString()).apply()
@@ -217,6 +230,21 @@ internal fun RelayOptions(close: () -> Unit) {
                         }
                     }
                     Text("保留有效 MCP、世界书和技能勾选（含全关）和派发限制。只创建未发送的草稿，不复制凭据、工作区或单次审批。请先核实外部任务已结束。", style = MaterialTheme.typography.bodySmall)
+                    Text("独立清单", color = MaterialTheme.colorScheme.primary)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("一键接力携带清单", Modifier.weight(1f))
+                        Switch(checked = settings.policy.quick, onCheckedChange = {
+                            prefs.edit().putBoolean("quickPlan", it).apply()
+                        })
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("自动倒计时携带清单", Modifier.weight(1f))
+                        Switch(checked = settings.policy.automatic, onCheckedChange = {
+                            // Never upgrade an outstanding reservation to wider disclosure.
+                            prefs.edit().putBoolean("automaticPlan", it).putString("ticket", Uuid.random().toString()).apply()
+                        })
+                    }
+                    Text("自动默认关闭，切换后旧预约需手动确认。预览可单独选择；副本保留层级与状态，后续请求可能发给模型。关闭复制不会删除正文中的摘要。", style = MaterialTheme.typography.bodySmall)
                     Text("上下文提醒", color = MaterialTheme.colorScheme.primary)
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text("接近模型上限时提醒", Modifier.weight(1f))

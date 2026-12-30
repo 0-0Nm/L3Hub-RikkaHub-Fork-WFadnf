@@ -144,6 +144,7 @@ import me.rerere.rikkahub.data.model.getStoredAssistantOf
 import me.rerere.rikkahub.data.model.insertContextCheckpoint
 import me.rerere.rikkahub.data.model.isAwaitingToolApproval
 import me.rerere.rikkahub.data.model.RelaySelection
+import me.rerere.rikkahub.data.ai.tools.relayPolicy
 import me.rerere.rikkahub.data.model.relaySelection
 import me.rerere.rikkahub.data.skills.SkillManager
 import org.koin.java.KoinJavaComponent.getKoin
@@ -3276,14 +3277,18 @@ class ChatService(
         getKoin().get<SkillManager>().listSkills().map { it.name }
     }
 
-    internal suspend fun createRelay(source: Conversation, body: String, copyPlan: Boolean, title: String,
+    internal suspend fun createRelay(source: Conversation, body: String, plan: me.rerere.rikkahub.data.model.RelayPlan, title: String,
         expected: RelaySelection): Uuid =
         planLock(source.id).withLock {
             require(body.isNotBlank() && body.encodeToByteArray().size <= 128 * 1024)
             withLoadedSession(source.id, createIfMissing = false) { session ->
                 val incarnation406 = session.incarnation
                 val caller406 = currentCoroutineContext()
+                val copyPlan = plan.carry
+                val prefs = me.rerere.rikkahub.data.ai.tools.relayPrefs(context)
                 fun safe406() {
+                    requireRelay(plan.valid(session.state.value.todos, prefs.relayPolicy(), prefs.getInt("mode", 0),
+                        prefs.getString("ticket", null)), "清单或接力设置已变化，请重新预览")
                     if (!caller406.isActive) throw kotlinx.coroutines.CancellationException("接力已取消")
                     session.relayBlock(source, incarnation406)?.let { throw RelayBlocked(it) }
                     requireRelay(!me.rerere.rikkahub.data.sync.BackupTasks.relayBlocked() &&
@@ -3296,6 +3301,7 @@ class ChatService(
                     }, "子任务仍在运行，请查看任务树")
                 }
                 withContext(Dispatchers.IO) {
+                    safe406()
                     val (request, id) = relayIdentity406(source, body, copyPlan, title)
                     require(id != source.id && source.parentConversationId == null)
                     val ledger = relayLedger406()
@@ -3331,6 +3337,8 @@ class ChatService(
                     val existing = try { conversationRepo.getConversationSummary(id) } catch (e: CancellationException) { throw e } catch (_: Exception) { throw RelayUnresolved(id) }
                     if (existing != null) {
                         if (state == null || findRelay(source.id, id) != id) throw RelayUnresolved(id)
+                        safe406()
+                        if (existing.todos != (if (copyPlan) source.todos else emptyList())) throw RelayUnresolved(id)
                         if (!(existing.config?.chatModelId == selection.chatModelId &&
                             existing.config?.modelRoute == selection.modelRoute && existing.config?.relayIsolated == true &&
                             existing.lorebookIds == resolved.books && existing.config?.enabledSkills == selection.enabledSkills &&

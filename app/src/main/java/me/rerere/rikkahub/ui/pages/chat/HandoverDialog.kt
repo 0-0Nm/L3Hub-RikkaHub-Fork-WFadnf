@@ -25,11 +25,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import me.rerere.rikkahub.data.model.*
+import me.rerere.rikkahub.data.ai.tools.relayPolicy
 import me.rerere.rikkahub.data.ai.tools.HandoverCandidates
 
 @Composable
 internal fun HandoverDialog(conversation: Conversation, assistantName: String, blocked: Boolean,
-    createRelay: suspend (Conversation, String, Boolean, String, RelaySelection) -> kotlin.uuid.Uuid,
+    createRelay: suspend (Conversation, String, RelayPlan, String, RelaySelection) -> kotlin.uuid.Uuid,
     preparedNote: List<String>?,
     verifyPrior: suspend (kotlin.uuid.Uuid, kotlin.uuid.Uuid) -> Boolean,
     findRelay: suspend (kotlin.uuid.Uuid) -> kotlin.uuid.Uuid?,
@@ -62,7 +63,7 @@ internal fun HandoverDialog(conversation: Conversation, assistantName: String, b
     var editing by remember { mutableIntStateOf(-1) }
     var baseline by remember { mutableStateOf(conversation) }
     var tasksFrom by remember { mutableStateOf<List<TodoItem>?>(null) }
-    var copyPlan by remember { mutableStateOf(false) }
+    var choice by remember { mutableStateOf<Boolean?>(null) }
     var armed by remember { mutableStateOf(false) }
     var created by remember { mutableStateOf<kotlin.uuid.Uuid?>(null) }
     val aiWarning = "含 AI 候选内容，需独立核对，不代表授权。\n"
@@ -157,7 +158,7 @@ internal fun HandoverDialog(conversation: Conversation, assistantName: String, b
     }
     fun close() {
         if (busy) return
-        if (preview != null) { preview = null; armed = false; copyPlan = false }
+        if (preview != null) { preview = null; armed = false }
         else if (draftDirty || factsDirty || excerpts.isNotEmpty()) {
             notice = ""
             discard = true
@@ -172,6 +173,10 @@ internal fun HandoverDialog(conversation: Conversation, assistantName: String, b
         } else saveDraft(exit)
     }
     val filled = fields.count { it.isNotBlank() }
+    val defaults = remember(app) { me.rerere.rikkahub.data.ai.tools.relayPrefs(app).relayPolicy() }
+    val plan = remember(baseline.todos, choice, adopted) {
+        RelayPlan(baseline.todos, RelayEntry.Preview, defaults, choice ?: (adopted != null && defaults.quick))
+    }
     val stale = tasksFrom != null && tasksFrom != conversation.todos
     val oversized = remember(body) { body != null && body.encodeToByteArray().size > 131072 }
     val extensions = if (body != null) relayPreview(baseline) else null
@@ -180,6 +185,7 @@ internal fun HandoverDialog(conversation: Conversation, assistantName: String, b
         body == null -> null
         uncertain -> if (unresolvedTarget != null) "结果待核实，请核对本次目标，勿重复创建" else "暂时无法确认，请先检查会话列表"
         extensions?.selection == null -> extensions?.label ?: "等待核对扩展"
+        baseline.todos != conversation.todos -> "清单已变化，请返回编辑重新预览。"
         stale -> "清单已变更，请返回编辑，重新填入或手动核对未做栏。"
         oversized -> "正文超过 128 KiB，请缩短后接力。仍可导出。"
         !relayReady(conversation, baseline, blocked, false) -> "会话已变化或有生成、审批、排队或引导。处理后请重新预览。"
@@ -399,12 +405,12 @@ internal fun HandoverDialog(conversation: Conversation, assistantName: String, b
                 Column(Modifier.widthIn(max = 760.dp).fillMaxWidth().padding(horizontal = 12.dp)) {
                     if (body != null && created == null) {
                         if (issue != null && (!uncertain || notice.isBlank())) Text(issue, color = colors.error, style = MaterialTheme.typography.bodySmall)
-                        if (baseline.todos.isNotEmpty()) Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
-                            Checkbox(checked = copyPlan, enabled = !busy && !uncertain && created == null,
-                                onCheckedChange = { copyPlan = it; armed = false })
+                        if (baseline.todos.isEmpty()) Text(plan.label) else Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                            Checkbox(checked = plan.carry, enabled = !busy && !uncertain && created == null,
+                                onCheckedChange = { choice = it; armed = false })
                             Column(Modifier.weight(1f)) {
-                                Text("携带独立清单 · ${baseline.todos.size} 个节点")
-                                Text("可能随请求发给模型", style = MaterialTheme.typography.bodySmall)
+                                Text(plan.label)
+                                Text("仅本次 · 不影响接力设置", style = MaterialTheme.typography.bodySmall)
                                 if (usedAI) adopted?.planAdvice?.let { advice ->
                                     Text("AI 建议：$advice", style = MaterialTheme.typography.bodySmall, color = colors.primary)
                                 }
@@ -419,7 +425,6 @@ internal fun HandoverDialog(conversation: Conversation, assistantName: String, b
                                 notice = ""
                                 baseline = conversation
                                 armed = false
-                                copyPlan = false
                                 rawView = false
                                 preview = (if (usedAI) aiWarning else "") + handoverText(fields) + sourceInfo() + quoteExcerpts(excerpts)
                                 scope.launch { readerScroll.scrollTo(0); markdownScroll.scrollTo(0) }
@@ -457,7 +462,7 @@ internal fun HandoverDialog(conversation: Conversation, assistantName: String, b
                                     scope.launch {
                                         try {
                                             notice = ""
-                                            val id = createRelay(baseline, body, copyPlan, successor, checkNotNull(extensions?.selection))
+                                            val id = createRelay(baseline, body, plan, successor, checkNotNull(extensions?.selection))
                                             created = id
                                             onCreated(id)
                                         } catch (e: CancellationException) { throw e }
