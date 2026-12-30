@@ -235,7 +235,8 @@ internal class OnlineReview(
                 "context.status", "context.binding_status", "bridge.capabilities")) || !emptyNow(slot, ::live)) return null
         val caps = firstRpc("bridge.capabilities", buildJsonObject {}, ::live)
         val options = AlbpMcp.requestScope(input.policy, caps).filterTo(mutableSetOf()) {
-            it != "lab_checkpoint" || "snapshot.status" in methods
+            it !in setOf("lab_checkpoint", "lab_submit") ||
+                "snapshot.status" in methods && (it != "lab_submit" || "delivery.status" in methods)
         }
         if (options.isEmpty() || !requestStream(::live) || !live()) return null
         return WorkspaceOffer(this, input, slot, options)
@@ -424,7 +425,8 @@ internal class OnlineReview(
                 val blocked = AlbpMcp.manual.mapNotNull { name ->
                     val cap = AlbpMcp.proposalCapabilities(setOf(name)).getValue(name)
                     val reason = when {
-                        !AlbpMcp.negotiated(name, caps) || name == "lab_checkpoint" && "snapshot.status" !in methods -> "工具或核验能力未协商"
+                        !AlbpMcp.negotiated(name, caps) || name in setOf("lab_checkpoint", "lab_submit") && "snapshot.status" !in methods ||
+                            name == "lab_submit" && "delivery.status" !in methods -> "工具或核验能力未协商"
                         !policy.allows(name) || cap !in policy.capabilities -> "本机策略限制"
                         JsonPrimitive(name) !in ops || JsonPrimitive(cap) !in resources -> "原申请未包含，不扩权"
                         JsonPrimitive(name) !in grant.getValue("allowed_operations").jsonArray -> "当前工程未授权"
@@ -439,41 +441,56 @@ internal class OnlineReview(
                 if (source != null) check(source.snapshot.pin == pin && source.tool in source.snapshot.scope)
                 fun settle(op: AlbpInbox.Operation, direct: JsonObject? = null): JsonObject {
                     val checkpoint = op.revision.change == AlbpInbox.Change.CHECKPOINT
-                    if (checkpoint) {
-                        check("lab_checkpoint" !in blocked)
+                    val submit = op.revision.change == AlbpInbox.Change.SUBMIT
+                    if (checkpoint || submit) {
+                        val tool = if (submit) "lab_submit" else "lab_checkpoint"
+                        check(tool !in blocked)
                         val semantic = buildJsonArray {
                             add(route.studio); add(route.peer.instance); add(route.pairing); add(route.peer.generation)
-                            add(registeredIdentity(run)); add(ctx); add("lab_checkpoint"); add(grant.text("grant_id"))
-                            add(projectId); add(generation); add(AlbpMcp.checkpointArgs(version))
+                            add(registeredIdentity(run)); add(ctx); add(tool); add(grant.text("grant_id"))
+                            add(projectId); add(generation); add(if (submit) AlbpMcp.submitArgs(version) else AlbpMcp.checkpointArgs(version))
                         }
                         check(PairProof.digest(semantic.toString()) == op.revision.digest)
                     }
                     val status = read("operation.status", "operation_id", op.id)
                     check(status.text("state") == "COMMITTED" && "error_code" !in status && active())
                     val receiptId = status.text("receipt_id")
+                    if (submit && direct != null) check(direct.text("receipt_id") == receiptId)
                     db.noteSource(committed, op, receiptId, false)
                     val rc = read("receipt.get", "receipt_id", receiptId)
                     check(rc.text("operation_id") == op.id && rc.text("receipt_id") == receiptId &&
                         rc.text("project_id") == projectId && rc.text("request_id") == id &&
                         rc.number("revision") == version && rc["revision_id"] == project["revision_id"] && confirmed())
-                    if (checkpoint) {
+                    if (checkpoint || submit) {
+                        val delivery = if (submit) {
+                            val d = read("delivery.status", "delivery_id", rc.text("delivery_id"))
+                            check(AlbpMcp.deliveryMatches(d, projectId, version, project.text("revision_id")) &&
+                                d["delivery_id"] == rc["delivery_id"] && d["receipt_id"] == rc["receipt_id"] &&
+                                (direct == null || direct == d) && "review_id" !in rc &&
+                                ("decision_id" !in rc || rc["decision_id"] == record["decision_id"]))
+                            d
+                        } else null
                         val snap = read("snapshot.status", "snapshot_id", rc.text("snapshot_id"))
-                        check((direct == null || snap == direct) && listOf("snapshot_id", "revision", "revision_id", "project_id").all {
+                        check((if (delivery != null) snap == delivery.obj("snapshot") else direct == null || snap == direct) &&
+                            listOf("snapshot_id", "revision", "revision_id", "project_id").all {
                             snap[it] == rc[it] } && ("grant_id" !in rc || rc["grant_id"] == grant["grant_id"]) &&
-                            ("context_id" !in rc || rc["context_id"] == ctx["context_id"]) && "delivery_id" !in rc && confirmed())
+                            ("context_id" !in rc || rc["context_id"] == ctx["context_id"]) && (submit || "delivery_id" !in rc) && confirmed())
                     }
                     if (editReceipt != null) check(rc == editReceipt)
                     db.noteSource(committed, op.copy(receipt = receiptId), receiptId, true)
                     return rc
                 }
+                fun submitted(rc: JsonObject) = "交付 ${rc.text("delivery_id")} · v$version · 快照 ${rc.text("snapshot_id")}\n" +
+                    "回执 ${rc.text("receipt_id")} 已核实。提交不等于验收，未永久冻结。"
                 if (catalogOnly && source == null) {
-                    val unknown = db.operations(run).filter { it.revision.change in setOf(AlbpInbox.Change.WRITE, AlbpInbox.Change.EDIT, AlbpInbox.Change.CHECKPOINT) && it.phase == AlbpInbox.Phase.UNKNOWN }
+                    val unknown = db.operations(run).filter { it.revision.change in setOf(AlbpInbox.Change.WRITE, AlbpInbox.Change.EDIT, AlbpInbox.Change.CHECKPOINT, AlbpInbox.Change.SUBMIT) && it.phase == AlbpInbox.Phase.UNKNOWN }
                     if (unknown.isNotEmpty()) {
                         check(confirmed())
                         val original = unknown.single()
                         if (editReceipt != null) check(original.id == editReceipt.text("operation_id") &&
                             original.revision.change == AlbpInbox.Change.EDIT && editReceipt.number("revision") == version)
                         val settled = settle(original)
+                        if (original.revision.change == AlbpInbox.Change.SUBMIT) return submitted(settled) to null
                         if (original.revision.change == AlbpInbox.Change.CHECKPOINT)
                             return "原快照 ${settled.text("snapshot_id")} · v$version 回执已核实，未冻结。" to null
                         if (editReceipt == null) return "原操作回执与当前版本一致，未比对正文。请重新核对 READY 后读取，勿重发。" to null
@@ -507,7 +524,7 @@ internal class OnlineReview(
                         override fun current(run: StudioRun, claim: AlbpInbox.Operation?) = active() && db.sourceCurrent(committed, claim)
                         override fun take(run: StudioRun, revision: AlbpInbox.Revision): AlbpInbox.Operation {
                             check((action is AlbpMcp.Action.Write || action is AlbpMcp.Action.Edit ||
-                                action is AlbpMcp.Action.Checkpoint) && confirmed())
+                                action is AlbpMcp.Action.Checkpoint || action is AlbpMcp.Action.Submit) && confirmed())
                             return db.claimSource(committed, revision).also { claim = it }
                         }
                     }
@@ -528,6 +545,11 @@ internal class OnlineReview(
                                 }
                             }, preview = source.preview) { page = it }
                     } finally { listing.set(false) }
+                    if (claim != null && action is AlbpMcp.Action.Submit) {
+                        if (reply.status != AlbpMcp.Status.ACCEPTED || !confirmed())
+                            return "交付未知，仅核对 READY 查原回执，禁止重发。" to null
+                        return submitted(settle(requireNotNull(claim), requireNotNull(reply.result))) to null
+                    }
                     if (claim != null && action is AlbpMcp.Action.Checkpoint) {
                         if (reply.status != AlbpMcp.Status.ACCEPTED || !confirmed())
                             return "快照结果未知，仅核对 READY 查原回执，勿重发。" to null
@@ -970,7 +992,8 @@ internal data class SourcePin(val run: StudioRun, val policy: AlbpMcp.Local, val
                               val requestedList: Boolean = false, val requestedRead: Boolean = false)
 internal class SourceGesture(val snapshot: CatalogSnapshot, val tool: String, val filename: String = "",
                              val offset: Long = 0, val draft: String? = null, val preview: EditPreview? = null,
-                             val localSlice: Boolean = false, val confirmedCheckpoint: Boolean = false) {
+                             val localSlice: Boolean = false, val confirmedCheckpoint: Boolean = false,
+                             val confirmedSubmit: Boolean = false) {
     init {
         if (snapshot.page?.localSlice == true) require(localSlice)
         if (localSlice) require(tool == "lab_read" && offset == 0L && draft == null && preview == null)
@@ -978,6 +1001,11 @@ internal class SourceGesture(val snapshot: CatalogSnapshot, val tool: String, va
     fun action(project: String, grant: String, generation: Long, version: Long): AlbpMcp.Action = when (tool) {
         "lab_list" -> AlbpMcp.Action.Files(project, grant, generation)
         "lab_search" -> AlbpMcp.Action.Search(project, grant, generation, requireNotNull(draft), version)
+        "lab_submit" -> {
+            check(confirmedSubmit && snapshot.version == version && snapshot.projectId == project &&
+                draft == null && preview == null && !localSlice)
+            AlbpMcp.Action.Submit(UUID.randomUUID(), project, grant, generation, version, snapshot.revisionId)
+        }
         "lab_checkpoint" -> {
             check(confirmedCheckpoint && snapshot.version == version && snapshot.projectId == project)
             AlbpMcp.Action.Checkpoint(UUID.randomUUID(), project, grant, generation, version, snapshot.pin.project.text("revision_id"))
@@ -1014,6 +1042,7 @@ internal class CatalogSnapshot(val session: OnlineReview, private val stamp: Lon
         pin.run.phase == LocalPhase.WAITING_WORKSPACE && pin.project.text("state") == "ACTIVE" &&
         "pause_fence" !in pin.project && "lab_list" in scope && pin.policy.allows("lab_list")
     val projectId = pin.project.text("project_id")
+    val revisionId get() = pin.project.text("revision_id")
     val version = pin.project.number("revision")
     fun consumeStamp(): Long {
         check(valid() && AlbpInbox.catalogEpoch.compareAndSet(stamp, stamp + 1))

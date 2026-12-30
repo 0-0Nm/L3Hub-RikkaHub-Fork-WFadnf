@@ -125,7 +125,7 @@ class AlbpMcpTest {
                             if (fault == "lost") error("lost")
                             val args = msg.obj("params").obj("arguments")
                             val data = when (binding.text("tool")) {
-                                "lab_search", "lab_diff", "lab_checkpoint" -> manualReply
+                                "lab_search", "lab_diff", "lab_checkpoint", "lab_submit" -> manualReply
                                 "lab_read" -> """{"version":1,"text":"🌱甲","nextOffset":${args.number("offset") + 2}}"""
                                 "workspace_request_status" -> """{"request_id":"a","request_version":1,"intent":{"workspace_type":"TEXT","reason":"x","duration_ms":1,"allow_rebind":false,"requested_operations":["lab_read"],"requested_capabilities":["source.read"]},"requester":$ctx,"beneficiary":$ctx,"expires_at":1,"state":"PENDING"}"""
                                 "lab_write", "lab_edit" -> """{"operation_id":"op","receipt_id":"rc","committed_at":1}"""
@@ -167,7 +167,7 @@ class AlbpMcpTest {
             return AlbpMcp.sourceCall(waiting, route, ctx, f.local, grant,
                 json("""{"project_id":"p","revision":1,"revision_id":"rev","state":"ACTIVE"}"""), action, f,
                 { f.online && f.state == "ACTIVE" }, { method, params, _ -> when (method) {
-                    "bridge.capabilities" -> json("""{"methods":["call.issue","context.status","grant.status","snapshot.status","operation.status","receipt.get"],"tools":${JsonArray(f.advertised.map { JsonPrimitive(it) })},"capabilities":["source.read","source.create","source.edit","source.search","project.snapshot"],"mcp_port":51823,"mcp_path":"/albp/v1/mcp"}""")
+                    "bridge.capabilities" -> json("""{"methods":["call.issue","context.status","grant.status","snapshot.status","delivery.status","operation.status","receipt.get"],"tools":${JsonArray(f.advertised.map { JsonPrimitive(it) })},"capabilities":["source.read","source.create","source.edit","source.search","project.snapshot","delivery.submit"],"mcp_port":51823,"mcp_path":"/albp/v1/mcp"}""")
                     "context.status" -> json("""{"ctx":$ctx,"identity":${registeredIdentity(waiting)},"state":"BOUND","request_ids":[],"grant_ids":["g"]}""")
                     "grant.status" -> grant
                     "call.issue" -> {
@@ -182,7 +182,7 @@ class AlbpMcpTest {
             manualReply = data
             tools = tools + AlbpMcp.manual
             advertised = tools
-            local = local.copy(capabilities = local.capabilities + setOf("source.search", "project.snapshot"))
+            local = local.copy(capabilities = local.capabilities + setOf("source.search", "project.snapshot", "delivery.submit"))
             allowed = JsonArray(AlbpMcp.manual.map { JsonPrimitive(it) }).toString()
         }
         val searchAction = AlbpMcp.Action.Search("p", "g", 2, "甲", 1)
@@ -209,6 +209,27 @@ class AlbpMcpTest {
         assertNotEquals(AlbpMcp.Status.ACCEPTED, call(manualFake(diffJson.replace(":7", ":8")), diffAction).status)
         val checkpoint = AlbpMcp.Action.Checkpoint(UUID.randomUUID(), "p", "g", 2, 1, "rev")
         val snapJson = """{"snapshot_id":"s","project_id":"p","revision_id":"rev","revision":1,"created_at":2}"""
+        val submit = AlbpMcp.Action.Submit(UUID.randomUUID(), "p", "g", 2, 1, "rev")
+        val delivery = """{"delivery_id":"d","snapshot":$snapJson,"receipt_id":"rc","state":"SUBMITTED"}"""
+        for (broken in listOf("", "lost")) {
+            val transfer = manualFake(delivery).apply { fault = broken }
+            assertEquals(if (broken.isEmpty()) AlbpMcp.Status.ACCEPTED else AlbpMcp.Status.UNKNOWN, call(transfer, submit).status)
+            assertEquals(AlbpInbox.Change.SUBMIT, transfer.taken?.revision?.change)
+            assertEquals("op", transfer.bindings.last().text("business_operation_id"))
+            assertEquals("g", transfer.bindings.last().text("grant_id"))
+            assertEquals(AlbpMcp.submitArgs(1), transfer.messages.last().obj("params").obj("arguments"))
+            val count = transfer.messages.size
+            assertEquals(AlbpMcp.Status.DENIED, call(transfer, submit).status)
+            assertEquals(count, transfer.messages.size)
+        }
+        for (invalid in listOf(delivery.replace("SUBMITTED", "WITHDRAWN"), delivery.replace("rev\"", "other\""), snapJson))
+            assertNotEquals(AlbpMcp.Status.ACCEPTED, call(manualFake(invalid), submit).status)
+        for (restricted in listOf(manualFake(delivery).apply { allowed = "[]" },
+            manualFake(delivery).apply { local = local.copy(readOnly = true) },
+            manualFake(delivery).apply { tools = tools - "lab_submit" })) {
+            assertNotEquals(AlbpMcp.Status.ACCEPTED, call(restricted, submit).status)
+            assertNull(restricted.taken)
+        }
         for (lostReply in listOf(true, false)) {
             val snapFake = manualFake(snapJson).apply { if (lostReply) fault = "lost" }
             assertEquals(if (lostReply) AlbpMcp.Status.UNKNOWN else AlbpMcp.Status.ACCEPTED, call(snapFake, checkpoint).status)

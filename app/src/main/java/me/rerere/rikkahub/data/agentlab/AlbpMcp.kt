@@ -26,7 +26,7 @@ internal class AlbpMcp private constructor(
                      val capabilities: Set<String>, val readOnly: Boolean, val limit: Set<String>?) {
         fun snapshot() = copy(capabilities = capabilities.toSet(), limit = limit?.toSet())
         fun allows(name: String) = (limit == null || name in limit) &&
-            (!readOnly || name !in setOf("workspace_request", "lab_write", "lab_edit", "lab_checkpoint"))
+            (!readOnly || name !in setOf("workspace_request", "lab_write", "lab_edit", "lab_checkpoint", "lab_submit"))
 
         companion object {
             // Caller supplies the same persisted chain used to verify StudioScope.
@@ -87,7 +87,7 @@ internal class AlbpMcp private constructor(
                 check(live() && params["grant_id"] == authority["grant_id"])
                 if (method == "call.issue") check(params["ctx"] == base.context &&
                     params["grant_generation"] == authority["grant_generation"] &&
-                    ("business_operation_id" in params) == (selected is Action.Write || selected is Action.Edit || selected is Action.Checkpoint))
+                    ("business_operation_id" in params) == (selected is Action.Write || selected is Action.Edit || selected is Action.Checkpoint || selected is Action.Submit))
                 return base.exchange(method, params, live).also { check(live()) }
             }
             return base.checked(method, params, live)
@@ -111,6 +111,8 @@ internal class AlbpMcp private constructor(
             Action("lab_search", null, project, grant, generation)
         class Checkpoint(ref: UUID, project: String, grant: String, generation: Long, val version: Long,
                          val revisionId: String) : Action("lab_checkpoint", ref, project, grant, generation)
+        class Submit(ref: UUID, project: String, grant: String, generation: Long, val version: Long,
+                     val revisionId: String) : Action("lab_submit", ref, project, grant, generation)
         class Read(project: String, grant: String, generation: Long, val filename: String,
                    val offset: Long = 0, val limit: Int = 4096, val version: Long? = null, val diff: Boolean = false) :
             Action(if (diff) "lab_diff" else "lab_read", null, project, grant, generation)
@@ -155,15 +157,29 @@ internal class AlbpMcp private constructor(
         private const val CALL = "tools/call"
         private val resources = mapOf("lab_list" to "source.read", "lab_read" to "source.read",
             "lab_write" to "source.create", "lab_edit" to "source.edit", "lab_diff" to "source.read",
-            "lab_search" to "source.search", "lab_checkpoint" to "project.snapshot")
-        val manual = setOf("lab_search", "lab_diff", "lab_checkpoint")
+            "lab_search" to "source.search", "lab_checkpoint" to "project.snapshot", "lab_submit" to "delivery.submit")
+        val manual = setOf("lab_search", "lab_diff", "lab_checkpoint", "lab_submit")
         fun queryAllowed(s: String) = s.isNotBlank() && s.length <= 1024 && s.toByteArray().size <= 1024 &&
             Charsets.UTF_8.newEncoder().canEncode(s) && s.none { it.isISOControl() || it == '\u2028' || it == '\u2029' }
 
         fun negotiated(name: String, caps: JsonObject) = JsonPrimitive(name) in caps.getValue("tools").jsonArray &&
             JsonPrimitive(resources.getValue(name)) in caps.getValue("capabilities").jsonArray &&
-            (name != "lab_checkpoint" || listOf("snapshot.status", "operation.status", "receipt.get").all {
+            (name != "lab_submit" || JsonPrimitive("delivery.status") in caps.getValue("methods").jsonArray) &&
+            (name !in setOf("lab_checkpoint", "lab_submit") || listOf("snapshot.status", "operation.status", "receipt.get").all {
                 JsonPrimitive(it) in caps.getValue("methods").jsonArray })
+
+        // Fixed declaration: no editor contents, reproducible after response loss.
+        fun declaration(version: Long) = "Studio delivery v$version · submitted for review, not accepted"
+        fun submitArgs(version: Long) = buildJsonObject {
+            put("expected_revision", version); put("summary", declaration(version))
+        }
+
+        fun deliveryMatches(value: JsonObject, project: String, version: Long, revision: String): Boolean {
+            AlbpSchema.method("delivery.status").result(value)
+            val snap = value.obj("snapshot")
+            return value.text("state") == "SUBMITTED" && snap.text("project_id") == project &&
+                snap.number("revision") == version && snap.text("revision_id") == revision
+        }
 
         fun checkpointArgs(version: Long) = buildJsonObject {
             put("expected_revision", version); put("note", "Studio checkpoint")
@@ -243,6 +259,8 @@ internal class AlbpMcp private constructor(
                 is Action.Edit -> action.version == version && preview != null && preview.matches(action) &&
                     project.text("state") == "ACTIVE" && "pause_fence" !in project
                 is Action.Search -> action.version == version && queryAllowed(action.query)
+                is Action.Submit -> action.version == version && project["revision_id"] == JsonPrimitive(action.revisionId) &&
+                    project.text("state") == "ACTIVE" && "pause_fence" !in project
                 is Action.Checkpoint -> action.version == version && project["revision_id"] == JsonPrimitive(action.revisionId) &&
                     project.text("state") == "ACTIVE" && "pause_fence" !in project
                 is Action.Files -> true
@@ -351,6 +369,7 @@ internal class AlbpMcp private constructor(
         when (action) {
             is Action.Files, is Action.RequestStatus -> Unit
             is Action.Search -> { valid(queryAllowed(action.query)); put("query", action.query) }
+            is Action.Submit -> submitArgs(action.version).forEach { (k, v) -> put(k, v) }
             is Action.Checkpoint -> checkpointArgs(action.version).forEach { (k, v) -> put(k, v) }
             is Action.Read -> {
                 filename(action.filename)
@@ -600,6 +619,7 @@ internal class AlbpMcp private constructor(
                 is Action.Request -> AlbpInbox.Change.REQUEST
                 is Action.Write -> AlbpInbox.Change.WRITE
                 is Action.Edit -> AlbpInbox.Change.EDIT
+                is Action.Submit -> AlbpInbox.Change.SUBMIT
                 is Action.Checkpoint -> AlbpInbox.Change.CHECKPOINT
                 else -> return denied
             }
@@ -641,6 +661,8 @@ internal class AlbpMcp private constructor(
             ("isError" !in result || result["isError"] == JsonPrimitive(false)))
         val value = envelope.obj("result")
         when (action) {
+            is Action.Submit -> valid(deliveryMatches(value, requireNotNull(action.project), action.version,
+                action.revisionId) && confirmed())
             is Action.Checkpoint -> {
                 AlbpSchema.method("snapshot.status").result(value)
                 valid(value.text("project_id") == action.project && value.number("revision") == action.version &&

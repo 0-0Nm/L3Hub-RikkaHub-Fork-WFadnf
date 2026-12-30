@@ -738,6 +738,22 @@ private fun ChatPageContent(
                             if ("lab_diff" in snapshot.scope) TextButton(enabled = SourceMcp.pathAllowed(path), onClick = {
                                 send(SourceGesture(snapshot, "lab_diff", path))
                             }) { Text("与该路径初始基线比较") }
+                            if ("lab_submit" in snapshot.scope) {
+                                var confirmDelivery by remember(snapshot) { mutableStateOf(false) }
+                                TextButton(enabled = !busy, onClick = { confirmDelivery = true }) { Text("预览交付 v${snapshot.version}…") }
+                                if (confirmDelivery) androidx.compose.material3.AlertDialog(
+                                    properties = androidx.compose.ui.window.DialogProperties(securePolicy = androidx.compose.ui.window.SecureFlagPolicy.SecureOn),
+                                    onDismissRequest = { confirmDelivery = false },
+                                    title = { Text("向 Lab 提交此版本？") },
+                                    text = { Text("工程 ${snapshot.projectId}\nv${snapshot.version} · ${snapshot.revisionId}\n" +
+                                        "声明：${SourceMcp.declaration(snapshot.version)}\n" +
+                                        "Lab 固定该版本快照，编号以核实结果为准。不含本页未保存草稿，不发送给模型，不永久冻结，不代表验收。") },
+                                    confirmButton = { TextButton(enabled = !busy, onClick = {
+                                        confirmDelivery = false
+                                        if (snapshot.valid()) send(SourceGesture(snapshot, "lab_submit", confirmedSubmit = true))
+                                    }) { Text("确认提交一次") } },
+                                    dismissButton = { TextButton(onClick = { confirmDelivery = false }) { Text("取消") } })
+                            }
                             if ("lab_checkpoint" in snapshot.scope) {
                                 var prompt by remember { mutableStateOf(false) }
                                 TextButton(onClick = { prompt = true }) { Text("创建或复用快照…") }
@@ -854,7 +870,8 @@ private fun ChatPageContent(
                             } }) { Text("允许模型提出一次本人申请（10 分钟）") }
                             Text("本人新建 TEXT · 只申请以下勾选范围，理由将发送至 Lab")
                             val labels = mapOf("lab_list" to "列目录", "lab_read" to "读取", "lab_write" to "仅新建", "lab_edit" to "编辑",
-                                "lab_search" to "搜索", "lab_diff" to "基线差异", "lab_checkpoint" to "不可变快照（不冻结）")
+                                "lab_search" to "搜索", "lab_diff" to "基线差异", "lab_checkpoint" to "不可变快照（不冻结）",
+                                "lab_submit" to "提交交付（另行确认，不验收）")
                             for (name in SourceMcp.manual - checked.options) Text("$name：未协商或本机策略不允许")
                             for (name in checked.options.sorted()) {
                                 TextButton(onClick = { selected = if (name in selected) selected - name else selected + name }) {
