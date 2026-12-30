@@ -76,6 +76,7 @@ class RikkaHubApp : Application() {
     override fun onCreate() {
         super.onCreate()
         if (bridgeProcess) return
+        RuntimeDiary.start(this)
         // 请求日志的开关和上限存在本地偏好里，网络层只认 Logging 里的内存值，起任何服务之前先灌进去
         applyRequestLogPreferences()
 
@@ -155,6 +156,8 @@ class RikkaHubApp : Application() {
         // 应用被切走后进程随时可能被冻结，等不到空闲计时结束，这时直接开始整理
         ProcessLifecycleOwner.get().lifecycle.addObserver(
             LifecycleEventObserver { _, event ->
+                if (event == Lifecycle.Event.ON_START) RuntimeDiary.record(Signal.FOREGROUND)
+                if (event == Lifecycle.Event.ON_STOP) RuntimeDiary.record(Signal.BACKGROUND)
                 if (event == Lifecycle.Event.ON_STOP) get<MemoryConsolidationScheduler>().onAppHidden()
             }
         )

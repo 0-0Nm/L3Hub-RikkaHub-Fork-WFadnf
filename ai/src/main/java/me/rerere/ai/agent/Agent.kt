@@ -35,6 +35,8 @@ data class AgentRequest(
     val workspaceWaiting: (suspend () -> Boolean)? = null,
     // Local preview sink only; receives raw arguments, not a parsed/re-encoded map.
     val previewWorkspace: (suspend (UIMessage, UIMessagePart.Tool) -> Boolean)? = null,
+    // Optional observer receives only normalized reasons, never a tool or payload.
+    val onReviewBlocked: ((String, Boolean) -> Unit)? = null,
     // Studio binds approvals to a live turn, never just the serialized Approved flag.
     val admitCall: (suspend (UIMessage, UIMessagePart.Tool) -> String?)? = null,
 )

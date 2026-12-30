@@ -12,8 +12,27 @@ import me.rerere.rikkahub.data.repository.ConversationFolderRef
 import me.rerere.rikkahub.data.repository.FolderLatestActivity
 import me.rerere.rikkahub.data.repository.LightConversationEntity
 
+data class TaskBranchRow(
+    val id: String, val assistant: String, val title: String, val created: Long,
+    val parent: String, val task: String, val phase: String,
+)
+
 @Dao
 interface ConversationDAO {
+    // Only tree-visible fields. A streamed message or update_at alone cannot invalidate the UI.
+    @Query("""
+        WITH RECURSIVE branch(cid, level) AS (
+            SELECT :root, 0
+            UNION ALL
+            SELECT child.id, branch.level + 1 FROM conversationentity AS child
+            JOIN branch ON child.parent_conversation_id = branch.cid WHERE branch.level < :depth
+        )
+        SELECT id, assistant_id AS assistant, title, create_at AS created,
+               parent_conversation_id AS parent, sub_agent_task AS task, sub_agent_state AS phase
+        FROM conversationentity WHERE id IN (SELECT cid FROM branch) ORDER BY create_at, id
+    """)
+    fun observeBranch(root: String, depth: Int): Flow<List<TaskBranchRow>>
+
     @Query("SELECT sub_agent_state FROM conversationentity WHERE parent_conversation_id = :parentId")
     suspend fun relayChildStates(parentId: String): List<String>
 

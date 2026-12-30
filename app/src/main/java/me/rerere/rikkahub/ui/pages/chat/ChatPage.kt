@@ -2100,6 +2100,7 @@ private fun ChatPageContent(
                     )
 
                     ChatSidePane.TaskTree -> SubAgentTaskTree(
+                        vm = vm,
                         conversationId = conversation.id,
                         onOpenConversation = { id ->
                             closePane()
@@ -2348,6 +2349,7 @@ private fun ChatPageContent(
 
         if (showTaskTree && !threePane) {
             SubAgentTaskSheet(
+                vm = vm,
                 conversationId = conversation.id,
                 hazeState = backgroundHazeState,
                 onDismiss = { showTaskTree = false },

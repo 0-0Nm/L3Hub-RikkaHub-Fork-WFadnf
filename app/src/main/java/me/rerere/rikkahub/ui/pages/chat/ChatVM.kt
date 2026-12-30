@@ -78,6 +78,7 @@ class ChatVM(
     private val backgroundShellManager: BackgroundShellManager,
 ) : ViewModel() {
     private val _conversationId: Uuid = Uuid.parse(id)
+    internal val taskTreeMemory = TaskTreeMemory(_conversationId)
     val conversation: StateFlow<Conversation> = chatService.getConversationFlow(_conversationId)
     var chatListInitialized by mutableStateOf(false) // 聊天列表是否已经滚动到底部
 

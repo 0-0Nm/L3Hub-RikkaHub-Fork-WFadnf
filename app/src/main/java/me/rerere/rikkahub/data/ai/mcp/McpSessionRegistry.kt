@@ -1,5 +1,8 @@
 package me.rerere.rikkahub.data.ai.mcp
 
+import me.rerere.rikkahub.RuntimeDiary
+import me.rerere.rikkahub.Signal
+
 import android.util.Log
 import io.ktor.client.HttpClient
 import io.ktor.client.request.HttpRequestBuilder
@@ -58,6 +61,7 @@ private class McpSession(initialConfig: McpServerConfig) {
     val lifecycleMutex = Mutex()
     var reconnectJob: Job? = null
     var reconnectAttempt: Int = 0
+    var incident = 0
 }
 
 private sealed interface ConnectResult {
@@ -290,6 +294,8 @@ internal class McpSessionRegistry(
                 session.config = syncedConfig
                 session.connectedConfig = syncedConfig
                 session.client = sdkClient
+                RuntimeDiary.record(if (session.incident == 0) Signal.UP else Signal.RECOVERED, session.incident)
+                session.incident = 0
                 session.reconnectAttempt = 0
                 statusStore.update(config.id, McpStatus.Connected)
                 Log.i(TAG, "Connected MCP server ${config.id} (${config.commonOptions.name})")
@@ -302,6 +308,7 @@ internal class McpSessionRegistry(
                 throw e
             } catch (e: Exception) {
                 closeClient(sdkClient, config.commonOptions.name)
+                RuntimeDiary.record(Signal.OFFLINE, session.incident)
                 Log.e(TAG, "Failed to connect MCP server ${config.id}", e)
                 if (oauthCoordinator.needsAuthorization(config, e)) {
                     statusStore.update(config.id, McpStatus.NeedsAuthorization)
@@ -406,8 +413,13 @@ internal class McpSessionRegistry(
                 }
                 if (session.reconnectJob?.isActive == true) return@withLock
 
+                if (session.incident == 0) {
+                    session.incident = kotlin.random.Random.nextInt(1, Int.MAX_VALUE)
+                    RuntimeDiary.record(Signal.DOWN, session.incident)
+                }
                 val attempt = session.reconnectAttempt + 1
                 if (attempt > MAX_RECONNECT_ATTEMPTS) {
+                    RuntimeDiary.record(Signal.LIMIT, session.incident)
                     val failedClient = session.client
                     session.client = null
                     session.connectedConfig = null
@@ -416,6 +428,7 @@ internal class McpSessionRegistry(
                     return@withLock
                 }
 
+                RuntimeDiary.record(Signal.RECONNECT, session.incident)
                 session.reconnectAttempt = attempt
                 statusStore.update(configId, McpStatus.Reconnecting(attempt, MAX_RECONNECT_ATTEMPTS))
                 session.reconnectJob = appScope.launch {

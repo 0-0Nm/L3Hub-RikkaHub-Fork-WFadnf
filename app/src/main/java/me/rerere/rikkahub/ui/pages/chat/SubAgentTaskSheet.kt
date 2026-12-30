@@ -1,6 +1,11 @@
 package me.rerere.rikkahub.ui.pages.chat
 
 import android.animation.ValueAnimator
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import me.rerere.rikkahub.RuntimeDiary
+import me.rerere.rikkahub.Signal
 import android.content.res.Configuration
 import android.database.ContentObserver
 import android.os.Handler
@@ -121,7 +126,7 @@ import me.rerere.rikkahub.utils.JsonInstantPretty
 import org.koin.compose.koinInject
 import kotlin.uuid.Uuid
 
-private data class TaskNode(
+internal data class TaskNode(
     val conversation: Conversation,
     val children: List<TaskNode>,
 )
@@ -134,9 +139,50 @@ private data class FlatAgent(
 
 private const val MAX_TREE_DEPTH = 6
 
+// One slot per ChatVM. No messages, tool payloads or execution rights are retained.
+internal class TaskTreeMemory(val owner: Uuid) {
+    private var epoch = 0L
+    var cached: TaskNode? = null
+        private set
+    var selected = owner
+    var listPosition = 0 to 0
+    var detailPosition = 0 to 0
+    var todoOpen = true
+    val openTools = androidx.compose.runtime.mutableStateMapOf<String, Boolean>()
+
+    fun begin() = ++epoch
+    fun accept(ticket: Long, root: TaskNode): Boolean {
+        if (ticket != epoch || root.conversation.id != owner) return false
+        var remaining = 256
+        var chars = 131072
+        fun fits(node: TaskNode): Boolean {
+            val c = node.conversation
+            chars -= c.title.length + c.subAgentTask.orEmpty().length + c.subAgentState.orEmpty().length
+            return --remaining >= 0 && chars >= 0 && c.messageNodes.isEmpty() && node.children.all(::fits)
+        }
+        cached = root.takeIf { fits(it) }
+        return true
+    }
+}
+
+internal fun buildTaskTree(root: Conversation, rows: List<Conversation>): TaskNode {
+    val children = rows.groupBy { it.parentConversationId }
+    val seen = mutableSetOf<Uuid>()
+    fun visit(c: Conversation, level: Int): TaskNode {
+        check(seen.add(c.id))
+        val summary = Conversation(id = c.id, assistantId = c.assistantId, title = c.title,
+            createAt = c.createAt, updateAt = c.createAt, parentConversationId = c.parentConversationId,
+            subAgentTask = c.subAgentTask, subAgentState = c.subAgentState, messageNodes = emptyList())
+        return TaskNode(summary, if (level >= MAX_TREE_DEPTH) emptyList() else
+            children[c.id].orEmpty().map { visit(it, level + 1) })
+    }
+    return visit(root, 0)
+}
+
 /** Portrait-only task tree popup. Drag position is local to this dialog instance. */
 @Composable
 fun SubAgentTaskSheet(
+    vm: ChatVM,
     conversationId: Uuid,
     onDismiss: () -> Unit,
     onOpenConversation: (Uuid) -> Unit,
@@ -161,7 +207,7 @@ fun SubAgentTaskSheet(
             contentColor = MaterialTheme.colorScheme.onSurface,
         ) {
             SubAgentTaskTree(
-                conversationId = conversationId,
+                vm = vm, conversationId = conversationId,
                 onOpenConversation = onOpenConversation,
                 modifier = Modifier.fillMaxWidth().height(bodyHeight + 40.dp),
             )
@@ -279,7 +325,7 @@ fun SubAgentTaskSheet(
                             .background(MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f)))
                     }
                     SubAgentTaskTree(
-                        conversationId = conversationId,
+                        vm = vm, conversationId = conversationId,
                         onOpenConversation = onOpenConversation,
                         modifier = Modifier.fillMaxWidth().weight(1f),
                     )
@@ -292,6 +338,7 @@ fun SubAgentTaskSheet(
 /** 任务树本体：不含外层 sheet，横屏时整块放进右侧栏 */
 @Composable
 internal fun SubAgentTaskTree(
+    vm: ChatVM,
     conversationId: Uuid,
     onOpenConversation: (Uuid) -> Unit,
     modifier: Modifier = Modifier,
@@ -299,7 +346,10 @@ internal fun SubAgentTaskTree(
     showTitle: Boolean = true,
 ) {
     val repository: ConversationRepository = koinInject()
-    var previewId by remember { mutableStateOf<Uuid?>(null) }
+    val memory = remember(vm, conversationId) {
+        vm.taskTreeMemory.takeIf { it.owner == conversationId } ?: TaskTreeMemory(conversationId)
+    }
+    var previewId by remember(memory) { mutableStateOf<Uuid?>(null) }
     val chatService: ChatService = koinInject()
     val settingsStore: SettingsStore = koinInject()
     val settings by settingsStore.settingsFlow.collectAsState()
@@ -311,15 +361,23 @@ internal fun SubAgentTaskTree(
     val assistantNames = remember(settings.assistants) {
         settings.assistants.associate { it.id to it.name }
     }
-    var tree by remember(conversationId) { mutableStateOf<TaskNode?>(null) }
+    var tree by remember(memory) { mutableStateOf(memory.cached) }
+    var failed by remember(memory) { mutableStateOf(false) }
+    var retry by remember(memory) { mutableStateOf(0) }
+    var fresh by remember(memory) { mutableStateOf(false) }
     val directParentId = tree?.conversation?.parentConversationId
     var rootConversationId by remember(conversationId, directParentId) { mutableStateOf<Uuid?>(null) }
     LaunchedEffect(showTitle, conversationId, directParentId) {
         val parentId = directParentId ?: return@LaunchedEffect
-        if (showTitle) rootConversationId = resolveTaskTreeRoot(repository, conversationId, parentId)
+        if (showTitle) rootConversationId = runCatching {
+            resolveTaskTreeRoot(repository, conversationId, parentId)
+        }.getOrNull()
     }
-    val parentAssistant = remember(settings.assistants, tree) {
-        tree?.conversation?.let { settings.getAssistantOf(it) }
+    val liveRoot by remember(vm) {
+        vm.conversation.map { it.assistantId to it.config }.distinctUntilChanged()
+    }.collectAsState(initial = vm.conversation.value.let { it.assistantId to it.config })
+    val parentAssistant = remember(settings.assistants, liveRoot, memory, fresh) {
+        vm.conversation.value.takeIf { fresh && it.id == conversationId }?.let { settings.getAssistantOf(it) }
     }
     val continuationAvailable = parentAssistant?.allowSubAgentContinuation == true
     val continuationEnabled = continuationAvailable && continuationByParent[conversationId] == true
@@ -335,29 +393,52 @@ internal fun SubAgentTaskTree(
             }
         }
     }
-    // 主会话还在生成时随时可能派发新的子代理；它停了我们才有理由停轮询
     val jobs by remember(chatService) { chatService.getConversationJobs() }.collectAsState(initial = emptyMap())
     val revision by chatService.receiptRevisions.collectAsState()
-    val generating = jobs[conversationId]
-
-    LaunchedEffect(conversationId, jobs, revision) {
-        var attempts = 0
-        while (true) {
-            val loaded = runCatching { loadTree(repository, chatService, conversationId) }.getOrNull()
-            if (loaded != null) tree = loaded
-            attempts++
-            // 读失败先重试两次，别让一次异常把空态钉死
-            if (loaded == null && attempts >= 3) break
-            // 没有 running 的子代理、主会话也没在生成：树不会再变，别再每秒重读
-            if (loaded != null && !loaded.hasRunning() && generating == null) break
-            delay(1000)
+    LaunchedEffect(memory, retry) {
+        val ticket = memory.begin()
+        val start = System.nanoTime()
+        val hit = tree != null
+        var initial = true
+        failed = false
+        try {
+            repository.taskBranch(conversationId, MAX_TREE_DEPTH).collect { rows ->
+                val loaded = withContext(Dispatchers.Default) {
+                    val root = chatService.residentChat(conversationId) ?: rows.first { it.id == conversationId }
+                    buildTaskTree(root, rows.map { row ->
+                        chatService.residentChat(row.id)?.takeIf { it.parentConversationId == row.parentConversationId }
+                            ?: row
+                    })
+                }
+                coroutineContext.ensureActive()
+                if (memory.accept(ticket, loaded)) {
+                    tree = loaded
+                    fresh = true
+                    if (initial) RuntimeDiary.tree(if (hit) Signal.HIT else Signal.COLD, start)
+                    initial = false
+                }
+            }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            coroutineContext.ensureActive()
+            failed = true
+            fresh = false
+            RuntimeDiary.tree(Signal.READ_ERROR, start)
         }
     }
 
     val sort = rememberTaskSortPreferences().treeNewestFirst
     val newestFirst by sort.selected.collectAsState()
     val autoJump = rememberAutoJumpPreference("task_tree_auto_jump_bottom")
-    val taskListState = rememberLazyListState()
+    val taskListState = androidx.compose.runtime.key(memory) {
+        rememberLazyListState(memory.listPosition.first, memory.listPosition.second)
+    }
+    DisposableEffect(memory) {
+        onDispose {
+            memory.listPosition = taskListState.firstVisibleItemIndex to taskListState.firstVisibleItemScrollOffset
+        }
+    }
     val lifecycleState by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
     val reducedMotion = LocalSettings.current.displaySetting.disableAnimations
     val motionEnabled = rememberTaskDotAnimationsEnabled() && !reducedMotion &&
@@ -379,18 +460,26 @@ internal fun SubAgentTaskTree(
             taskListState.scrollToItem(flat.lastIndex, scrollOffset = Int.MAX_VALUE / 4)
         }
     }
-    var selectedId by remember(conversationId) { mutableStateOf(conversationId) }
+    var selectedId by remember(memory) { mutableStateOf(memory.selected) }
     val selected = flat.firstOrNull { it.node.conversation.id == selectedId } ?: flat.firstOrNull()
     // 工具明细只为选中的会话加载：树里存的是不带消息的摘要
     val selectedConversationId = selected?.node?.conversation?.id
     val phase = selected?.node?.conversation?.subAgentState
-    var detail by remember(selectedConversationId, phase) { mutableStateOf<Conversation?>(null) }
-    LaunchedEffect(selectedConversationId, phase, selectedConversationId?.let { jobs[it] }) {
+    var detail by remember(memory, selectedConversationId) {
+        mutableStateOf(selectedConversationId?.let { chatService.residentChat(it) })
+    }
+    var detailRetry by remember(memory, selectedConversationId) { mutableStateOf(0) }
+    var detailFailed by remember(memory, selectedConversationId) { mutableStateOf(false) }
+    LaunchedEffect(memory, selectedConversationId, phase, selectedConversationId?.let { jobs[it] }, detailRetry) {
+        detailFailed = false
         val id = selectedConversationId ?: return@LaunchedEffect
-        detail = runCatching { chatService.getConversation(id) }.getOrNull()
+        val loaded = runCatching { chatService.getConversation(id) }.getOrNull()
+        coroutineContext.ensureActive()
+        detailFailed = loaded == null
+        if (loaded != null) detail = loaded
         while (jobs[id] != null) {
             delay(1000)
-            chatService.residentChat(id)?.let { detail = it }
+            chatService.residentChat(id)?.let { detail = it; detailFailed = false }
         }
     }
     val current = detail
@@ -398,7 +487,7 @@ internal fun SubAgentTaskTree(
     var delivery by remember(selectedConversationId, phase, current?.messageNodes?.lastOrNull(), revision, selectedJob) {
         mutableStateOf("回传未核实")
     }
-    LaunchedEffect(current, revision, jobs, phase) {
+    LaunchedEffect(current, revision, selectedJob, phase) {
         if (current?.parentConversationId != null && current.subAgentState == phase &&
             (selectedJob == null || phase != SUB_AGENT_STATE_COMPLETED)) {
             delivery = runCatching { withContext(Dispatchers.IO) { chatService.deliveryLabel(current) } }
@@ -459,6 +548,18 @@ internal fun SubAgentTaskTree(
                 )
             }
         }
+        if (detailFailed) {
+            androidx.compose.material3.TextButton(onClick = { detailRetry++ }) { Text("详情读取失败 · 重试") }
+        }
+        if (failed) {
+            androidx.compose.material3.TextButton(onClick = { retry++ }) {
+                Text(if (tree == null) "读取失败 · 点此重试" else "刷新失败，显示上次结果 · 重试")
+            }
+        } else if (!fresh && tree != null) {
+            Text("正在更新任务树…", style = MaterialTheme.typography.labelSmall)
+        } else if (fresh && flat.size == 1 && directParentId == null) {
+            Text("暂无子代理任务", style = MaterialTheme.typography.labelSmall)
+        }
         Box(modifier = Modifier.fillMaxWidth().weight(1f)) {
             if (flat.isEmpty()) {
                 Box(
@@ -466,7 +567,7 @@ internal fun SubAgentTaskTree(
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(
-                        text = stringResource(R.string.task_tree_empty),
+                        text = if (failed) "" else "正在读取任务树…",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         textAlign = TextAlign.Center,
@@ -512,7 +613,15 @@ internal fun SubAgentTaskTree(
                                     animateStatusDot = motionEnabled && visible,
                                     assistantName = assistantNames[item.node.conversation.assistantId].orEmpty(),
                                     selected = item.node.conversation.id == selected?.node?.conversation?.id,
-                                    onClick = { selectedId = item.node.conversation.id },
+                                    onClick = {
+                                        if (id != selectedId) {
+                                            memory.openTools.clear()
+                                            memory.todoOpen = true
+                                            memory.detailPosition = 0 to 0
+                                            memory.selected = id
+                                            selectedId = id
+                                        }
+                                    },
                                 )
                             }
                         }
@@ -523,15 +632,18 @@ internal fun SubAgentTaskTree(
                             .fillMaxHeight()
                             .background(MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)),
                     )
-                    if (selected != null) {
+                    if (selected != null && current != null) {
                         AgentDetail(
+                            memory = memory,
                             item = selected,
-                            conversation = detail ?: selected.node.conversation,
+                            conversation = current,
                             delivery = delivery,
                             assistantName = assistantNames[selected.node.conversation.assistantId].orEmpty(),
                             onOpen = { previewId = it },
                             modifier = Modifier.weight(0.7f),
                         )
+                    } else if (!detailFailed) {
+                        Text("正在读取详情…", Modifier.weight(0.7f).padding(12.dp))
                     }
                 }
             }
@@ -597,36 +709,6 @@ private suspend fun resolveTaskTreeRoot(
     null
 }
 
-private suspend fun loadTree(
-    repository: ConversationRepository,
-    chatService: ChatService,
-    id: Uuid,
-    depth: Int = 0,
-    // 上层已经取到的摘要，避免每个子会话再查一次
-    summary: Conversation? = null,
-): TaskNode? = withContext(Dispatchers.IO) {
-    // 摘要不读消息：树每秒刷新时不再为每个子会话 loadMessageNodes。
-    // 根会话优先用内存里的那份（当前聊天页就是它），保证标题/状态最新。
-    val conversation = (summary ?: if (depth == 0) {
-        chatService.residentChat(id) ?: repository.getConversationSummary(id)
-    } else {
-        repository.getConversationSummary(id)
-    })?.copy(messageNodes = emptyList()) ?: return@withContext null
-    val children = if (depth >= MAX_TREE_DEPTH) {
-        emptyList()
-    } else {
-        repository.getChildConversationSummaries(id).mapNotNull { child ->
-            loadTree(repository, chatService, child.id, depth + 1, summary = child)
-        }
-    }
-    TaskNode(conversation = chatService.residentChat(id)?.copy(messageNodes = emptyList()) ?: conversation,
-        children = children)
-}
-
-/** 树里还有没有在跑的任务，决定要不要继续轮询 */
-private fun TaskNode.hasRunning(): Boolean =
-    conversation.subAgentState == SUB_AGENT_STATE_RUNNING || children.any { it.hasRunning() }
-
 /** 左栏：代理关系，一层缩进一级 */
 @Composable
 private fun AgentRow(
@@ -688,6 +770,7 @@ private fun AgentRow(
 /** 右栏：选中的代理的本体信息、任务和工具，工具新的在上 */
 @Composable
 private fun AgentDetail(
+    memory: TaskTreeMemory,
     item: FlatAgent,
     conversation: Conversation,
     delivery: String,
@@ -702,7 +785,19 @@ private fun AgentDetail(
     }
     val isSubAgent = conversation.parentConversationId != null
 
+    val scroll = androidx.compose.runtime.key(memory, conversation.id) {
+        rememberLazyListState(memory.detailPosition.first, memory.detailPosition.second)
+    }
+    DisposableEffect(memory, conversation.id) {
+        onDispose {
+            if (memory.selected == conversation.id) {
+                memory.detailPosition = scroll.firstVisibleItemIndex to scroll.firstVisibleItemScrollOffset
+            }
+        }
+    }
+    var todoOpen by remember(memory, conversation.id) { mutableStateOf(memory.todoOpen) }
     LazyColumn(
+        state = scroll,
         modifier = modifier.fillMaxHeight(),
         contentPadding = PaddingValues(12.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -761,7 +856,8 @@ private fun AgentDetail(
         if (conversation.todos.isNotEmpty()) {
             item {
                 // 卡片自己带「任务 x/y」标题，这里不再叠一层
-                ConversationTodoCard(todos = conversation.todos, initiallyExpanded = true)
+                ConversationTodoCard(todos = conversation.todos, expandedOverride = todoOpen,
+                    onExpandedChange = { todoOpen = it; memory.todoOpen = it })
             }
         }
 
@@ -784,7 +880,7 @@ private fun AgentDetail(
                 items = tools.reversed(),
                 key = { tool -> tool.toolCallId.ifBlank { tool.hashCode().toString() } },
             ) { tool ->
-                ToolDetailRow(tool = tool)
+                ToolDetailRow(tool = tool, memory = memory, owner = conversation.id)
             }
         }
     }
@@ -800,15 +896,21 @@ private fun SectionTitle(text: String) {
 }
 
 @Composable
-private fun ToolDetailRow(tool: UIMessagePart.Tool) {
-    var open by remember(tool.toolCallId) { mutableStateOf(false) }
+private fun ToolDetailRow(tool: UIMessagePart.Tool, memory: TaskTreeMemory, owner: Uuid) {
+    val key = "$owner:${tool.toolCallId}"
+    val open = memory.openTools[key] == true
     val input = remember(tool.input) { formatToolInput(tool.input) }
     val output = remember(tool.output) { formatToolOutput(tool.output) }
     val running = !tool.isExecuted
 
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Surface(
-            onClick = { open = !open },
+            onClick = {
+                if (open) memory.openTools.remove(key) else {
+                    if (memory.openTools.size >= 64) memory.openTools.remove(memory.openTools.keys.first())
+                    memory.openTools[key] = true
+                }
+            },
             color = MaterialTheme.colorScheme.surfaceContainerHigh,
             shape = RoundedCornerShape(10.dp),
             modifier = Modifier.fillMaxWidth(),

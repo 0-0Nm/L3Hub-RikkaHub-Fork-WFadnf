@@ -1,5 +1,8 @@
 package me.rerere.rikkahub.service
 
+import me.rerere.rikkahub.RuntimeDiary
+import me.rerere.rikkahub.Signal
+
 import me.rerere.rikkahub.data.chat.QuestionDrafts
 import android.app.Application
 import me.rerere.rikkahub.data.agentlab.DirectoryTurn
@@ -1172,6 +1175,20 @@ class ChatService(
         }
     }
 
+    // A temporary random tag follows only this live session, never serialized with chat data.
+    private val incidentTags = java.util.WeakHashMap<ConversationSession, Int>()
+    private fun observeSession(session: ConversationSession, signal: Signal,
+        stage: me.rerere.rikkahub.EntryPoint = me.rerere.rikkahub.EntryPoint.NONE) {
+        if (!RuntimeDiary.view.value.enabled) return
+        runCatching {
+            val group = synchronized(incidentTags) {
+                if (signal == Signal.CHILD_DONE) incidentTags.remove(session) ?: 0
+                else incidentTags.getOrPut(session) { kotlin.random.Random.nextInt(1, Int.MAX_VALUE) }
+            }
+            RuntimeDiary.record(signal, group, stage)
+        }
+    }
+
     /**
      * 子代理会话每跑完一轮就把这一轮的结果投回父会话。
      *
@@ -1196,6 +1213,12 @@ class ChatService(
                 return
             }
             SubAgentRoundDisposition.FAILED -> {
+                observeSession(session, when (cause) {
+                    is me.rerere.ai.agent.ToolReviewRequired -> Signal.CHILD_GATE
+                    is java.net.SocketTimeoutException -> Signal.CHILD_TIMEOUT
+                    is java.io.IOException -> Signal.CHILD_IO
+                    else -> Signal.CHILD_FAILED
+                })
                 setSubAgentState(session, SUB_AGENT_STATE_FAILED)
                 subAgentResultStore.recordAbort(parentConversationId, session.id)
                 notifySubAgentNoResult(session, parentConversationId, subAgentFailureReason(cause))
@@ -1212,6 +1235,7 @@ class ChatService(
                 return
             }
             SubAgentRoundDisposition.EMPTY_RESULT -> {
+                observeSession(session, Signal.CHILD_EMPTY)
                 setSubAgentState(session, SUB_AGENT_STATE_FAILED)
                 subAgentResultStore.recordAbort(parentConversationId, session.id)
                 notifySubAgentNoResult(session, parentConversationId, "it produced no text")
@@ -1220,6 +1244,7 @@ class ChatService(
             SubAgentRoundDisposition.COMPLETED -> Unit
         }
         setSubAgentState(session, SUB_AGENT_STATE_COMPLETED)
+        observeSession(session, Signal.CHILD_DONE)
         val round = conversation.currentMessages.count { message ->
             message.role == MessageRole.USER && !message.isContextCheckpoint
         }
@@ -2546,6 +2571,10 @@ class ChatService(
                         waiting
                     }
                     val guarded = request.copy(
+                        onReviewBlocked = { reason, entered ->
+                            observeSession(session, me.rerere.rikkahub.rejection(reason),
+                                if (entered) me.rerere.rikkahub.EntryPoint.INSIDE else me.rerere.rikkahub.EntryPoint.BEFORE)
+                        },
                         tools = if (heartbeat == null) request.tools else emptyList(),
                         maxSteps = if (background == null && heartbeat == null) request.maxSteps else 1,
                         retry = if (background == null && heartbeat == null) request.retry else me.rerere.ai.agent.RetryPolicy.NONE,

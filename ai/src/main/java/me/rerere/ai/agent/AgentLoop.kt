@@ -53,8 +53,13 @@ internal class AgentLoop(
 ) {
     private val reviewBlocked = java.util.concurrent.atomic.AtomicReference<String?>(null)
 
-    private fun requireReview(reason: String): List<UIMessagePart> {
+    private fun observeBlock(reason: String, entered: Boolean = false) {
+        runCatching { request.onReviewBlocked?.invoke(reason, entered) }
+    }
+
+    private fun requireReview(reason: String, entered: Boolean = false): List<UIMessagePart> {
         val safe = safeReviewReason(reason)
+        observeBlock(safe, entered)
         reviewBlocked.compareAndSet(null, safe)
         return errorOutput("$safe，本轮已停止；请勿自动重试")
     }
@@ -104,7 +109,10 @@ internal class AgentLoop(
             if (current != null && current.getTools().any { !it.isExecuted }) {
                 if (request.admitCall != null) {
                     val ids = current.getTools().map { it.toolCallId }
-                    if (ids.any { it.isBlank() } || ids.distinct().size != ids.size) throw ToolReviewRequired("调用标识不唯一")
+                    if (ids.any { it.isBlank() } || ids.distinct().size != ids.size) {
+                        observeBlock("调用标识不唯一")
+                        throw ToolReviewRequired("调用标识不唯一")
+                    }
                 }
                 val batch = current.getTools()
                 val proposal = batch.firstOrNull { !it.isExecuted && it.toolName == "workspace_request" }
@@ -340,9 +348,10 @@ internal class AgentLoop(
 
     private suspend fun execute(tool: UIMessagePart.Tool): List<UIMessagePart> =
         when (val state = tool.approvalState) {
-            is ToolApprovalState.Denied -> errorOutput(
-                "Tool execution denied by user. Reason: ${state.reason.ifBlank { "No reason provided" }}"
-            )
+            is ToolApprovalState.Denied -> {
+                observeBlock("用户拒绝")
+                errorOutput("Tool execution denied by user. Reason: ${state.reason.ifBlank { "No reason provided" }}")
+            }
 
             is ToolApprovalState.Answered -> listOf(UIMessagePart.Text(state.answer))
             ToolApprovalState.Auto, ToolApprovalState.Approved -> runTool(tool)
@@ -350,6 +359,7 @@ internal class AgentLoop(
         }
 
     private suspend fun runTool(tool: UIMessagePart.Tool): List<UIMessagePart> {
+        var entered = false
         try {
             val definition = findTool(tool.toolName) ?: if (request.admitCall != null) {
                 return requireReview("工具不可用")
@@ -370,12 +380,18 @@ internal class AgentLoop(
             }
             checkpoint()
             val live = message?.getTools()?.singleOrNull { it.toolCallId == tool.toolCallId }?.liveMcp
-            val result = if (live == null) definition.execute(args) else {
-                kotlinx.coroutines.withContext(live) { definition.execute(args) }
+            val result = if (live == null) {
+                entered = true
+                definition.execute(args)
+            } else {
+                kotlinx.coroutines.withContext(live) {
+                    entered = true
+                    definition.execute(args)
+                }
             }
             return result.ifEmpty { listOf(UIMessagePart.Text(EMPTY_TOOL_OUTPUT)) }
         } catch (e: ToolReviewRequired) {
-            return requireReview(e.reason)
+            return requireReview(e.reason, entered)
         } catch (e: CancellationException) {
             // 取消必须向上传播，否则停止生成会被误报为工具执行错误
             throw e

@@ -546,6 +546,17 @@ class ConversationRepository(
         return conversationEntityToConversation(entity, emptyList())
     }
 
+    internal fun taskBranch(root: Uuid, depth: Int) = conversationDAO.observeBranch(root.toString(), depth)
+        .distinctUntilChanged().map { rows ->
+            rows.map { row ->
+                val created = Instant.ofEpochMilli(row.created)
+                Conversation(id = Uuid.parse(row.id), assistantId = Uuid.parse(row.assistant),
+                    messageNodes = emptyList(), title = row.title, createAt = created, updateAt = created,
+                    parentConversationId = row.parent.takeIf { it.isNotEmpty() }?.let { Uuid.parse(it) },
+                    subAgentState = row.phase.ifEmpty { null }, subAgentTask = row.task.ifEmpty { null })
+            }
+        }.flowOn(Dispatchers.IO)
+
     /** 子会话摘要，同样不读消息 */
     suspend fun getChildConversationSummaries(parentId: Uuid): List<Conversation> =
         conversationDAO.getChildrenOf(parentId.toString()).map { entity ->

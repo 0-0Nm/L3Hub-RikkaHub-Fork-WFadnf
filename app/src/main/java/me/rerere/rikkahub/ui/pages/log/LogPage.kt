@@ -1,5 +1,9 @@
 package me.rerere.rikkahub.ui.pages.log
 
+import me.rerere.rikkahub.RuntimeDiary
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
+
 import android.content.ClipData
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -74,6 +78,7 @@ import kotlin.math.roundToInt
 @Composable
 fun LogPage() {
     var logs by remember { mutableStateOf(Logging.getRecentLogs()) }
+    var runtime by remember { mutableStateOf(false) }
     var showMcp by remember { mutableStateOf(false) }
     val diagnostics by McpDiagnostics.entries.collectAsStateWithLifecycle()
     val clipboard = LocalClipboard.current
@@ -93,13 +98,13 @@ fun LogPage() {
                 title = { Text("Logs") },
                 navigationIcon = { BackButton() },
                 actions = {
-                    if (!showMcp) IconButton(
+                    if (!runtime && !showMcp) IconButton(
                         onClick = { exporter.export(sortedLogs) },
                         enabled = sortedLogs.isNotEmpty(),
                     ) {
                         Icon(HugeIcons.Download04, "Export all logs")
                     }
-                    IconButton(
+                    if (!runtime) IconButton(
                         onClick = {
                             if (showMcp) McpDiagnostics.clear() else {
                                 Logging.clear()
@@ -118,13 +123,41 @@ fun LogPage() {
         containerColor = CustomColors.topBarColors.containerColor,
     ) { contentPadding ->
         Column(Modifier.fillMaxSize().padding(contentPadding)) {
-            Row(Modifier.padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                FilterChip(selected = !showMcp, onClick = { showMcp = false; logs = Logging.getRecentLogs() },
+            Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilterChip(selected = !runtime && !showMcp, onClick = { runtime = false; showMcp = false; logs = Logging.getRecentLogs() },
                     label = { Text(stringResource(R.string.setting_page_request_logs)) })
-                FilterChip(selected = showMcp, onClick = { showMcp = true },
+                FilterChip(selected = !runtime && showMcp, onClick = { runtime = false; showMcp = true },
                     label = { Text(stringResource(R.string.mcp_diagnostics_tab)) })
+                FilterChip(selected = runtime, onClick = { runtime = true }, label = { Text("运行诊断") })
             }
-            if (showMcp) {
+            if (runtime) {
+                val diary by RuntimeDiary.view.collectAsStateWithLifecycle()
+                LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    item {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text("本机运行诊断", Modifier.weight(1f))
+                            if (diary.ready) {
+                                TextButton(onClick = { RuntimeDiary.reset(diary.enabled) }) { Text("清空") }
+                                Switch(checked = diary.enabled, onCheckedChange = RuntimeDiary::reset)
+                            }
+                        }
+                        Text("独立于请求日志，不上传。仅保留最近 24 小时、最多 256 条，关闭即清空。" +
+                            "同号只表示同一连接故障或会话，时间相邻不代表因果。进入执行不代表操作成功。",
+                            style = MaterialTheme.typography.bodySmall)
+                    }
+                    if (diary.error) item { Text("存储异常，记录或清空未核实，请重试清空。", color = MaterialTheme.colorScheme.error) }
+                    if (diary.rows.isEmpty()) item {
+                        Text(when {
+                            !diary.ready -> "读取中…"
+                            !diary.enabled -> "未开启"
+                            else -> "暂无记录"
+                        })
+                    }
+                    items(diary.rows.asReversed()) { row -> Text(row.summary(), style = MaterialTheme.typography.bodySmall) }
+                }
+            } else if (showMcp) {
                 TextButton(
                     onClick = {
                         val summary = diagnostics.asReversed().joinToString("\n") { it.summary() }
