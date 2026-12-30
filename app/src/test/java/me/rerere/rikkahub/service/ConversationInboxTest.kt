@@ -18,6 +18,29 @@ internal fun ConversationInbox.removeMessage(id: Uuid): QueuedMessage? = remove(
 class ConversationInboxTest {
     private fun text(value: String) = listOf(UIMessagePart.Text(value))
 
+    @Test fun unpublishedHeadReturnsPausedExactlyOnce() {
+        val inbox = ConversationInbox()
+        inbox.enqueue(text("first"))
+        val head = inbox.nextMessage()!!
+        inbox.enqueue(text("second"))
+        val failure = IllegalStateException("workspace pending")
+        assertTrue(inbox.returnUnpublished(head, failure))
+        assertFalse(inbox.returnUnpublished(head, failure))
+        assertNull(inbox.nextMessage())
+        inbox.resume()
+        assertEquals(head.id, inbox.nextMessage()!!.id)
+        assertEquals(text("second"), inbox.nextMessage()!!.parts)
+        assertNull(inbox.nextMessage())
+        val reply = CompletableDeferred<String?>()
+        inbox.enqueue(text("voice"), reply = reply)
+        assertFalse(inbox.returnUnpublished(inbox.nextMessage()!!, failure))
+        assertTrue(reply.isCompleted)
+        inbox.enqueueFirst(text("interrupt"))
+        assertFalse(inbox.returnUnpublished(inbox.nextMessage()!!, failure))
+        assertFalse(inbox.returnUnpublished(head.copy(liveGuidanceTransfer = true), failure))
+        assertNull(inbox.nextMessage())
+    }
+
     private fun notice(name: String) = UIMessagePart.Notice(title = name, text = "<notice>$name</notice>")
 
     @Test

@@ -38,6 +38,9 @@ private const val MAX_WAIT_TIMEOUT_SECONDS = 1800
 internal fun subAgentLabel(assistant: Assistant): String =
     assistant.name.ifBlank { assistant.id.toString() }
 
+internal fun parallelDispatchReceipt(candidate: Assistant, child: Uuid): String =
+    "Sub-agent \"${subAgentLabel(candidate)}\" is now running in parallel. Its result will be delivered back to this conversation automatically; open conversation $child to watch progress."
+
 /**
  * 派发目标匹配：助手名（忽略大小写）或 id。
  *
@@ -78,8 +81,16 @@ class SubAgentRunner(
         timeoutSeconds: Int = DEFAULT_SUB_AGENT_WAIT_SECONDS,
         resumeConversationId: Uuid? = null,
         allowedTools: Set<String>? = null,
-    ): String = lockFor(parentConversationId).withLock {
-        dispatchLocked(parentConversationId, target, task, wait, timeoutSeconds, resumeConversationId, allowedTools)
+    ): String {
+        val service = chatServiceProvider()
+        val scope = if (!wait && resumeConversationId == null) service.captureDispatch(parentConversationId) else null
+        val token = scope?.let { service.parentWakeGate.grants.value[it.assistant.id] }
+        return lockFor(parentConversationId).withLock {
+            dispatchLocked(parentConversationId, target, task, wait, timeoutSeconds, resumeConversationId, allowedTools) { child ->
+                scope?.let { service.parentWakeGate.issue(it, child, service.captureDispatch(parentConversationId) === it) }
+                    ?.takeIf { it.token == token }
+            }
+        }
     }
 
     private suspend fun dispatchLocked(
@@ -90,6 +101,7 @@ class SubAgentRunner(
         timeoutSeconds: Int,
         resumeConversationId: Uuid?,
         allowedTools: Set<String>?,
+        wake: (Conversation) -> me.rerere.rikkahub.service.ParentWake?,
     ): String {
         val parent = conversationRepository.getConversationById(parentConversationId)
             ?: return "The parent conversation no longer exists, so the task cannot be dispatched."
@@ -169,11 +181,7 @@ class SubAgentRunner(
         try {
             // 新会话一般不会触到上下文上限；真被拒的话子会话会停在 running、父会话永远等不到结果，
             // 所以这里按失败处理，至少任务树上能看到状态
-            val accepted = chatService.sendMessage(
-                conversationId = child.id,
-                content = listOf(UIMessagePart.Text(task)),
-                answer = true,
-            )
+            val accepted = chatService.startNewChild(child, wake(child), task)
             if (!accepted) {
                 markFailed(chatService, child.id)
                 waiter?.let { subAgentWaits.unregister(child.id, it) }
@@ -190,7 +198,7 @@ class SubAgentRunner(
         }
 
         if (waiter == null) {
-            return "Sub-agent \"${subAgentLabel(candidate)}\" is now running in parallel. Its result will be delivered back to this conversation automatically; open conversation ${child.id} to watch progress."
+            return parallelDispatchReceipt(candidate, child.id)
         }
 
         val timeout = waitTimeout(timeoutSeconds)

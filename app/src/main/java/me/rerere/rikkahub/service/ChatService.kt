@@ -68,6 +68,11 @@ import me.rerere.rikkahub.data.ai.ChatRequestFactory
 import me.rerere.rikkahub.data.ai.ChatRequestPreview
 import me.rerere.rikkahub.data.ai.ChatTurnContext
 import me.rerere.rikkahub.data.ai.ToolScope
+import me.rerere.rikkahub.data.model.modelRouteFor
+import me.rerere.rikkahub.data.ai.subagent.enabledDispatcher
+import me.rerere.rikkahub.data.ai.subagent.parallelDispatchReceipt
+import me.rerere.rikkahub.data.ai.subagent.dispatchableSubAgents
+import me.rerere.rikkahub.data.ai.subagent.SubAgentWakeState
 import me.rerere.rikkahub.data.ai.executionAnchor
 import me.rerere.rikkahub.data.ai.executionConfig
 import me.rerere.rikkahub.data.datastore.Settings
@@ -464,6 +469,10 @@ class ChatService(
             session.inbox.failReplyWaiters(context.getString(R.string.chat_page_voice_tool_approval))
         }
         // ConversationSession invokes this callback under the same monitor used by sendMessage.
+        val completed = completedChildren.remove(session.id)?.takeIf { cause == null }
+        if (cause != null || session.inbox.state.value.paused || session.state.value.receiptBlocked()) {
+            parentWakeGate.revoke(session.id)
+        }
         val settlesChild = activity != SessionActivity.Compressing && session.state.value.parentConversationId != null
         if (settlesChild) settlingSubAgentRounds.add(session.id)
         val settleJob = appScope.launch {
@@ -476,7 +485,7 @@ class ChatService(
                 if (held) {
                     session.inbox.pause()
                     // Do not publish a terminal child result or wake its parent.
-                } else if (activity != SessionActivity.Compressing) reportSubAgentRound(session, cause)
+                } else if (activity != SessionActivity.Compressing) reportSubAgentRound(session, cause, completed)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -534,19 +543,33 @@ class ChatService(
     internal suspend fun deliveryLabel(chat: Conversation): String {
         val parent = chat.parentConversationId ?: return ""
         val reply = chat.currentMessages.lastOrNull()?.takeIf { it.role == MessageRole.ASSISTANT }
-        val evidence = if (chat.subAgentState == SUB_AGENT_STATE_COMPLETED && reply != null)
-            subAgentResultStore.evidence(parent, chat.id, resultReceipt(chat.id, reply.id))
-        else ReceiptEvidence.UNKNOWN
+        val receipt = reply?.takeIf { chat.subAgentState == SUB_AGENT_STATE_COMPLETED }?.let { resultReceipt(chat.id, it.id) }
+        val detail = receipt?.let { subAgentResultStore.successDetail(parent, chat.id, it) }
+        val evidence = when {
+            receipt == null -> ReceiptEvidence.UNKNOWN
+            detail?.state == SubAgentWakeState.ACKNOWLEDGED -> ReceiptEvidence.OUTPUT
+            detail != null -> ReceiptEvidence.WRITTEN
+            else -> subAgentResultStore.evidence(parent, chat.id, receipt)
+        }
         val holder = sessionManager.get(parent)
         val waiting = holder?.state?.value?.isAwaitingToolApproval == true
         val childPaused = stopped(chat.id) || sessionManager.get(chat.id)?.inbox?.state?.value?.paused == true
         val paused = stopped(parent) || holder?.inbox?.state?.value?.paused == true
         val status = if (childPaused) "子任务暂停 · " else ""
-        return status + receiptLabel(evidence) + when {
+        fun stamp(label: String, at: Long?): String = at?.let {
+            " · $label " + java.text.SimpleDateFormat("MM-dd HH:mm:ss", java.util.Locale.getDefault()).format(java.util.Date(it))
+        }.orEmpty()
+        val reason = when {
+            evidence == ReceiptEvidence.OUTPUT -> ""
             waiting -> " · 父会话等待回答或审批"
             paused -> " · 父会话暂停"
+            holder?.inbox?.state?.value?.items?.isNotEmpty() == true -> " · 父会话有排队项"
+            detail?.attempted == true -> " · 已占用一次接续机会，启动或结果未核实"
+            detail?.state == SubAgentWakeState.PENDING && holder?.hasGenerationWork != true ->
+                " · 未自动启动（无有效后台票或条件未满足）"
             else -> ""
         }
+        return status + receiptLabel(evidence) + reason + stamp("记账", detail?.writtenAt) + stamp("输出确认", detail?.outputAt)
     }
 
     internal fun getLiveGuidanceClaims(conversationId: Uuid): StateFlow<LiveGuidanceClaims?> =
@@ -873,6 +896,58 @@ class ChatService(
         )
     }
 
+    internal val parentWakeGate = ParentWakeGate()
+    private val dispatchScopes = ConcurrentHashMap<Uuid, ToolScope>()
+    private val launchingChildren = ConcurrentHashMap<Uuid, ParentWake>()
+    private val completedChildren = ConcurrentHashMap<Uuid, Pair<Uuid, ParentWake>>()
+    private val freshReceipts = ConcurrentHashMap<String, ParentWake>()
+
+    internal fun captureDispatch(parent: Uuid): ToolScope? {
+        val scope = dispatchScopes[parent] ?: return null
+        val session = sessionManager.get(parent) ?: return null
+        if (interactive[session] != true || session.getJob()?.isActive != true || stopped(parent) ||
+            session.inbox.state.value.paused || scope.assistant.id !in parentWakeGate.grants.value) return null
+        return scope
+    }
+
+    internal fun startNewChild(child: Conversation, ticket: ParentWake?, task: String): Boolean {
+        val id = child.id
+        val session = sessionManager.getOrCreate(id)
+        return synchronized(session) {
+            if (ticket != null && ticket.child == id && captureDispatch(ticket.scope.chatId) === ticket.scope &&
+                !session.hasGenerationWork && session.inbox.state.value.items.isEmpty()) launchingChildren[id] = ticket
+            try {
+                sendMessage(id, listOf(UIMessagePart.Text(task)), answer = true)
+            } finally {
+                // Only the synchronous dequeue of this exact new child may take the ticket.
+                launchingChildren.remove(id)
+            }
+        }
+    }
+
+    private suspend fun validBackground(session: ConversationSession, batch: Map<String, ParentWake>): Boolean {
+        val chat = session.state.value
+        if (batch.isEmpty() || session.maxContextReached() || !session.existsInDatabase ||
+            !backgroundIdle(chat, session.inbox.state.value, stopped(session.id), false) || workspaceWaiting(chat.id)) return false
+        val durable = conversationRepo.getConversationById(chat.id) ?: return false
+        if (!durable.sameExecutionContext(chat, toolAdmission = true) || durable.receiptBlocked()) return false
+        val tail = durable.currentMessages.takeLastWhile { it.isSubAgentNotice }
+        if (tail.map { it.id.toString() }.toSet() != batch.keys) return false
+        for ((id, ticket) in batch) {
+            if (!chat.keptDispatch(ticket) || !durable.keptDispatch(ticket) || stopped(ticket.child) ||
+                !parentWakeGate.current(ticket, chat, settingsStore.settingsFlow.value) ||
+                permissionFailure(ticket.scope, chat, "dispatch_sub_agent") != null) return false
+            val child = conversationRepo.getConversationById(ticket.child) ?: return false
+            val reply = child.currentMessages.lastOrNull() ?: return false
+            if (child.parentConversationId != chat.id || child.assistantId != ticket.target ||
+                child.subAgentState != SUB_AGENT_STATE_COMPLETED || reply.role != MessageRole.ASSISTANT ||
+                resultReceipt(child.id, reply.id).toString() != id) return false
+        }
+        return !workspaceWaiting(chat.id) && session.state.value === chat && session.existsInDatabase && !stopped(chat.id) &&
+            session.inbox.state.value.let { !it.paused && it.items.isEmpty() } &&
+            batch.values.all { parentWakeGate.current(it, chat, settingsStore.settingsFlow.value) }
+    }
+
     // Read the live owner without suspending between the final permission check and send.
     internal fun activeDispatchOwner(id: Uuid): Uuid? = sessionManager.get(id)
         ?.takeIf { it.isInitialized && it.existsInDatabase }?.state?.value?.assistantId
@@ -1039,7 +1114,7 @@ class ChatService(
      * 一轮就是一次生成任务；被子代理回传的结果触发的新一轮同样会走到这里，所以中间层不会只回传第一次。
      * 只在生成任务的完成回调里触发，一个任务只完成一次，因此天然不会重复投递。
      */
-    private suspend fun reportSubAgentRound(session: ConversationSession, cause: Throwable?) {
+    private suspend fun reportSubAgentRound(session: ConversationSession, cause: Throwable?, completed: Pair<Uuid, ParentWake>?) {
         val conversation = session.state.value
         val parentConversationId = conversation.parentConversationId ?: return
         val messages = conversation.currentMessages
@@ -1089,7 +1164,13 @@ class ChatService(
         val receipt = resultReceipt(session.id, messages.last { it.role == MessageRole.ASSISTANT }.id)
         val awaited = subAgentWaits.complete(session.id, result)
         if (!awaited || !rememberClaim(parentConversationId, session.id, result, resultId = receipt)) {
-            deliverSubAgentResult(parentConversationId, session.id, result, receipt)
+            val ticket = completed?.takeIf { it.first == messages.lastOrNull()?.id }?.second
+            if (ticket != null) freshReceipts[receipt.toString()] = ticket
+            try {
+                deliverSubAgentResult(parentConversationId, session.id, result, receipt)
+            } finally {
+                freshReceipts.remove(receipt.toString())
+            }
         }
     }
 
@@ -1306,7 +1387,21 @@ class ChatService(
                             successTurnAllowed(chat, interactive[session] == true, allowedWakeIds != null)
                         else allowedWakeIds == null || Uuid.parse(intent.id) in allowedWakeIds
                     })
-                    if (!wakes.isEmpty) startSubAgentReceiptTurn(session, wakes)
+                    if (!wakes.isEmpty) {
+                        startSubAgentReceiptTurn(session, wakes)
+                    } else if (chat.parentConversationId == null && interactive[session] != true &&
+                        backgroundIdle(chat, session.inbox.state.value, stopped(conversationId), allowedWakeIds != null)) {
+                        // Only this live delivery window. Never replay a disk-only, attempted or unrelated tail.
+                        val fresh = eligible.intents.filter { it.success && !it.attempted && it.id in visible }
+                        val batch = fresh.mapNotNull { intent ->
+                            freshReceipts[intent.id]?.takeIf { it.child.toString() == intent.childConversationId }
+                                ?.let { intent.id to it }
+                        }.toMap()
+                        if (batch.isNotEmpty() && batch.keys == visible && batch.size == fresh.size &&
+                            validBackground(session, batch)) {
+                            startSubAgentReceiptTurn(session, SubAgentWakeBatch(fresh), batch)
+                        }
+                    }
                 }
             } catch (_: NotFoundException) {
                 subAgentResultStore.clear(conversationId)
@@ -1710,6 +1805,8 @@ class ChatService(
 
     private fun sendQueuedMessage(session: ConversationSession, queued: QueuedMessage): Job {
         val conversationId = session.id
+        val wake = launchingChildren.remove(conversationId)
+        var published = false
         // 新消息开始初始化前就清掉旧回复，初始化失败或任务启动前取消也不能留下旧预览。
         session.replyMessageId.value = null
         val job = launchGenerationJob(
@@ -1734,6 +1831,7 @@ class ChatService(
                 val previousIds = session.state.value.currentMessages.mapTo(HashSet()) { it.id }
                 // 等待中的通知存成用户消息之前的节点：写进回复的话，重新生成时就丢了。
                 // 不回复时留在收件箱，这一轮结束后单独开一轮
+                currentCoroutineContext().ensureActive()
                 val notices = if (queued.answer) session.inbox.takeNotices() else emptyList()
                 session.update {
                     it.copy(
@@ -1748,6 +1846,8 @@ class ChatService(
                         subAgentState = if (it.parentConversationId != null) SUB_AGENT_STATE_RUNNING else it.subAgentState,
                     )
                 }
+                // The user node is visible now. A throwing flush may already have committed: never enqueue a duplicate.
+                published = true
                 session.flush()
                 session.submittingMessage = null
 
@@ -1767,6 +1867,12 @@ class ChatService(
                     null
                 }
 
+                if (wake != null && result is TurnResult.Finished && result.reason == AgentFinishReason.Completed &&
+                    session.getJob() === currentCoroutineContext()[Job]) {
+                    session.state.value.currentMessages.lastOrNull()?.takeIf { it.role == MessageRole.ASSISTANT }?.let {
+                        completedChildren[conversationId] = it.id to wake
+                    }
+                }
                 queued.reply?.completeWith(runCatching {
                     check(result != TurnResult.Failed) { context.getString(R.string.chat_page_voice_generation_failed) }
                     check((result as? TurnResult.Finished)?.reason !is AgentFinishReason.AwaitingApproval) {
@@ -1780,6 +1886,14 @@ class ChatService(
                 // The ordinary autoplay collector must not read a late voice reply again.
                 if (queued.reply == null) _generationDoneFlow.emit(conversationId)
             } catch (e: Exception) {
+                // Workspace fences can also throw an active CancellationException. Actual job cancellation
+                // (interrupt/delete/stop) must not resurrect an item ahead of its replacement.
+                if (!published && (e is WorkspaceHold || e !is CancellationException || currentCoroutineContext().isActive)) {
+                    if (!session.inbox.returnUnpublished(queued, e) && e is CancellationException && queued.reply == null) {
+                        addError(IllegalStateException("等待工作区，本次即时输入未发送，请核对后重试"),
+                            conversationId, context.getString(R.string.error_title_send_message))
+                    }
+                }
                 queued.reply?.completeExceptionally(e)
                 e.printStackTrace()
                 reportFailure(session, e, R.string.error_title_send_message)
@@ -1835,6 +1949,7 @@ class ChatService(
     private fun startSubAgentReceiptTurn(
         session: ConversationSession,
         wakes: SubAgentWakeBatch,
+        background: Map<String, ParentWake>? = null,
     ) {
         synchronized(session) {
             val inbox = session.inbox.state.value
@@ -1879,13 +1994,15 @@ class ChatService(
                     }
                     val successes = wakes.intents.filter { it.success }.mapTo(hashSetOf()) { it.id }
                     if (successes.isNotEmpty()) {
+                        if (background != null && !validBackground(session, background)) return@launchGenerationJob
                         if (!subAgentResultStore.beginSuccessTurn(session.id, successes)) return@launchGenerationJob
                         checkWorkspace(session)
                         if (session.getJob() !== currentJob || !session.existsInDatabase || stopped(session.id) ||
                             session.inbox.state.value.let { it.paused || it.messages.isNotEmpty() } ||
                             session.state.value.receiptBlocked()) return@launchGenerationJob
                     }
-                    runTurn(session, origin = GenerationRunOrigin.NOTICE)
+                    if (background != null && !validBackground(session, background)) return@launchGenerationJob
+                    runTurn(session, origin = GenerationRunOrigin.NOTICE, background = background)
                     _generationDoneFlow.emit(session.id)
                 } catch (e: CancellationException) {
                     throw e
@@ -2190,6 +2307,7 @@ class ChatService(
         session: ConversationSession,
         regenerateNodeId: Uuid? = null,
         origin: GenerationRunOrigin,
+        background: Map<String, ParentWake>? = null,
     ): TurnResult {
         val conversationId = session.id
         val runId = Uuid.random()
@@ -2239,6 +2357,13 @@ class ChatService(
             val turn = requestFactory.createContext(settings, conversation,
                 proposalOptions = invitation?.offer?.options.orEmpty(),
                 backupRun = runId.takeIf { origin == GenerationRunOrigin.USER_MESSAGE && conversation.parentConversationId == null })
+            if (origin == GenerationRunOrigin.USER_MESSAGE && conversation.parentConversationId == null &&
+                conversation.assistantId in parentWakeGate.grants.value && runCatching {
+                    context.getSharedPreferences("heartbeat", android.content.Context.MODE_PRIVATE)
+                        .getString("conversation_${conversation.assistantId}", null) != conversationId.toString()
+                }.getOrDefault(false)) {
+                dispatchScopes[conversationId] = turn.scope
+            }
             senderName = if (turn.assistant.useAssistantAvatar) {
                 turn.assistant.name.ifEmpty { context.getString(R.string.assistant_page_default_assistant) }
             } else {
@@ -2279,6 +2404,18 @@ class ChatService(
                                 subAgentResultStore.peekWakeIntents(session.id),
                                 step.messages,
                             )
+                            if (background != null) {
+                                currentCoroutineContext().ensureActive()
+                                val valid = ids.map { it.toString() }.containsAll(background.keys) &&
+                                    validBackground(session, background)
+                                if (!valid || !session.existsInDatabase || stopped(session.id) ||
+                                    session.inbox.state.value.let { it.paused || it.items.isNotEmpty() } ||
+                                    background.values.any { !parentWakeGate.current(it, session.state.value, settingsStore.settingsFlow.value) ||
+                                        turn.model != it.scope.model || turn.assistant != it.scope.assistant ||
+                                        turn.scope.binding != it.scope.binding || turn.scope.workspaces != it.scope.workspaces }) {
+                                    throw CancellationException("后台接续条件已变化")
+                                }
+                            }
                             wakeLedger.bind(session.id, ids)
                             ids
                         },
@@ -2314,7 +2451,10 @@ class ChatService(
                     val gate: (suspend () -> Boolean)? = if (pinned == null) null else suspend {
                         workspaceWaiting(conversationId, pinned)
                     }
-                    val guarded = request.copy(workspaceWaiting = gate, previewWorkspace = { message, call ->
+                    val guarded = request.copy(
+                        maxSteps = if (background == null) request.maxSteps else 1,
+                        retry = if (background == null) request.retry else me.rerere.ai.agent.RetryPolicy.NONE,
+                        workspaceWaiting = gate, previewWorkspace = { message, call ->
                         invitation != null && stageProposal(conversationId, invitation, turn.scope, message.id, call)
                     }, admitCall = { message, call ->
                         val live = session.state.value
@@ -2444,7 +2584,7 @@ class ChatService(
                 }
             }
             // 等待审批时这一轮还没结束，标题、建议和记忆整理等审批之后再做
-            if (reason == AgentFinishReason.Completed || reason == AgentFinishReason.StepLimitReached) {
+            if (background == null && (reason == AgentFinishReason.Completed || reason == AgentFinishReason.StepLimitReached)) {
                 checkWorkspace(session, pinned)
                 sessionManager.launchWithSession(conversationId) { generateTitle(conversationId) }
                 sessionManager.launchWithSession(conversationId) { generateSuggestion(conversationId) }
@@ -2485,6 +2625,7 @@ class ChatService(
             return TurnResult.Failed
         } finally {
             withContext(NonCancellable) {
+                if (session.generationRunId == runId) dispatchScopes.remove(conversationId)
                 // Clear first: a submission after this point belongs to no active run.
                 DevelopmentBackup.abandon(context, runId)
                 session.finishGenerationRun(runId)
@@ -3091,6 +3232,7 @@ class ChatService(
      * 还停在这个会话上的页面看到的是空会话，之后再发消息会新建记录，不会写回已删除的那条。
      */
     suspend fun deleteConversation(conversationId: Uuid) {
+        parentWakeGate.revoke(conversationId)
         val session = sessionManager.getOrCreate(conversationId)
         // 正在生成的这一轮必须先停掉：否则它会把内容写回刚被清空的会话，甚至把会话重新落库
         val jobs = synchronized(session) {
@@ -3848,6 +3990,7 @@ class ChatService(
     suspend fun stopGeneration(conversationId: Uuid, expectedJob: Job? = null) {
         val session = sessionManager.get(conversationId) ?: run {
             if (expectedJob == null) {
+                parentWakeGate.revoke(conversationId)
                 receiptStops.edit().putBoolean(conversationId.toString(), true).apply()
                 stopStudioTasks(conversationId)
             }
@@ -3856,6 +3999,7 @@ class ChatService(
         val jobs = synchronized(session) {
             // setJob uses this same monitor. Never pause the next turn for a stale dialog.
             if (expectedJob != null && !matchesStopTurn(expectedJob, session.getJob())) return
+            parentWakeGate.revoke(conversationId)
             session.inbox.pause()
             receiptStops.edit().putBoolean(conversationId.toString(), true).apply()
             session.cancelJobs(RequestedGenerationStop())
@@ -3867,6 +4011,57 @@ class ChatService(
         draftStore.clear(conversationId)
     }
 }
+
+// Ephemeral and separate from child continuation. No Session, Activity or message history retained.
+internal class ParentWakeGate {
+    private val epochs = kotlinx.coroutines.flow.MutableStateFlow<Map<Uuid, Uuid>>(emptyMap())
+    val grants: StateFlow<Map<Uuid, Uuid>> get() = epochs
+    private val invalidated = mutableMapOf<Uuid, Uuid>()
+
+    @Synchronized fun enable(owner: Uuid, enabled: Boolean) {
+        epochs.value = if (enabled) epochs.value + (owner to Uuid.random()) else epochs.value - owner
+        if (epochs.value.isEmpty()) invalidated.clear()
+    }
+
+    @Synchronized fun revoke(id: Uuid) {
+        if (epochs.value.isNotEmpty()) invalidated[id] = Uuid.random()
+    }
+
+    @Synchronized fun issue(scope: ToolScope, child: Conversation, interactive: Boolean): ParentWake? {
+        val token = epochs.value[scope.assistant.id] ?: return null
+        if (!interactive || scope.parent != null || scope.userAnchor == null || child.parentConversationId != scope.chatId ||
+            scope.config?.chatModelId != scope.model.id || scope.settings.modelRouteFor(scope.model.id) == null) return null
+        val owner = scope.settings.enabledDispatcher(scope.assistant.id) ?: return null
+        val target = scope.settings.assistants.singleOrNull { it.id == child.assistantId } ?: return null
+        if (target !in dispatchableSubAgents(owner, scope.settings.assistants)) return null
+        return ParentWake(scope, child.id, child.assistantId, token, invalidated[scope.chatId], invalidated[child.id])
+    }
+
+    @Synchronized fun current(ticket: ParentWake, chat: Conversation, settings: Settings): Boolean {
+        val scope = ticket.scope
+        return epochs.value[scope.assistant.id] == ticket.token && invalidated[scope.chatId] == ticket.parentEpoch &&
+            invalidated[ticket.child] == ticket.childEpoch && chat.id == scope.chatId && chat.parentConversationId == null &&
+            chat.assistantId == scope.assistant.id && chat.executionAnchor() == scope.userAnchor &&
+            chat.config.executionConfig(false) == scope.config.executionConfig(false) &&
+            approvalSettingsFailure(scope.settings, settings, scope.assistant, "dispatch_sub_agent") == null
+    }
+}
+
+internal class ParentWake(val scope: ToolScope, val child: Uuid, val target: Uuid, val token: Uuid,
+    val parentEpoch: Uuid?, val childEpoch: Uuid?)
+
+// A grant alone cannot follow a regeneration or a branch that lost the actual dispatch.
+internal fun Conversation.keptDispatch(ticket: ParentWake): Boolean {
+    val target = ticket.scope.settings.assistants.singleOrNull { it.id == ticket.target } ?: return false
+    val expected = parallelDispatchReceipt(target, ticket.child)
+    return handoffs().count { (_, tool) ->
+        tool.toolName == "dispatch_sub_agent" && (tool.output.singleOrNull() as? UIMessagePart.Text)?.text == expected
+    } == 1
+}
+
+internal fun backgroundIdle(chat: Conversation, inbox: InboxState, stopped: Boolean, recovering: Boolean): Boolean =
+    !recovering && !stopped && !inbox.paused && inbox.items.isEmpty() && !chat.receiptBlocked() &&
+        chat.currentMessages.none { message -> message.getTools().any { !it.isExecuted } }
 
 internal fun resultReceipt(child: Uuid, reply: Uuid): Uuid = Uuid.parse(
     java.util.UUID.nameUUIDFromBytes("result:$child:$reply".toByteArray()).toString())

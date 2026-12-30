@@ -33,6 +33,7 @@ data class QueuedMessage(
     val liveGuidanceTransfer: Boolean = false,
     // Optional in-memory observer; null result means the queued message was withdrawn.
     val reply: CompletableDeferred<String?>? = null,
+    val interjection: Boolean = false,
 ) : InboxItem
 
 /**
@@ -114,6 +115,20 @@ class ConversationInbox {
         )
     }
 
+    // Return only a known unpublished reservation. Never requeue a reply observer or a one-off interrupt.
+    @Synchronized
+    internal fun returnUnpublished(item: QueuedMessage, error: Throwable): Boolean {
+        if (item.reply != null) {
+            item.reply.completeExceptionally(error)
+            return false
+        }
+        if (item.notice || item.interjection || item.sentWithoutQueue || item.liveGuidanceTransfer) return false
+        val current = state.value
+        if (current.items.any { it.id == item.id }) return false
+        mutableState.value = current.copy(paused = true, items = listOf(item) + current.items)
+        return true
+    }
+
     @Synchronized
     internal fun holdForReview(item: QueuedMessage) {
         item.reply?.completeExceptionally(IllegalStateException("请先处理等待中的工具"))
@@ -127,7 +142,7 @@ class ConversationInbox {
     fun enqueueFirst(parts: List<UIMessagePart>, answer: Boolean = true, notice: Boolean = false) {
         if (parts.isEmptyInputMessage()) return
         mutableState.value = state.value.copy(
-            items = listOf(QueuedMessage(parts = parts.toList(), answer = answer, notice = notice)) + state.value.items,
+            items = listOf(QueuedMessage(parts = parts.toList(), answer = answer, notice = notice, interjection = true)) + state.value.items,
         )
     }
 

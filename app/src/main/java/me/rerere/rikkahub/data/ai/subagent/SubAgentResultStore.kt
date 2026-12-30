@@ -45,6 +45,8 @@ internal data class SubAgentWakeIntent(
     val childConversationId: String? = null,
     val success: Boolean = false,
     val attempted: Boolean = false,
+    val writtenAt: Long? = null,
+    val outputAt: Long? = null,
 )
 
 /** 一条无人接走的已知失败回执：不进欠账，恢复后照样要投给父会话 */
@@ -147,6 +149,17 @@ class SubAgentResultStore(
     private val fileMutex = Mutex()
     private val changes = kotlinx.coroutines.flow.MutableStateFlow(0L)
     internal val revisions: kotlinx.coroutines.flow.StateFlow<Long> get() = changes
+
+    internal suspend fun successDetail(parent: Uuid, child: Uuid, receipt: Uuid): SubAgentWakeIntent? =
+        withContext(dispatcher) {
+            fileMutex.withLock {
+                val q = read(parent, strict = true)
+                val id = receipt.toString()
+                q.wakeIntents.singleOrNull { it.id == id }?.takeIf { wake ->
+                    wake.success && wake.childConversationId == child.toString() && q.entries.none { it.id == id }
+                }
+            }
+        }
 
     // Exact parent + child + reply. Never infer the newest round from file order.
     internal suspend fun evidence(parent: Uuid, child: Uuid, receipt: Uuid): ReceiptEvidence =
@@ -338,7 +351,7 @@ class SubAgentResultStore(
                 if ((recordWritten || entry.id in wake) && queue.wakeIntents.none { it.id == entry.id }) {
                     queue.wakeIntents += SubAgentWakeIntent(entry.id, success = true,
                         state = if (entry.id in wake) SubAgentWakeState.PENDING else SubAgentWakeState.CLOSED,
-                        childConversationId = entry.conversationId)
+                        childConversationId = entry.conversationId, writtenAt = System.currentTimeMillis())
                 }
             }
             check(write(parent, queue)) { "Receipt acknowledgement failed" }
@@ -351,7 +364,7 @@ class SubAgentResultStore(
             val queue = read(parent, strict = true)
             val ready = queue.wakeIntents.filter { it.success && !it.attempted &&
                 it.state == SubAgentWakeState.PENDING && it.id in ids }
-            if (ready.isEmpty()) return@withLock false
+            if (ready.isEmpty() || ready.size != ids.size) return@withLock false
             queue.wakeIntents.replaceAll { if (it in ready) it.copy(attempted = true) else it }
             write(parent, queue)
         }
@@ -407,7 +420,8 @@ class SubAgentResultStore(
                 val targetState = if (acknowledge) SubAgentWakeState.ACKNOWLEDGED else SubAgentWakeState.CLOSED
                 val updated = queue.wakeIntents.map { intent ->
                     if (intent.id in stableIds && intent.state == SubAgentWakeState.PENDING) {
-                        intent.copy(state = targetState)
+                        intent.copy(state = targetState,
+                            outputAt = if (acknowledge && intent.success) System.currentTimeMillis() else null)
                     } else {
                         intent
                     }

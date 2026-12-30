@@ -126,6 +126,8 @@ private fun AssistantLocalToolContent(
     val allowedSubAgentCount = subAgentCandidates.count { it.id in assistant.allowedSubAgentIds }
     val navController = LocalNavController.current
     val settingsStore: SettingsStore = koinInject()
+    val chat: me.rerere.rikkahub.service.ChatService = koinInject()
+    val background by chat.parentWakeGate.grants.collectAsStateWithLifecycle()
     val phoneUseManager: PhoneUseManager = koinInject()
     val phoneUseServiceOn = phoneUseManager.controller.collectAsStateWithLifecycle().value != null
     val permissionRequiredText =
@@ -309,6 +311,15 @@ private fun AssistantLocalToolContent(
                 icon = HugeIcons.Flowchart01,
                 title = R.string.assistant_page_local_tools_sub_agent_title,
                 description = R.string.assistant_page_local_tools_sub_agent_desc,
+            )
+            switchItem(
+                visible = assistant.localTools.contains(LocalToolOption.SubAgent) || assistant.id in background,
+                checked = assistant.id in background,
+                onCheckedChange = { chat.parentWakeGate.enable(assistant.id, it) },
+                headlineContent = { Text("允许后台父会话接续（本次进程）") },
+                supportingContent = {
+                    Text("可能产生模型费用。仅此助手开启后在普通消息轮新派发的异步任务，首轮成功时可在原页面释放后最多请求父模型一次（不自动重试）。关闭或进程结束后旧任务不再获此授权；不影响原前台回传。")
+                },
             )
             switchItem(
                 visible = assistant.localTools.contains(LocalToolOption.SubAgent) || assistant.isSubAgent,

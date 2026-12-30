@@ -9,6 +9,15 @@ import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.data.ai.subagent.*
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.toMessageNode
+import me.rerere.ai.provider.Model
+import me.rerere.ai.provider.ProviderSetting
+import me.rerere.rikkahub.data.ai.ToolScope
+import me.rerere.rikkahub.data.ai.executionAnchor
+import me.rerere.rikkahub.data.ai.tools.local.LocalToolOption
+import me.rerere.rikkahub.data.datastore.Settings
+import me.rerere.rikkahub.data.model.Assistant
+import me.rerere.rikkahub.data.model.ConversationConfig
+import me.rerere.rikkahub.data.model.WorkspaceBinding
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -20,6 +29,78 @@ class SuccessReceipt455Test {
     private val parent = Uuid.random()
     private val child = Uuid.random()
     private fun store() = SubAgentResultStore(temp.root, Dispatchers.IO)
+
+    @Test fun optedInFreshBatchAfterEvictionUsesOriginalRootOnce() = runTest {
+        val owner = Assistant(localTools = listOf(LocalToolOption.SubAgent), allowSubAgentContinuation = true)
+        val target = Assistant(isSubAgent = true)
+        val model = Model(modelId = "fake")
+        val settings = Settings(assistantId = owner.id, assistants = listOf(owner, target), chatModelId = model.id,
+            providers = listOf(ProviderSetting.OpenAI(models = listOf(model))))
+        val prompt = UIMessage(role = MessageRole.USER, parts = listOf(UIMessagePart.Text("run"))).toMessageNode()
+        val root = Conversation.ofId(parent, owner.id, listOf(prompt)).copy(config = ConversationConfig(chatModelId = model.id))
+        val task = Conversation.ofId(child, target.id).copy(parentConversationId = parent)
+        val scope = ToolScope(parent, null, null, null, root.executionAnchor(), emptySet(), emptySet(), settings,
+            owner, model, emptyMap(), null, WorkspaceBinding.None, emptyList(), root.config, null)
+        val gate = ParentWakeGate()
+        assertNull(gate.issue(scope, task, true))
+        gate.enable(owner.id, true)
+        assertNull(gate.issue(scope, task, false))
+        assertNull(gate.issue(scope, task.copy(parentConversationId = Uuid.random()), true))
+        val old = gate.issue(scope, task, true)!!
+        gate.enable(owner.id, false)
+        gate.enable(owner.id, true)
+        assertFalse(gate.current(old, root, settings))
+        val ticket = gate.issue(scope, task, true)!!
+        assertFalse(gate.current(ticket, root.copy(id = Uuid.random()), settings))
+        assertFalse(gate.current(ticket, root.copy(assistantId = target.id), settings))
+        assertFalse(gate.current(ticket, root.copy(config = ConversationConfig(chatModelId = Uuid.random())), settings))
+        assertFalse(gate.current(ticket, root, settings.copy(assistants = listOf(owner.copy(localTools = emptyList()), target))))
+        assertFalse(ParentWakeGate().current(ticket, root, settings))
+        val dispatch = UIMessagePart.Tool("dispatch", "dispatch_sub_agent", "{}",
+            listOf(UIMessagePart.Text(parallelDispatchReceipt(target, child))))
+        val selected = root.copy(messageNodes = listOf(prompt,
+            UIMessage(role = MessageRole.ASSISTANT, parts = listOf(dispatch)).toMessageNode()))
+        assertTrue(selected.keptDispatch(ticket))
+        assertFalse(root.keptDispatch(ticket))
+        val db = FakeConversationStore(selected)
+        val manager = ConversationSessionManager(backgroundScope, db, { Conversation.ofId(it) }, { _, _, _ -> })
+        manager.withSession(parent) { s -> s.initialize(load = { db.persisted }) }
+        manager.removeIfIdle(manager.get(parent)!!)
+        assertNull(manager.get(parent))
+        val ledger = store()
+        val id = resultReceipt(child, Uuid.random())
+        repeat(2) { ledger.append(parent, child, "ok", id) }
+        var requests = 0
+        manager.withSession(parent) { s ->
+            s.initialize(load = { db.persisted })
+            persistSuccessReceipts(s, ledger, ledger.peekDeliverable(parent))
+            val chat = s.state.value
+            assertFalse(successTurnAllowed(chat, false, false))
+            assertTrue(gate.current(ticket, chat, settings.copy(assistantId = target.id)))
+            assertFalse(backgroundIdle(chat, InboxState(paused = true), false, false))
+            assertFalse(backgroundIdle(chat, InboxState(), true, false))
+            assertFalse(backgroundIdle(chat, InboxState(), false, true))
+            assertFalse(backgroundIdle(chat, InboxState(items = listOf(QueuedMessage(parts = prompt.currentMessage.parts))), false, false))
+            val ids = subAgentWakeIdsForRequest(ledger.peekWakeIntents(parent), chat.currentMessages)
+            assertEquals(listOf(id), ids)
+            assertFalse(ledger.beginSuccessTurn(parent, setOf(id.toString(), Uuid.random().toString())))
+            suspend fun fakeModel() {
+                if (!backgroundIdle(chat, s.inbox.state.value, false, false) || !gate.current(ticket, chat, settings)) return
+                if (!ledger.beginSuccessTurn(parent, setOf(id.toString()))) return
+                requests++
+                assertNull(ledger.successDetail(parent, child, id)!!.outputAt)
+            }
+            fakeModel()
+            fakeModel() // unknown outcome is not a retry permit
+            assertEquals(1, requests)
+            assertTrue(ledger.hasUnsettledContinuationReceipt(parent, child))
+            ledger.commitWakeIntentIds(parent, ids.toSet())
+            assertNotNull(ledger.successDetail(parent, child, id)!!.outputAt)
+            assertFalse(ledger.hasUnsettledContinuationReceipt(parent, child))
+            gate.revoke(parent)
+            assertFalse(gate.current(ticket, chat, settings))
+        }
+    }
 
     @Test fun evictedAndColdReplayNeverSpendOrDuplicate() = runTest {
         val db = FakeConversationStore(Conversation.ofId(parent))
@@ -183,6 +264,7 @@ class SuccessReceipt455Test {
             UIMessage(id = id, role = MessageRole.USER, isSubAgentNotice = true,
                 parts = listOf(UIMessagePart.Text("receipt"))).toMessageNode()))
         assertTrue(chat.receiptBlocked())
+        assertFalse(backgroundIdle(chat, InboxState(), false, false))
         val answered = chat.askTurns().single().change(chat, "answer", "")!!
         assertFalse(answered.receiptBlocked())
         val db = FakeConversationStore(answered)
