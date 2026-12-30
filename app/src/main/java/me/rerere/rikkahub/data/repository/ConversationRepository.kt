@@ -630,14 +630,13 @@ class ConversationRepository(
         )
     }
 
-    /**
-     * 单列更新会话的文件夹归属，folderId 为 null 表示移出文件夹（未归类）。
-     */
-    suspend fun updateConversationFolderId(conversationId: Uuid, folderId: Uuid?) {
-        conversationDAO.updateFolderId(
-            id = conversationId.toString(),
-            folderId = folderId?.toString() ?: ""
-        )
+    internal suspend fun <T> folderTransaction(block: suspend AppDatabase.() -> T): T =
+        database.withTransaction { database.block() }
+
+    // Never skip pages containing approvals or migrate cold chats during preview.
+    internal suspend fun readFolderSource(id: Uuid): Conversation? {
+        val row = conversationDAO.getConversationById(id.toString()) ?: return null
+        return conversationEntityToConversation(row, loadMessageNodes(row.id, strict = true))
     }
 
     private fun conversationSummaryToConversation(entity: LightConversationEntity): Conversation {
@@ -653,7 +652,7 @@ class ConversationRepository(
         )
     }
 
-    private suspend fun loadMessageNodes(conversationId: String): List<MessageNode> {
+    private suspend fun loadMessageNodes(conversationId: String, strict: Boolean = false): List<MessageNode> {
         val favoriteNodeIds = favoriteDAO
             .getFavoriteNodeIdsOfConversation(conversationId)
             .mapNotNull { runCatching { Uuid.parse(it) }.getOrNull() }
@@ -667,6 +666,7 @@ class ConversationRepository(
                 val page = try {
                     messageNodeDAO.getNodesOfConversationPaged(conversationId, pageSize, offset)
                 } catch (e: SQLiteBlobTooBigException) {
+                    if (strict) throw e
                     e.printStackTrace()
                     offset += pageSize
                     continue
@@ -674,6 +674,7 @@ class ConversationRepository(
                     // CancellationException 是 IllegalStateException 的子类，必须先重新抛出，否则取消后会在事务内无限循环
                     throw e
                 } catch (e: IllegalStateException) {
+                    if (strict) throw e
                     e.printStackTrace()
                     offset += pageSize
                     continue
@@ -777,4 +778,16 @@ internal fun decodeTodos(raw: String, nodes: List<MessageNode> = emptyList()): P
         node.messages.any { message -> message.getTools().any { it.toolName == TODO_WRITE_TOOL_NAME } }
     }?.id
     return items to effectiveOwner
+}
+
+internal suspend fun AppDatabase.writeFolderRows(changes: Map<Uuid, Uuid?>, owner: Uuid, target: Uuid?) {
+    val destination = target?.toString().orEmpty()
+    val dao = conversationDao()
+    changes.forEach { (id, source) ->
+        val key = id.toString()
+        val row = checkNotNull(dao.getConversationById(key))
+        check(row.assistantId == owner.toString() && row.folderId == source?.toString().orEmpty())
+        dao.updateFolderId(key, destination)
+        check(dao.getConversationById(key) == row.copy(folderId = destination))
+    }
 }

@@ -31,6 +31,57 @@ import org.junit.Test
 import kotlin.uuid.Uuid
 
 class ConversationSessionTest {
+    @Test fun folderBatchSkipsOnlyExactMatchesAndChecksNames() {
+        val a = Uuid.random()
+        val b = Uuid.random()
+        val target = Uuid.random()
+        val request = FolderRequest(Uuid.random(), mapOf(a to target, b to null), target)
+        assertEquals(setOf(b), request.changes.keys)
+        assertEquals(setOf(a), request.copy(target = null).changes.keys)
+        assertEquals(setOf(a, b), request.copy(target = null, create = "Next").changes.keys)
+        fun name(raw: String) = me.rerere.rikkahub.data.repository.checkedFolderName(raw, listOf(" Work "))
+        assertEquals("Next", name(" Next "))
+        assertTrue(runCatching { name(" work") }.isFailure)
+        assertTrue(runCatching { name("　 ") }.isFailure)
+    }
+
+    @Test fun folderPreviewTracksRestoredScopeAndRejectsChangedTarget() {
+        val id = Uuid.random()
+        val folder = me.rerere.rikkahub.data.model.Folder(assistantId = Uuid.random(), name = "A")
+        val request = FolderRequest(folder.assistantId, mapOf(id to null, Uuid.random() to folder.id), folder.id)
+        val own = FolderScope(false, null, emptyList())
+        val row = FolderChange(id, null, false, own, own.copy(overridden = true, primary = Uuid.random()))
+        val plan = FolderPlan(request, folder, null, listOf(row))
+        assertEquals(1, plan.skipped)
+        assertEquals(1, plan.affected)
+        assertEquals(0, plan.copy(rows = listOf(row.copy(after = own))).affected)
+        assertFalse(plan == plan.copy(target = folder.copy(name = "B")))
+        assertFalse(plan == plan.copy(rows = listOf(row.copy(after = row.after.copy(primary = Uuid.random())))))
+    }
+
+    @Test fun folderHoldExcludesRunsAndDoesNotPersistDraftOrOverwriteOtherMetadata() = runTest {
+        val id = Uuid.random()
+        val draft = Conversation.ofId(id, newConversation = true).copy(isPinned = true)
+        val store = FakeConversationStore()
+        val session = ConversationSession(id, draft, this, store, {})
+        session.initialize(load = { null }, create = { draft })
+        assertTrue(session.reserveGenerationSlot())
+        assertFalse(session.holdFolder())
+        session.releaseGenerationSlot()
+        assertTrue(session.holdFolder())
+        assertTrue(session.folderIdle())
+        assertFalse(session.reserveGenerationSlot())
+        assertFalse(session.holdFolder())
+        val target = Uuid.random()
+        session.publishFolder(target)
+        session.releaseFolder()
+        assertEquals(draft.copy(folderId = target), session.state.value)
+        assertNull(store.persisted)
+        assertFalse(session.hasGenerationWork)
+        assertFalse(draft.copy(parentConversationId = Uuid.random()).folderSafe())
+        assertFalse(draft.copy(subAgentTask = "task").folderSafe())
+    }
+
     @Test fun relayCopies101RowsWithoutDependingOnEarlierTarget() {
         val rows = List(101) { i -> me.rerere.rikkahub.data.model.TodoItem(
             content = "任务 $i", id = "t$i", parentId = if (i == 0) null else "t0") }

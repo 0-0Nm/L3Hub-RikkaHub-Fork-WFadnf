@@ -1,6 +1,10 @@
 package me.rerere.rikkahub.data.db.dao
 
 import androidx.room.Room
+import androidx.room.withTransaction
+import kotlin.uuid.Uuid
+import me.rerere.rikkahub.data.db.entity.ConversationEntity
+import me.rerere.rikkahub.data.repository.writeFolderRows
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import io.requery.android.database.sqlite.RequerySQLiteOpenHelperFactory
@@ -27,6 +31,33 @@ class UsageRecordDAOTest {
             AppDatabase::class.java,
         ).openHelperFactory(RequerySQLiteOpenHelperFactory()).build()
         dao = database.usageRecordDao()
+    }
+
+    @Test
+    fun folderBatchRollsBackCreationAndEarlierRowsOnSecondOwnerMismatch() = runBlocking {
+        val owner = Uuid.random()
+        val first = Uuid.random()
+        val second = Uuid.random()
+        val dao = database.conversationDao()
+        val folders = me.rerere.rikkahub.data.repository.FolderRepository(database.folderDao(), dao)
+        val row = ConversationEntity(first.toString(), owner.toString(), "draft", "[]", 1L, 2L, "[]", true,
+            todos = "preserve", workspaceCwd = "preserve")
+        dao.insert(row)
+        dao.insert(row.copy(id = second.toString(), assistantId = Uuid.random().toString()))
+        val failure = runCatching {
+            database.withTransaction {
+                val target = folders.createFolder(owner, "New")
+                database.writeFolderRows(linkedMapOf(first to null, second to null), owner, target.id)
+            }
+        }
+        assertEquals(true, failure.exceptionOrNull() is IllegalStateException)
+        assertEquals(emptyList<Any>(), database.folderDao().getAll())
+        assertEquals(row, dao.getConversationById(row.id))
+        val target = folders.createFolder(owner, "New")
+        database.withTransaction { database.writeFolderRows(mapOf(first to null), owner, target.id) }
+        assertEquals(row.copy(folderId = target.id.toString()), dao.getConversationById(row.id))
+        database.withTransaction { database.writeFolderRows(mapOf(first to target.id), owner, null) }
+        assertEquals(row, dao.getConversationById(row.id))
     }
 
     @After

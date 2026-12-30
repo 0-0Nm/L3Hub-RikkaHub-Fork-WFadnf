@@ -319,23 +319,8 @@ class ChatVM(
         .flatMapLatest { assistantId -> folderRepository.getFoldersOfAssistant(assistantId) }
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
-    // 顶栏胶囊里改会话文件夹：还没落库的新会话只改内存，首次落库时一并写入；已落库的会话只改这一列
-    fun updateFolder(folderId: Uuid?) {
-        if (conversation.value.folderId == folderId) return
-        viewModelScope.launch {
-            chatService.updateConversationFolder(_conversationId, folderId)
-        }
-    }
-
-    // 顶栏文件夹选单里新建文件夹，建好直接把当前会话放进去
-    fun createFolder(name: String) {
-        val trimmed = name.trim()
-        if (trimmed.isEmpty()) return
-        viewModelScope.launch {
-            val folder = folderRepository.createFolder(conversation.value.assistantId, trimmed)
-            chatService.updateConversationFolder(_conversationId, folder.id)
-        }
-    }
+    internal suspend fun folderMove(request: me.rerere.rikkahub.service.FolderRequest,
+        confirmed: me.rerere.rikkahub.service.FolderPlan?) = chatService.folderMove(request, confirmed)
 
     // 设置聊天模型
     fun setChatModel(model: Model) {

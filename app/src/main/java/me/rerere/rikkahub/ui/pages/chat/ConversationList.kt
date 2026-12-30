@@ -729,6 +729,7 @@ internal fun SelectionBar(
     onPin: () -> Unit,
     onDelete: () -> Unit,
     onClear: () -> Unit,
+    onFolder: (() -> Unit)? = null,
 ) {
     Surface(
         modifier = Modifier
@@ -746,6 +747,11 @@ internal fun SelectionBar(
                 style = MaterialTheme.typography.labelMedium,
                 modifier = Modifier.weight(1f),
             )
+            if (onFolder != null) {
+                Icon(HugeIcons.Folder01, stringResource(R.string.chat_page_move_to_folder),
+                    Modifier.clip(CircleShape).clickable(onClick = onFolder).padding(6.dp).size(18.dp))
+                Spacer(Modifier.size(4.dp))
+            }
             Icon(
                 imageVector = HugeIcons.Pin,
                 contentDescription = stringResource(R.string.pin_chat),

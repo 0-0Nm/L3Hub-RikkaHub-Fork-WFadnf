@@ -178,6 +178,11 @@ import me.rerere.rikkahub.data.model.withoutConversationFields
 import me.rerere.rikkahub.data.model.withoutUnresumableToolCalls
 import me.rerere.rikkahub.data.repository.ConversationRepository
 import me.rerere.rikkahub.data.repository.FolderRepository
+import me.rerere.rikkahub.data.repository.checkedFolderName
+import me.rerere.rikkahub.data.repository.writeFolderRows
+import me.rerere.rikkahub.data.repository.FolderMoveBlocked
+import me.rerere.rikkahub.data.db.entity.WorkspaceEntity
+import me.rerere.rikkahub.data.model.Folder
 import me.rerere.rikkahub.web.BadRequestException
 import me.rerere.rikkahub.web.NotFoundException
 import java.net.ConnectException
@@ -1056,6 +1061,7 @@ class ChatService(
         if (content.isEmptyInputMessage()) return false
         val session = sessionManager.getOrCreate(conversationId)
         return synchronized(session) {
+            if (session.movingFolder) return@synchronized false
             if (session.maxContextReached() && !autoCompressEnabled(session)) {
                 reportContextLimit(conversationId)
                 return@synchronized false
@@ -1484,6 +1490,7 @@ class ChatService(
         val session = sessionManager.getOrCreate(conversationId)
         val reply = CompletableDeferred<String?>()
         synchronized(session) {
+            check(!session.movingFolder) { "正在移动会话" }
             check(text.isNotBlank()) { context.getString(R.string.chat_page_voice_empty) }
             check(!session.inbox.state.value.paused || session.inbox.state.value.messages.isEmpty()) {
                 context.getString(R.string.chat_page_voice_resume_queue)
@@ -2277,6 +2284,7 @@ class ChatService(
     ) {
         val session = sessionManager.getOrCreate(conversationId)
         synchronized(session) {
+            if (session.movingFolder) return
             val previousJob = session.getJob()
 
             val hasOtherPendingTools = session.state.value.currentMessages.any { message ->
@@ -2871,7 +2879,7 @@ class ChatService(
             val job = synchronized(session) {
                 // 生成中的回复还没写完，压缩不到它，检查点也不能插到它前面。
                 // 等审批时允许压缩：保留区可以把待审批的工具留在检查点之后
-                check(session.getJob() == null) { context.getString(R.string.chat_page_compress_blocked_generating) }
+                check(!session.hasGenerationWork) { context.getString(R.string.chat_page_compress_blocked_generating) }
                 launchCompressionJob(
                     session = session,
                     additionalPrompt = additionalPrompt,
@@ -3227,18 +3235,6 @@ class ChatService(
     }
 
     /**
-     * 聊天页顶栏改会话文件夹：还没落过库的新会话只改内存，首次落库时一并写入；
-     * 已落库的会话只更新这一列。
-     */
-    suspend fun updateConversationFolder(conversationId: Uuid, folderId: Uuid?) {
-        updateColumn(
-            conversationId = conversationId,
-            transform = { it.copy(folderId = folderId) },
-            persist = { conversationRepo.updateConversationFolderId(conversationId, folderId) },
-        )
-    }
-
-    /**
      * 用户在聊天页改的单列字段：已落库的会话只写这一列，生成中也不会顺带写入还没生成完的回复；
      * 还没落过库的新会话整份落库，留下记录（没有内容的新会话仍然不写）。
      */
@@ -3282,35 +3278,132 @@ class ChatService(
         )
     }
 
-    /**
-     * 移动会话到文件夹（folderId 为 null 表示移出到未归类）。
-     * 有 session 的会话先改内存，免得之后整份落库时写回旧的文件夹；没有的只改这一列，不必加载整个会话。
-     */
+    // Web has no native confirmation step: never accept a workspace transition there.
     suspend fun moveConversationToFolder(conversationId: Uuid, folderId: Uuid?) {
-        if (sessionManager.get(conversationId) == null) {
-            conversationRepo.updateConversationFolderId(conversationId, folderId)
-            // 写库期间页面可能刚好打开了这个会话，加载时读到的可能是旧值，再同步一次内存
-            if (sessionManager.get(conversationId) == null) return
-        }
-        updateConversationMetadata(
-            conversationId = conversationId,
-            transform = { it.copy(folderId = folderId) },
-            persist = { conversationRepo.updateConversationFolderId(conversationId, folderId) },
-        )
+        val chat = conversationRepo.readFolderSource(conversationId) ?: throw NotFoundException("Conversation not found")
+        val plan = folderMove(FolderRequest(chat.assistantId, mapOf(chat.id to chat.folderId), folderId))
+        if (plan.affected != 0) throw FolderMoveBlocked("工作区变化需在客户端确认")
+        if (plan.rows.isNotEmpty()) folderMove(plan.request, plan)
     }
+
+    internal suspend fun folderMove(request: FolderRequest, confirmed: FolderPlan? = null): FolderPlan =
+        withContext(Dispatchers.IO) {
+            val settings = settingsStore.awaitLoaded()
+            val held = mutableListOf<ConversationSession>()
+            val refs = mutableListOf<ConversationSession>()
+            val owner = request.owner
+            val busy = "会话忙、存在审批或关联任务，请先处理后重试"
+            val stale = "会话、文件夹或权限已变化，请重新选择"
+            fun ensure(ok: Boolean, reason: String = stale) {
+                if (!ok) throw FolderMoveBlocked(reason)
+            }
+            ensure(settings.assistants.singleOrNull { it.id == owner } != null && request.sources.isNotEmpty())
+            ensure(request.create == null || request.target == null)
+            try {
+                for (id in request.changes.keys) {
+                    val session = sessionManager.acquire(id)
+                    refs.add(session)
+                    ensure(session.holdFolder(), busy)
+                    held.add(session)
+                }
+                taskLock.withLock {
+                    val caller = currentCoroutineContext()
+                    withContext(NonCancellable) {
+                        val plan = conversationRepo.folderTransaction {
+                            suspend fun folder(id: Uuid?): Folder? {
+                                if (id == null) return null
+                                return folderRepository.getFolderById(id)?.takeIf { it.assistantId == owner }
+                                    ?: throw FolderMoveBlocked(stale)
+                            }
+                            val target = folder(request.target)
+                            val name = request.create?.let { raw ->
+                                checkedFolderName(raw, folderDao().getAll().filter { it.assistantId == owner.toString() }.map { it.name })
+                            }
+                            for ((id, source) in request.sources) {
+                                if (id in request.changes) continue
+                                val row = conversationDao().getConversationById(id.toString())
+                                ensure(row != null && row.assistantId == owner.toString() && row.folderId == source?.toString().orEmpty())
+                            }
+                            val snapshots = held.associateWith { it.state.value }
+                            suspend fun idle() {
+                                ensure(settingsStore.settingsFlow.value == settings && caller.isActive)
+                                ensure(!me.rerere.rikkahub.data.sync.BackupTasks.relayBlocked() &&
+                                    !me.rerere.rikkahub.data.sync.DevelopmentBackup.relayBlocked(), busy)
+                                val children = sessionManager.snapshot().mapNotNull { it.state.value.parentConversationId }.toSet()
+                                for ((session, snapshot) in snapshots) {
+                                    val id = session.id
+                                    ensure(sessionManager.get(id) === session && session.state.value === snapshot)
+                                    ensure(session.folderIdle() && !NativeApprovals.hasFolderTicket(id) && id !in children &&
+                                        backgroundShellManager.tasks.value.values.none {
+                                            it.conversationId == id && it.status == BackgroundShellStatus.RUNNING
+                                        } && nativeRun(id) == null, busy)
+                                }
+                            }
+                            idle()
+                            val rows = held.map { session ->
+                                val id = session.id
+                                val stored = conversationRepo.readFolderSource(id)
+                                val live = snapshots.getValue(session).takeIf { session.isInitialized }
+                                ensure(live == null || session.existsInDatabase == (stored != null))
+                                ensure(stored != null || (request.draft && request.sources.size == 1 && live?.newConversation == true))
+                                val chat = live ?: stored ?: throw FolderMoveBlocked(stale)
+                                for (item in listOfNotNull(stored, live)) {
+                                    ensure(item.assistantId == owner && item.folderId == request.sources[id])
+                                    ensure(item.folderSafe() && conversationDao().relayChildStates(id.toString()).isEmpty(), busy)
+                                }
+                                val source = folder(chat.folderId)
+                                val base = settings.getAssistantOf(chat)
+                                suspend fun scope(c: Conversation): FolderScope {
+                                    val binding = folderRepository.workspaceBindingOf(c)
+                                    val effective = base.withWorkspaceBinding(binding)
+                                    return FolderScope(binding.isNotEmpty, effective.primaryWorkspaceId,
+                                        effective.allWorkspaceIds.map { key -> workspaceDao().getById(key.toString())
+                                            ?: throw FolderMoveBlocked("工作区不可用，请先检查绑定") })
+                                }
+                                val before = scope(chat)
+                                val after = scope(chat.copy(folderId = request.target))
+                                if (stored != null && live != null) {
+                                    val saved = settings.getAssistantOf(stored)
+                                    ensure(saved.allWorkspaceIds.toList() == base.allWorkspaceIds.toList() &&
+                                        saved.primaryWorkspaceId == base.primaryWorkspaceId &&
+                                        (stored.config?.relayIsolated == true) == (chat.config?.relayIsolated == true))
+                                }
+                                FolderChange(id, source, stored == null, before, after, chat.workspaceCwd, chat.workspaceCwds.toMap())
+                            }
+                            val preview = FolderPlan(request, target, name, rows)
+                            if (confirmed == null) return@folderTransaction preview
+                            ensure(confirmed == preview && rows.isNotEmpty())
+                            val created = name?.let { folderRepository.createFolder(owner, it) }
+                            val destination = created?.id ?: request.target
+                            if (created != null) ensure(folder(destination) == created.copy(createAt = java.time.Instant.ofEpochMilli(created.createAt.toEpochMilli())))
+                            writeFolderRows(rows.filterNot { it.draft }.associate { it.id to it.source?.id }, owner, destination)
+                            idle()
+                            preview.copy(target = created ?: target)
+                        }
+                        if (confirmed != null) held.forEach { session ->
+                            NativeApprovals.begin(session.id, false)
+                            session.publishFolder(plan.target?.id)
+                        }
+                        plan
+                    }
+                }
+            } finally {
+                held.forEach { it.releaseFolder() }
+                refs.forEach { sessionManager.release(it.id) }
+            }
+        }
 
     /**
      * 还没开始的新会话跟随抽屉里选中的文件夹，首次落库时归入；已经落库的会话不受影响，移动走 [moveConversationToFolder]。
      */
     suspend fun updateDraftConversationFolder(conversationId: Uuid, folderId: Uuid?) {
-        val folder = folderId?.let { folderRepository.getFolderById(it) }
-        withLoadedSession(conversationId) { session ->
-            session.updateDraft { latest ->
-                // 文件夹属于助手：已被删除或不属于会话的助手时不归入
-                val target = folder?.takeIf { it.assistantId == latest.assistantId }?.id
-                if (latest.folderId == target) latest else latest.copy(folderId = target)
-            }
-        }
+        val chat = withLoadedSession(conversationId) { session ->
+            session.state.value.takeUnless { session.existsInDatabase }
+        } ?: return
+        if (chat.folderId == folderId) return
+        val plan = folderMove(FolderRequest(chat.assistantId, mapOf(chat.id to chat.folderId), folderId, draft = true))
+        if (plan.affected != 0 || plan.rows.singleOrNull()?.draft != true) throw FolderMoveBlocked("请在客户端确认归类")
+        folderMove(plan.request, plan)
     }
 
     /**
@@ -4462,6 +4555,9 @@ internal object NativeApprovals {
     val requests = waiting.asStateFlow()
     private val granted = mutableMapOf<Uuid, MutableMap<String, NativeTicket>>()
 
+    @Synchronized fun hasFolderTicket(id: Uuid) = waiting.value.any { it.first.chat == id && it.first.live() } ||
+        granted[id]?.values?.any { it.live() } == true
+
     @Synchronized fun begin(chat: Uuid, resume: Boolean): java.util.concurrent.ConcurrentHashMap<String, NativeTicket> {
         waiting.value = waiting.value.filterNot { it.first.chat == chat || !it.first.live() }
         granted.values.forEach { it.entries.removeAll { entry -> !entry.value.live() } }
@@ -4515,3 +4611,25 @@ internal fun replyEndPhase(reason: AgentFinishReason?): ReplyPhase = when (reaso
     AgentFinishReason.StepLimitReached -> ReplyPhase.Stopped
     else -> ReplyPhase.Unknown
 }
+
+internal data class FolderRequest(val owner: Uuid, val sources: Map<Uuid, Uuid?>, val target: Uuid?,
+    val create: String? = null, val draft: Boolean = false) {
+    val changes = sources.filterValues { create != null || it != target }
+}
+
+internal data class FolderScope(val overridden: Boolean, val primary: Uuid?, val workspaces: List<WorkspaceEntity>)
+internal data class FolderChange(val id: Uuid, val source: Folder?, val draft: Boolean,
+    val before: FolderScope, val after: FolderScope, val cwd: String? = null, val cwds: Map<String, String> = emptyMap())
+internal data class FolderPlan(val request: FolderRequest, val target: Folder?, val name: String?, val rows: List<FolderChange>) {
+    val affected get() = rows.count { it.before != it.after }
+    val skipped get() = request.sources.size - rows.size
+}
+
+internal fun Conversation.folderSafe() = parentConversationId == null && subAgentTask == null && subAgentState == null &&
+    config?.liveGuidanceEntries().isNullOrEmpty() && !isAwaitingToolApproval && messageNodes.none { node ->
+        node.messages.any { message -> message.getTools().any { !it.isExecuted } }
+    }
+
+internal fun ConversationSession.folderIdle() = movingFolder && generationSlotReserved && getJob() == null &&
+    generationRunId == null && activity.value == null && submittingMessage == null && processingStatus.value == null &&
+    inbox.state.value.let { it.items.isEmpty() && it.guidances.isEmpty() }

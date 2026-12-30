@@ -97,6 +97,10 @@ import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.Avatar
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.Folder
+import me.rerere.rikkahub.data.repository.FolderMoveBlocked
+import me.rerere.rikkahub.service.FolderRequest
+import me.rerere.rikkahub.service.FolderPlan
+import me.rerere.rikkahub.service.FolderScope
 import me.rerere.rikkahub.data.repository.ConversationRepository
 import me.rerere.rikkahub.ui.components.ai.AssistantPicker
 import me.rerere.rikkahub.ui.components.ai.WorkspaceSelectSheet
@@ -241,9 +245,8 @@ fun ChatDrawerContent(
     val bottomSheetState = rememberBottomSheetState(initialValue = SheetValue.Hidden)
 
     // 文件夹相关状态
-    var showMoveToFolderSheet by remember { mutableStateOf(false) }
-    var conversationToMoveFolder by remember { mutableStateOf<Conversation?>(null) }
-    val folderSheetState = rememberBottomSheetState(initialValue = SheetValue.Hidden)
+    var folderPick by remember(settings.assistantId) { mutableStateOf<FolderPick?>(null) }
+
     var folderToRename by remember { mutableStateOf<Folder?>(null) }
     var folderToDelete by remember { mutableStateOf<Folder?>(null) }
     var folderToBindWorkspace by remember { mutableStateOf<Folder?>(null) }
@@ -281,8 +284,7 @@ fun ChatDrawerContent(
         showMoveToAssistantSheet = true
     }
     val onMoveConversationToFolder: (Conversation) -> Unit = {
-        conversationToMoveFolder = it
-        showMoveToFolderSheet = true
+        folderPick = FolderPick(settings.assistantId, listOf(it))
     }
     val onDeleteSelectedConversations: (List<Conversation>) -> Unit = { list ->
         scope.launch {
@@ -472,6 +474,7 @@ fun ChatDrawerContent(
                 onPin = onPinConversation,
                 onMoveToAssistant = onMoveConversationToAssistant,
                 onMoveToFolder = onMoveConversationToFolder,
+                onBatchFolder = { chats, done -> folderPick = FolderPick(settings.assistantId, chats, done = done) },
                 onRenameFolder = renameFolder,
                 onDeleteFolder = deleteFolder,
                 onBindFolderWorkspace = bindFolder,
@@ -559,100 +562,8 @@ fun ChatDrawerContent(
         )
     }
 
-    // 移动到文件夹 Bottom Sheet
-    if (showMoveToFolderSheet) {
-        val doMove: (Uuid?) -> Unit = { folderId ->
-            conversationToMoveFolder?.let { conversation ->
-                drawerVm.moveConversationToFolder(conversation.id, folderId)
-                scope.launch {
-                    folderSheetState.hide()
-                    showMoveToFolderSheet = false
-                    conversationToMoveFolder = null
-                }
-            }
-        }
-        ModalBottomSheet(
-            onDismissRequest = {
-                showMoveToFolderSheet = false
-                conversationToMoveFolder = null
-            },
-            sheetState = folderSheetState
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(max = 400.dp)
-                    .padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Text(
-                    text = stringResource(R.string.chat_page_move_to_folder),
-                    style = MaterialTheme.typography.titleLarge,
-                    modifier = Modifier.padding(bottom = 8.dp)
-                )
-
-                // 移出文件夹（未归类）
-                Surface(
-                    onClick = { doMove(null) },
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = MaterialTheme.shapes.medium,
-                    color = if (conversationToMoveFolder?.folderId == null) {
-                        MaterialTheme.colorScheme.surfaceVariant
-                    } else {
-                        MaterialTheme.colorScheme.surface
-                    },
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(16.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
-                        Icon(HugeIcons.Folder01, null)
-                        Text(
-                            text = stringResource(R.string.chat_page_remove_from_folder),
-                            style = MaterialTheme.typography.titleMedium,
-                        )
-                    }
-                }
-
-                LazyColumn(
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    items(folders) { folder ->
-                        val isCurrent = folder.id == conversationToMoveFolder?.folderId
-                        Surface(
-                            onClick = { doMove(folder.id) },
-                            modifier = Modifier.fillMaxWidth(),
-                            shape = MaterialTheme.shapes.medium,
-                            color = if (isCurrent) {
-                                MaterialTheme.colorScheme.surfaceVariant
-                            } else {
-                                MaterialTheme.colorScheme.surface
-                            },
-                            tonalElevation = if (isCurrent) 2.dp else 0.dp
-                        ) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(16.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(12.dp)
-                            ) {
-                                Icon(HugeIcons.Folder01, null)
-                                Text(
-                                    text = folder.name,
-                                    style = MaterialTheme.typography.titleMedium,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-        }
+    folderPick?.let { pick ->
+        FolderPicker(pick, folders, drawerVm::folderMove) { folderPick = null }
     }
 
     // 重命名文件夹对话框
@@ -1230,6 +1141,121 @@ private fun AssistantItem(
                     )
                 }
             }
+        }
+    }
+}
+
+internal class FolderPick(
+    val owner: Uuid,
+    chats: List<Conversation>,
+    val draft: Boolean = false,
+    val create: Boolean = false,
+    val initial: Uuid? = null,
+    val previewInitial: Boolean = false,
+    val done: () -> Unit = {},
+) {
+    val sources = chats.associate { it.id to it.folderId }
+}
+
+private fun FolderScope.label(): String {
+    val scope = if (overridden) "文件夹" else "会话"
+    return scope + " · " + workspaces.joinToString("、") {
+        (if (it.id == primary?.toString()) "主：" else "") + it.name + " [" + it.id.take(8) + "]"
+    }.ifEmpty { "无工作区" }
+}
+
+@Composable
+internal fun FolderPicker(
+    pick: FolderPick,
+    folders: List<Folder>,
+    move: suspend (FolderRequest, FolderPlan?) -> FolderPlan,
+    close: () -> Unit,
+) = key(pick) {
+    val scope = rememberCoroutineScope()
+    val toast = LocalToaster.current
+    var editing by remember { mutableStateOf(pick.create) }
+    var name by remember { mutableStateOf("") }
+    var error by remember { mutableStateOf<String?>(null) }
+    var busy by remember { mutableStateOf(false) }
+    val sheet = rememberBottomSheetState(initialValue = SheetValue.Hidden)
+    var preview by remember { mutableStateOf<FolderPlan?>(null) }
+    fun submit(target: Uuid?, create: String? = null, plan: FolderPlan? = null) {
+        if (busy) return
+        busy = true
+        error = null
+        scope.launch {
+            val result = try {
+                move(FolderRequest(pick.owner, pick.sources, target, create, pick.draft), plan)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                preview = null
+                error = (e as? FolderMoveBlocked)?.message ?: "未能核实移动结果，请检查归类后重试"
+                return@launch
+            } finally {
+                busy = false
+            }
+            when {
+                result.rows.isEmpty() -> error = "已在目标位置，无需移动"
+                plan == null -> preview = result
+                else -> {
+                    pick.done()
+                    close()
+                    toast.show(if (result.rows.any { it.draft }) "已选择，首次保存会话时归类"
+                        else "已移动 ${result.rows.size} 条，跳过 ${result.skipped} 条")
+                }
+            }
+        }
+    }
+    LaunchedEffect(pick) { if (pick.previewInitial) submit(pick.initial) }
+    ModalBottomSheet(onDismissRequest = { if (!busy) close() else scope.launch { sheet.show() } }, sheetState = sheet) {
+        val plan = preview
+        val scroll = key(plan, editing, error) { androidx.compose.foundation.lazy.rememberLazyListState() }
+        LazyColumn(Modifier.fillMaxWidth().heightIn(max = 440.dp).padding(horizontal = 16.dp), state = scroll) {
+            item {
+                Text("移动到文件夹 · ${pick.sources.size}", style = MaterialTheme.typography.titleMedium)
+                error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                if (busy) Text("正在核对…")
+            }
+            if (plan != null) {
+                item {
+                    Text(plan.name?.let { "新建并选中：$it" } ?: plan.target?.let { "移入：${it.name}" } ?: "移出到未归类")
+                    Text("移动 ${plan.rows.size} 条 · 已在目标 ${plan.skipped} 条 · 工作区变化 ${plan.affected} 条")
+                    if (plan.affected > 0) Text("文件夹绑定会覆盖会话工作区；移出或进入无绑定文件夹会恢复自身配置。后续工具可访问范围可能扩大，不沿用旧审批。",
+                        color = MaterialTheme.colorScheme.error)
+                }
+                val groups = plan.rows.filter { it.before != it.after }.groupingBy { it.before to it.after }.eachCount()
+                groups.forEach { (pair, count) ->
+                    item { Text("$count 条：${pair.first.label()} → ${pair.second.label()}", style = MaterialTheme.typography.bodySmall) }
+                }
+                item {
+                    TextButton(enabled = !busy, onClick = { submit(plan.request.target, plan.request.create, plan) }) {
+                        Text(if (plan.affected > 0) "确认变更工作区并移动" else "确认移动")
+                    }
+                    TextButton(enabled = !busy, onClick = { preview = null }) { Text("重新选择") }
+                }
+            } else if (editing) {
+                item {
+                    OutlinedTextField(value = name, onValueChange = { name = it; error = null }, enabled = !busy,
+                        singleLine = true, label = { Text("文件夹名称") }, modifier = Modifier.fillMaxWidth())
+                    TextButton(enabled = !busy && name.isNotBlank(), onClick = { submit(null, name) }) { Text("新建并选中 · 预览") }
+                    TextButton(enabled = !busy, onClick = { editing = false; error = null }) { Text("返回列表") }
+                }
+            } else {
+                item { TextButton(enabled = !busy, onClick = { editing = true; error = null }) { Text("＋ 新建文件夹") } }
+                val options = folders.filter { it.assistantId == pick.owner }
+                items(listOf<Folder?>(null) + options) { folder ->
+                    val current = pick.sources.values.count { it == folder?.id }
+                    val label = folder?.name ?: "移出到未归类"
+                    Row(Modifier.fillMaxWidth().clickable(enabled = !busy && current < pick.sources.size) { submit(folder?.id) }
+                        .heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Icon(HugeIcons.Folder01, null)
+                        Text(label, Modifier.weight(1f).padding(horizontal = 8.dp), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        if (current > 0) Text("已有 $current", style = MaterialTheme.typography.labelSmall)
+                    }
+                }
+            }
+            item { TextButton(enabled = !busy, onClick = close) { Text(stringResource(R.string.chat_page_cancel)) } }
         }
     }
 }

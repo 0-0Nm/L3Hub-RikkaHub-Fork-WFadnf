@@ -94,6 +94,7 @@ internal fun ColumnScope.ConversationSectionList(
     onRenameFolder: (Uuid) -> Unit = {},
     onDeleteFolder: (Uuid) -> Unit = {},
     onBindFolderWorkspace: (Uuid) -> Unit = {},
+    onBatchFolder: (List<Conversation>, () -> Unit) -> Unit = { _, _ -> },
     onDeleteSelected: (List<Conversation>) -> Unit = {},
     onPinSelected: (List<Conversation>) -> Unit = {},
     scopeReady: Boolean = true,
@@ -260,6 +261,13 @@ internal fun ColumnScope.ConversationSectionList(
         AnimatedVisibility(visible = selectionMode) {
             SelectionBar(
                 count = selectedIds.size,
+                onFolder = if (selectedIds.isEmpty()) null else ({
+                    val selected = selectedConversations()
+                    if (selected.size == selectedIds.size) onBatchFolder(selected) {
+                        selectedIds.clear()
+                        selectionMode = false
+                    }
+                }),
                 onPin = {
                     onPinSelected(selectedConversations())
                     selectedIds.clear()

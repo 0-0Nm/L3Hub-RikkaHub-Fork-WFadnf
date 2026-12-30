@@ -1120,7 +1120,10 @@ private fun ChatPageContent(
         }
     }
     var showDeleteConfirm by remember { mutableStateOf(false) }
-    var showCreateFolderDialog by remember { mutableStateOf(false) }
+    var folderPick by remember(conversation.id, conversation.assistantId) { mutableStateOf<FolderPick?>(null) }
+    fun pickFolder(create: Boolean = false, initial: Uuid? = null, direct: Boolean = false) {
+        folderPick = FolderPick(conversation.assistantId, listOf(conversation), true, create, initial, direct)
+    }
     // 顶栏「详情」展开状态：面板挂在顶栏下面，展开时把聊天内容整体往下让
     var showDetails by rememberSaveable { mutableStateOf(false) }
     var showFilesSheet by remember { mutableStateOf(false) }
@@ -1198,7 +1201,7 @@ private fun ChatPageContent(
     var chatPageMenuOpen by remember { mutableStateOf(false) }
     val topBarOverlayOpen = drawerOpen || chatModelFolderMenuOpen || chatPageMenuOpen ||
         showDetails || showFilesSheet || showTaskTree || showUsageSheet || showBackgroundTasks ||
-        busySendSnapshot != null || showCompressAndSendDialog || showCreateFolderDialog ||
+        busySendSnapshot != null || showCompressAndSendDialog || folderPick != null ||
         showDeleteConfirm || (!threePane && chatModelListState.visible)
     val topBarCollapsed = chatTopBarHidden && !topBarOverlayOpen && topBarMode != "always"
     var planExpanded by rememberSaveable(conversation.id) { mutableStateOf(false) }
@@ -1736,8 +1739,8 @@ private fun ChatPageContent(
                         onPlanTransfer = if (conversation.parentConversationId == null) ({ showPlanTransfer = true }) else null,
                         onShowTaskTree = { openPane(ChatSidePane.TaskTree) },
                         onShowModelPicker = { openPane(ChatSidePane.ModelPicker) },
-                        onSelectFolder = vm::updateFolder,
-                        onCreateFolder = { showCreateFolderDialog = true },
+                        onSelectFolder = { pickFolder(initial = it, direct = true) },
+                        onCreateFolder = { pickFolder(create = true) },
                         onLab = { labDialog = true },
                         onShowOverview = { switchReadingMode(true) },
                         onExport = {
@@ -2025,6 +2028,9 @@ private fun ChatPageContent(
                     ) + fadeOut(),
                 ) {
                     ConversationDetailsPanel(
+                        folderLabel = conversationFolders.firstOrNull { it.id == conversation.folderId }?.name
+                            ?: stringResource(R.string.chat_page_folder_unfiled),
+                        onFolder = { pickFolder() },
                         assistant = assistant,
                         model = currentChatModel,
                         settings = setting,
@@ -2075,6 +2081,9 @@ private fun ChatPageContent(
             ) { pane ->
                 when (pane) {
                     ChatSidePane.Details -> ConversationDetailsPanel(
+                        folderLabel = conversationFolders.firstOrNull { it.id == conversation.folderId }?.name
+                            ?: stringResource(R.string.chat_page_folder_unfiled),
+                        onFolder = { pickFolder() },
                         assistant = assistant,
                         model = currentChatModel,
                         settings = setting,
@@ -2349,37 +2358,8 @@ private fun ChatPageContent(
             )
         }
 
-        if (showCreateFolderDialog) {
-            var folderName by remember { mutableStateOf("") }
-            AnimatedAlertDialog(
-                onDismissRequest = { showCreateFolderDialog = false },
-                title = { Text(stringResource(R.string.chat_page_create_folder)) },
-                text = {
-                    OutlinedTextField(
-                        value = folderName,
-                        onValueChange = { folderName = it },
-                        modifier = Modifier.fillMaxWidth(),
-                        singleLine = true,
-                        placeholder = { Text(stringResource(R.string.chat_page_folder_name)) },
-                    )
-                },
-                confirmButton = {
-                    TextButton(
-                        onClick = {
-                            vm.createFolder(folderName)
-                            showCreateFolderDialog = false
-                        },
-                        enabled = folderName.isNotBlank(),
-                    ) {
-                        Text(stringResource(R.string.chat_page_save))
-                    }
-                },
-                dismissButton = {
-                    TextButton(onClick = { showCreateFolderDialog = false }) {
-                        Text(stringResource(R.string.chat_page_cancel))
-                    }
-                },
-            )
+        folderPick?.let { pick ->
+            FolderPicker(pick, conversationFolders, vm::folderMove) { folderPick = null }
         }
 
         RikkaConfirmDialog(

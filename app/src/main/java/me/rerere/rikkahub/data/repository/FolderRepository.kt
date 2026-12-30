@@ -187,3 +187,12 @@ private fun Folder.toEntity(): FolderEntity = FolderEntity(
     workspaceId = workspaceId?.toString().orEmpty(),
     workspaceIds = encodeIds(workspaceIds),
 )
+
+internal fun checkedFolderName(name: String, siblings: List<String>): String {
+    val trimmed = name.trim()
+    if (trimmed.isBlank()) throw FolderMoveBlocked("请输入文件夹名称")
+    if (siblings.any { it.trim().equals(trimmed, ignoreCase = true) }) throw FolderMoveBlocked("该助手已有同名文件夹")
+    return trimmed
+}
+
+internal class FolderMoveBlocked(message: String) : IllegalStateException(message)

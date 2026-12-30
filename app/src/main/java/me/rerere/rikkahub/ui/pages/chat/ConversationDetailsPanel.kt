@@ -86,10 +86,12 @@ internal sealed interface RequestPreviewUiState {
  * 顶栏下方展开的会话详情：当前会话固定下来的模型与推理等级、
  * 实际注册进这次会话的工具（本地工具、记忆、搜索、工作区、技能、MCP），以及绑定的工作区。
  *
- * 这里只做展示，改动仍走各自原来的入口。
+ * 文件夹复用侧栏选择器，其余设置仍走原入口。
  */
 @Composable
 internal fun ConversationDetailsPanel(
+    folderLabel: String,
+    onFolder: () -> Unit,
     assistant: Assistant,
     model: Model?,
     settings: Settings,
@@ -218,6 +220,9 @@ internal fun ConversationDetailsPanel(
                     label = stringResource(R.string.chat_page_details_assistant),
                     value = assistant.name.ifBlank { stringResource(R.string.chat_page_details_no_assistant) },
                 )
+                me.rerere.rikkahub.ui.terminal.TextButton(onClick = onFolder) {
+                    Text("文件夹：$folderLabel", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
                 DetailLine(label = stringResource(R.string.chat_page_details_model), value = modelName)
                 DetailLine(
                     label = stringResource(R.string.chat_page_details_reasoning),

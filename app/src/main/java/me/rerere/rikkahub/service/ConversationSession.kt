@@ -520,6 +520,43 @@ class ConversationSession(
     internal val hasGenerationWork: Boolean
         @Synchronized get() = _generationJob.value != null || generationSlotReserved
 
+    // Initialization -> write -> brief session monitor. Never wait on another chat.
+    @Volatile internal var movingFolder = false
+        private set
+
+    internal fun holdFolder(): Boolean {
+        if (!initializationMutex.tryLock()) return false
+        if (writeMutex.tryLock()) {
+            synchronized(this) {
+                if (!hasGenerationWork && activeJobs.isEmpty()) {
+                    movingFolder = true
+                    generationSlotReserved = true
+                    return true
+                }
+            }
+            writeMutex.unlock()
+        }
+        initializationMutex.unlock()
+        return false
+    }
+
+    internal fun publishFolder(target: Uuid?) = synchronized(this) {
+        if (isInitialized) {
+            val before = state.value
+            val after = update { it.copy(folderId = target) }
+            if (lastWritten === before) lastWritten = after
+        }
+    }
+
+    internal fun releaseFolder() {
+        synchronized(this) {
+            movingFolder = false
+            generationSlotReserved = false
+        }
+        writeMutex.unlock()
+        initializationMutex.unlock()
+    }
+
     // 自动压缩已经为哪条回复试过；压缩失败后不再为同一条回复反复重试
     @Volatile
     var autoCompressedReplyId: Uuid? = null
