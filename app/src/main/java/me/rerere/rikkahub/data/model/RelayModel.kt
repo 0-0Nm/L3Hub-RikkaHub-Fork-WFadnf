@@ -62,6 +62,7 @@ internal data class RelaySelection(
     val books: Set<Uuid>,
     val skippedBooks: Int,
     val skippedSkills: Int,
+    val skippedServers: Int = 0,
 ) {
     fun applyTo(target: Conversation) = target.copy(config = config, lorebookIds = books)
 
@@ -86,5 +87,56 @@ internal fun Conversation.relaySelection(settings: Settings, catalog: () -> List
     val counts = if (requested.isEmpty()) emptyMap() else catalog().groupingBy { it }.eachCount()
     val skills = requested.filterTo(linkedSetOf()) { it.isNotBlank() && counts[it] == 1 }
     return RelaySelection(isolated.copy(enabledSkills = skills), books,
-        bound.lorebookIds.size - books.size, requested.size - skills.size)
+        bound.lorebookIds.size - books.size, requested.size - skills.size,
+        (config?.mcpServers ?: checkNotNull(settings.getAssistantById(assistantId)).mcpServers).size - isolated.mcpServers.size)
 }
+
+// Compare identities, not just counts. Nothing from the draft or a provider goes into the notice.
+internal fun RelaySelection.receipt(rows: List<TodoItem>, carry: Boolean, stored: Conversation?): String {
+    if (stored == null) return "携带未核验"
+    val actual = stored.config ?: return "配置缺失 · 携带未核验"
+    if (!actual.relayIsolated || actual.modelRoute != config.modelRoute || actual.chatModelId != config.chatModelId ||
+        actual.dispatchToolLimit != config.dispatchToolLimit) return "配置不符 · 携带未核验"
+    val plan = when {
+        stored.todos != (if (carry) rows else emptyList()) -> if (stored.todos.isEmpty()) "缺失" else "不符"
+        rows.isEmpty() -> "无内容"
+        !carry -> "未选"
+        else -> "${stored.todos.size}项"
+    }
+    fun selection(expected: Set<*>, found: Set<*>, skipped: Int): String {
+        val missing = expected.count { it !in found }
+        return when {
+            found.any { it !in expected } -> "不符"
+            missing > 0 -> "${found.size}（缺失$missing）"
+            found.isEmpty() && skipped == 0 -> "未选"
+            else -> found.size.toString()
+        } + if (skipped > 0) "（不可用$skipped）" else ""
+    }
+    return "清单$plan · 配置：MCP ${selection(config.mcpServers, actual.mcpServers, skippedServers)}" +
+        " · 技能 ${selection(config.enabledSkills, actual.enabledSkills, skippedSkills)}" +
+        " · 世界书 ${selection(books, stored.lorebookIds, skippedBooks)}"
+}
+
+internal class RelayNotice(val source: Uuid, val target: Uuid, val summary: String, val existing: Boolean) {
+    val started = System.nanoTime()
+    fun label(atTarget: Boolean): String {
+        val state = if (existing) "已有接力" else if (atTarget) "已接力" else "已创建"
+        return state + (if (atTarget) "" else " · 未跳转") + " · " + summary
+    }
+}
+
+// Only a short-lived delivery queue; never use a UI notice to authorize or retry a write.
+internal class RelayMailbox {
+    private val pending = kotlinx.coroutines.flow.MutableStateFlow<List<RelayNotice>>(emptyList())
+    val events: kotlinx.coroutines.flow.StateFlow<List<RelayNotice>> = pending
+    @Synchronized fun post(item: RelayNotice) {
+        pending.value = pending.value.filter { it.target != item.target }.takeLast(15) + item
+    }
+    @Synchronized fun take(item: RelayNotice, page: Uuid): String? {
+        if (item !in pending.value || (page != item.target && page != item.source)) return null
+        pending.value = pending.value - item
+        if (System.nanoTime() - item.started > 120_000_000_000L) return null
+        return item.label(page == item.target)
+    }
+}
+internal val relayMailbox = RelayMailbox()

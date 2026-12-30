@@ -4,6 +4,40 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class HandoverNoteTest {
+    @Test fun receiptComparesPersistedReferencesAndKeepsDraftSeparate() {
+        val id = kotlin.uuid.Uuid.random()
+        val rows = listOf(TodoItem("sensitive"))
+        val config = ConversationConfig(relayIsolated = true, mcpServers = setOf(id), enabledSkills = setOf("private"))
+        val selection = RelaySelection(config, setOf(id), 0, 1, 2)
+        val target = Conversation(assistantId = id, messageNodes = emptyList(), config = config, todos = rows, lorebookIds = setOf(id))
+        val summary = selection.receipt(rows, true, target)
+        assertEquals("清单1项 · 配置：MCP 1（不可用2） · 技能 1（不可用1） · 世界书 1", summary)
+        assertEquals("携带未核验", selection.receipt(rows, true, null))
+        assertTrue(selection.receipt(rows, true, target.copy(config = null)).contains("配置缺失"))
+        val empty = target.copy(todos = emptyList(), lorebookIds = emptySet())
+        assertTrue(selection.receipt(rows, false, empty).startsWith("清单未选"))
+        assertTrue(selection.receipt(emptyList(), false, empty).startsWith("清单无内容"))
+        assertTrue(selection.receipt(rows, true, empty).contains("清单缺失"))
+        assertTrue(selection.receipt(rows, true, empty).contains("世界书 0（缺失1）"))
+        val changed = target.copy(config = config.copy(enabledSkills = setOf("other")))
+        assertTrue(selection.receipt(rows, true, changed).contains("技能 不符"))
+    }
+
+    @Test fun onlyMatchingPageConsumesOnceIncludingNoJump() {
+        val source = kotlin.uuid.Uuid.random()
+        val target = kotlin.uuid.Uuid.random()
+        val box = RelayMailbox()
+        val item = RelayNotice(source, target, "清单未选", false)
+        assertNull(box.take(item, target))
+        box.post(item)
+        assertNull(box.take(item, kotlin.uuid.Uuid.random()))
+        assertEquals("已接力 · 清单未选", box.take(item, target))
+        assertNull(box.take(item, source))
+        box.post(item)
+        assertEquals("已创建 · 未跳转 · 清单未选", box.take(item, source))
+        assertNull(box.take(item, target))
+    }
+
     @Test fun relayPlanDefaultsOverridesAndOldReservations() {
         val rows = listOf(TodoItem("task"))
         val old = RelayPolicy()

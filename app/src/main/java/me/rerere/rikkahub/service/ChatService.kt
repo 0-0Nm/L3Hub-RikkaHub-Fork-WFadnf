@@ -144,6 +144,9 @@ import me.rerere.rikkahub.data.model.getStoredAssistantOf
 import me.rerere.rikkahub.data.model.insertContextCheckpoint
 import me.rerere.rikkahub.data.model.isAwaitingToolApproval
 import me.rerere.rikkahub.data.model.RelaySelection
+import me.rerere.rikkahub.data.model.RelayNotice
+import me.rerere.rikkahub.data.model.receipt
+import me.rerere.rikkahub.data.model.relayMailbox
 import me.rerere.rikkahub.data.ai.tools.relayPolicy
 import me.rerere.rikkahub.data.model.relaySelection
 import me.rerere.rikkahub.data.skills.SkillManager
@@ -3333,6 +3336,10 @@ class ChatService(
                         if (phase == done) editor.putString(owner, key)
                         check(editor.commit()) { "接力记录写入失败，请按原内容重试" }
                     }
+                    fun announce(stored: Conversation?, existingTarget: Boolean) {
+                        val summary = resolved.receipt(source.todos, copyPlan, stored)
+                        relayMailbox.post(RelayNotice(source.id, id, summary, existingTarget))
+                    }
                     // A lookup error is NOT proof of absence. Never touch a published composer.
                     val existing = try { conversationRepo.getConversationSummary(id) } catch (e: CancellationException) { throw e } catch (_: Exception) { throw RelayUnresolved(id) }
                     if (existing != null) {
@@ -3345,6 +3352,7 @@ class ChatService(
                             existing.config?.dispatchToolLimit == selection.dispatchToolLimit && existing.config?.mcpServers == selection.mcpServers
                         )) throw RelayUnresolved(id)
                         try { record406(done) } catch (_: Exception) { throw RelayUnresolved(id) }
+                        announce(existing, true)
                         return@withContext id
                     }
                     requireRelay(state != done, "目标会话已删除，不能重复创建同一份接力")
@@ -3396,6 +3404,9 @@ class ChatService(
                             if (findRelay(source.id, id) != id) throw RelayUnresolved(id)
                             record406(done)
                         } catch (_: Exception) { throw RelayUnresolved(id) }
+                        // Already committed and linked. A failed optional read must not trigger another create.
+                        val stored = try { conversationRepo.getConversationSummary(id) } catch (_: Exception) { null }
+                        announce(stored, false)
                         id
                     }
                 }

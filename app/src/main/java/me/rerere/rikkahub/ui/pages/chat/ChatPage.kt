@@ -1162,6 +1162,7 @@ private fun ChatPageContent(
             catch (_: Exception) { toaster.show("暂时无法核对接力记录", type = ToastType.Error) }
         }
     }
+    if (!showHandover) RelayFeedback(conversation.id) { toaster.show(it, duration = 6500.milliseconds) }
     if (showHandover) androidx.compose.runtime.key(conversation.id) {
         HandoverDialog(conversation, assistantName = assistant.name,
             blocked = loadingJob != null || sessionActivity != null || messageQueue.items.isNotEmpty() ||

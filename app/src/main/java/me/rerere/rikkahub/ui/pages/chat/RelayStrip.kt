@@ -37,7 +37,9 @@ internal fun relayPreview(source: Conversation): RelayPreview {
                 val selection = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                     source.relaySelection(current) { manager.listSkills().map { it.name } }
                 }
-                RelayPreview(selection.summary(), selection)
+                RelayPreview("MCP ${selection.config.mcpServers.size}" +
+                    (if (selection.skippedServers > 0) "（不可用 ${selection.skippedServers}）" else "") +
+                    " · " + selection.summary(), selection)
             } catch (e: CancellationException) { throw e }
             catch (_: Exception) { RelayPreview("无法核对模型或扩展，请检查后重新预览") }
         }.value
@@ -114,11 +116,11 @@ internal fun RelayStrip(source: Conversation, tokens: Int?, capacity: Int?, assi
             try {
                 val id = create(source, "含 AI 候选，需独立核对。\n" + handoverText(proposal.fields), plan, proposal.title, checkNotNull(extensions.selection))
                 val navigate = safe(automatic)
+                HandoverCandidates.drop(source.id, proposal)
                 if (navigate) {
                     try { open(id) } catch (e: CancellationException) { throw e }
-                    catch (_: Exception) { proposal.uncertain(id); return@launch }
+                    catch (_: Exception) { /* confirmed target; source page consumes the notice */ }
                 }
-                HandoverCandidates.drop(source.id, proposal)
             } catch (e: CancellationException) { proposal.uncertain(); throw e }
             catch (e: me.rerere.rikkahub.service.RelayBlocked) { proposal.blocked(e.reason) }
             catch (e: me.rerere.rikkahub.service.RelayUnresolved) { proposal.uncertain(e.target) }
@@ -262,6 +264,25 @@ internal fun RelayOptions(close: () -> Unit) {
                     Text("按上次请求用量准备本地摘要；提醒不会中断生成，也不会触发接力。", style = MaterialTheme.typography.bodySmall)
                 }
             }
+        }
+    }
+}
+
+@Composable
+internal fun RelayFeedback(page: Uuid, display: (String) -> Unit) {
+    val queue by relayMailbox.events.collectAsState()
+    val owner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    val state by owner.lifecycle.currentStateFlow.collectAsState()
+    val window = androidx.compose.ui.platform.LocalWindowInfo.current
+    val focused = window.isWindowFocused
+    val latest by rememberUpdatedState(display)
+    val event = queue.firstOrNull { it.target == page } ?: queue.firstOrNull { it.source == page } ?: return
+    LaunchedEffect(event, page, state, focused) {
+        if (!focused || state != androidx.lifecycle.Lifecycle.State.RESUMED) return@LaunchedEffect
+        // Give navigation precedence. A retained but invisible source must not eat the target's notice.
+        if (event.source == page) kotlinx.coroutines.delay(1800L)
+        if (window.isWindowFocused && owner.lifecycle.currentState == androidx.lifecycle.Lifecycle.State.RESUMED) {
+            relayMailbox.take(event, page)?.let { latest(it) }
         }
     }
 }
