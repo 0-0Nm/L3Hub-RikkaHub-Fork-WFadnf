@@ -4,6 +4,8 @@ import me.rerere.ai.core.MessageRole
 import me.rerere.ai.ui.ToolApprovalState
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkahub.data.ai.executionAnchor
+import me.rerere.rikkahub.service.sameExecutionContext
 import me.rerere.rikkahub.service.nativeApprovalLive
 import me.rerere.rikkahub.service.sameOperation
 import org.junit.Assert.assertEquals
@@ -14,6 +16,45 @@ import org.junit.Test
 import kotlin.uuid.Uuid
 
 class ConversationMessagesTest {
+    @Test fun foregroundSelectionDoesNotMoveAuthority() {
+        val a = Assistant()
+        val b = Assistant()
+        val base = me.rerere.rikkahub.data.datastore.Settings(assistantId = a.id, assistants = listOf(a, b))
+        val switched = base.copy(assistantId = b.id)
+        fun failure(next: me.rerere.rikkahub.data.datastore.Settings, auto: Boolean = false) =
+            me.rerere.rikkahub.service.approvalSettingsFailure(base, next, a, "workspace_read_file", auto)
+        for (auto in listOf(true, false)) {
+            assertNull(failure(base, auto))
+            assertNull(failure(switched, auto))
+            assertEquals("助手身份失效", failure(switched.copy(assistants = listOf(b)), auto))
+            assertEquals("助手身份失效", failure(switched.copy(assistants = listOf(a, a, b)), auto))
+            assertEquals("助手权限变化", failure(switched.copy(assistants = listOf(a.copy(planMode = !a.planMode), b)), auto))
+            assertEquals("模型或路由变化", failure(switched.copy(chatModelId = Uuid.random()), auto))
+        }
+    }
+
+    @Test fun selectedUserSurvivesOnlyMetadataAndSteering() {
+        val human = UIMessage.user("[checkpoint] 子代理通知")
+        val node = human.toMessageNode()
+        val cfg = ConversationConfig()
+        val a = conversationOf(node).copy(config = cfg)
+        fun same(c: Conversation) = a.sameExecutionContext(c, toolAdmission = true)
+        val checkpoint = UIMessage.user("same").copy(isContextCheckpoint = true).toMessageNode()
+        val notice = UIMessage.user("same").copy(isSubAgentNotice = true).toMessageNode()
+        val tail = a.copy(messageNodes = listOf(node, checkpoint, notice))
+        assertEquals(node.id to human.id, tail.executionAnchor())
+        assertTrue(same(tail.copy(config = cfg.copy(liveGuidance = LiveGuidance(content = "guide")))))
+        assertTrue(!same(tail.copy(messageNodes = tail.messageNodes + UIMessage.user("same").toMessageNode())))
+        assertTrue(!same(a.copy(messageNodes = listOf(node.copy(messages = listOf(human, UIMessage.user("same")), selectIndex = 1)))))
+        assertTrue(!same(a.copy(id = Uuid.random())))
+        assertTrue(!same(a.copy(assistantId = Uuid.random())))
+        assertTrue(!same(a.copy(workspaceCwd = "/other")))
+        assertTrue(!same(a.copy(config = cfg.copy(workspaceIds = setOf(Uuid.random())))))
+        assertTrue(!same(a.copy(config = cfg.copy(dispatchToolLimit = emptySet()))))
+        assertTrue(!same(a.copy(config = cfg.copy(mcpServers = setOf(Uuid.random())))))
+        assertTrue(!same(a.copy(config = cfg.copy(modelRoute = "changed"))))
+    }
+
     @Test fun onlyKnownNativeAutoIgnoresMcpChurn() {
         val server = me.rerere.rikkahub.data.ai.mcp.McpServerConfig.SseTransportServer()
         val owner = Assistant(mcpServers = setOf(server.id))

@@ -54,6 +54,7 @@ import me.rerere.rikkahub.data.datastore.findProvider
 import me.rerere.rikkahub.data.model.ArchivedLiveGuidance
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.Conversation
+import me.rerere.rikkahub.data.model.ConversationConfig
 import me.rerere.rikkahub.data.model.MemoryFile
 import me.rerere.rikkahub.data.model.PromptInjection
 import me.rerere.rikkahub.data.model.TodoItem
@@ -74,6 +75,22 @@ import kotlin.uuid.Uuid
 
 private const val TAG = "ChatRequestFactory"
 
+// Bind both the selected user variant and its node. Never classify by message text.
+internal fun Conversation.executionAnchor(): Pair<Uuid, Uuid>? {
+    for (i in messageNodes.indices.reversed()) {
+        val node = messageNodes[i]
+        val m = node.currentMessage
+        if (m.role == me.rerere.ai.core.MessageRole.USER && !m.isContextCheckpoint && !m.isSubAgentNotice)
+            return node.id to m.id
+    }
+    return null
+}
+
+internal fun ConversationConfig?.executionConfig(independent: Boolean) = this?.let {
+    it.copy(mcpServers = if (independent) emptySet() else it.mcpServers,
+        liveGuidance = null, liveGuidances = emptyList(), liveGuidanceArchive = emptyList())
+}
+
 /**
  * 一轮对话的请求上下文，按会话固定的配置解析一次。
  *
@@ -85,7 +102,8 @@ class ToolScope(
     val parent: Uuid?,
     val task: String?,
     val prompt: String?,
-    val userMessage: Uuid?,
+    val userAnchor: Pair<Uuid, Uuid>?,
+    val modes: Set<Uuid>, val lorebooks: Set<Uuid>,
     val settings: Settings,
     val assistant: Assistant,
     val model: Model,
@@ -150,21 +168,21 @@ class ChatRequestFactory(
 
     internal suspend fun scopeFailure(scope: ToolScope, chat: Conversation, name: String, fallback: Boolean,
         independent: Boolean = false): String? {
-        if (chat.id != scope.chatId || chat.parentConversationId != scope.parent || chat.subAgentTask != scope.task ||
-            chat.customSystemPrompt != scope.prompt || chat.currentMessages.lastOrNull {
-                it.role == me.rerere.ai.core.MessageRole.USER
-            }?.id != scope.userMessage) return "任务变化"
+        if (chat.id != scope.chatId || chat.parentConversationId != scope.parent) return "执行身份变化"
+        if (chat.subAgentTask != scope.task) return "子任务变化"
+        if (chat.customSystemPrompt != scope.prompt || chat.modeInjectionIds != scope.modes ||
+            chat.lorebookIds != scope.lorebooks) return "会话指令变化"
+        if (chat.executionAnchor() != scope.userAnchor) return "用户轮次或分支变化"
         val binding = folderRepository.workspaceBindingOf(chat)
         if (scope.folder != chat.folderId || scope.binding != binding) return "工作区绑定变化"
         val assistant = scope.settings.getAssistantOf(chat).withWorkspaceBinding(binding)
         val checked = if (independent) assistant.copy(mcpServers = scope.assistant.mcpServers) else assistant
-        if (checked != scope.assistant || assistant.allWorkspaceIds.toList() != scope.assistant.allWorkspaceIds.toList() ||
-            scope.settings.getChatModelOf(chat) != scope.model || scope.config?.copy(
-                liveGuidance = null, liveGuidances = emptyList(), liveGuidanceArchive = emptyList()
-            ) != chat.config?.let { current -> current.copy(
-                mcpServers = if (independent) scope.config?.mcpServers.orEmpty() else current.mcpServers,
-                liveGuidance = null, liveGuidances = emptyList(), liveGuidanceArchive = emptyList()) }
-        ) return "会话权限变化"
+        if (assistant.allWorkspaceIds.toList() != scope.assistant.allWorkspaceIds.toList()) return "工作区绑定变化"
+        if (scope.settings.getChatModelOf(chat) != scope.model || scope.config?.modelRoute != chat.config?.modelRoute ||
+            scope.config?.chatModelId != chat.config?.chatModelId) return "模型或路由变化"
+        if (!independent && scope.config?.mcpServers != chat.config?.mcpServers) return "MCP 权限变化"
+        if (scope.config.executionConfig(independent) != chat.config.executionConfig(independent)) return "会话工具配置变化"
+        if (checked != scope.assistant) return "助手权限变化"
         if (chat.effectiveWorkspaceCwds(assistant) != scope.cwd) return "工作目录变化"
         // Rebuild the local registration without discovering/validating unrelated MCP tools.
         val count = chatToolFactory.createTools(
@@ -191,9 +209,8 @@ class ChatRequestFactory(
         val provider = model.findProvider(settings.providers) ?: error("Provider not found")
         val workspaceCwds = conversation.effectiveWorkspaceCwds(assistant)
         val scope = ToolScope(conversation.id, conversation.parentConversationId, conversation.subAgentTask,
-            conversation.customSystemPrompt, conversation.currentMessages.lastOrNull {
-                it.role == me.rerere.ai.core.MessageRole.USER
-            }?.id, settings, assistant, model, workspaceCwds.toMap(), conversation.folderId,
+            conversation.customSystemPrompt, conversation.executionAnchor(),
+            conversation.modeInjectionIds.toSet(), conversation.lorebookIds.toSet(), settings, assistant, model, workspaceCwds.toMap(), conversation.folderId,
             binding, workspaceState(assistant), conversation.config, backupRun, proposalOptions.toSet())
         return ChatTurnContext(
             scope = scope,

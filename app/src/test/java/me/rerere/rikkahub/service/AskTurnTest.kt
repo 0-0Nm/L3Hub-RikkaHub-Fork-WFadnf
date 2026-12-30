@@ -19,6 +19,18 @@ class AskTurnTest {
     private val human = UIMessage(role = MessageRole.USER, parts = text)
     private val chat = Conversation.ofId(Uuid.random(), messages = listOf(question.toMessageNode()))
 
+    @Test fun cachedPrefixRetainsOldPendingAndChecksTail() {
+        val history = List(300) { UIMessage.user("old").toMessageNode() } + chat.messageNodes
+        val prefix = history.indexAsks()
+        for (tail in listOf(human.copy(isSubAgentNotice = true), human, question)) {
+            val c = chat.copy(messageNodes = history + tail.toMessageNode())
+            val cards = c.askTurns(c.messageNodes.indexAsks(prefix, history.size))
+            assertEquals(c.askTurns(), cards)
+            assertEquals(tail.isSubAgentNotice, cards.first().canInterrupt)
+            assertEquals(if (tail == question) 2 else 1, cards.size)
+        }
+    }
+
     @Test fun overnightWriteFailureRetryAndRestart() = runTest {
         val db = FakeConversationStore(chat)
         suspend fun cold() = ConversationSession(chat.id, Conversation.ofId(chat.id), backgroundScope, db, {}).also {

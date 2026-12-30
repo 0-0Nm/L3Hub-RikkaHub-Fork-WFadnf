@@ -35,12 +35,13 @@ private val reviewReasons = setOf(
     "缺少一次性许可", "任务或调用变化", "执行范围变化", "许可过期", "执行会话变化", "助手身份变化",
     "超出授权范围", "权限无法核实", "任务变化", "工作区绑定变化", "会话权限变化", "工作目录变化",
     "工作区权限变化", "助手身份失效", "助手权限变化", "派发权限变化", "MCP 配置失效", "MCP 权限变化",
-    "配置变化", "许可失效",
+    "配置变化", "许可失效", "子任务变化", "会话指令变化", "用户轮次或分支变化", "模型或路由变化",
+    "会话工具配置变化", "MCP 会话失效", "MCP 连接失效", "MCP 连接变化",
 )
 
 private fun safeReviewReason(value: String) = value.takeIf { it in reviewReasons } ?: "工具授权失效"
 
-class ToolReviewRequired(detail: String = "工具授权失效") : IllegalStateException("${safeReviewReason(detail)}，需重新审批") {
+class ToolReviewRequired(detail: String = "工具授权失效") : IllegalStateException("${safeReviewReason(detail)}，本轮已停止") {
     val reason = safeReviewReason(detail)
 }
 
@@ -54,7 +55,7 @@ internal class AgentLoop(
     private fun requireReview(reason: String): List<UIMessagePart> {
         val safe = safeReviewReason(reason)
         reviewBlocked.compareAndSet(null, safe)
-        return errorOutput("$safe，需重新审批；请勿自动重试")
+        return errorOutput("$safe，本轮已停止；请勿自动重试")
     }
 
     private val history: List<UIMessage>
@@ -357,8 +358,8 @@ internal class AgentLoop(
             }
             checkpoint()
             return definition.execute(args).ifEmpty { listOf(UIMessagePart.Text(EMPTY_TOOL_OUTPUT)) }
-        } catch (_: ToolReviewRequired) {
-            return requireReview("工具授权失效")
+        } catch (e: ToolReviewRequired) {
+            return requireReview(e.reason)
         } catch (e: CancellationException) {
             // 取消必须向上传播，否则停止生成会被误报为工具执行错误
             throw e

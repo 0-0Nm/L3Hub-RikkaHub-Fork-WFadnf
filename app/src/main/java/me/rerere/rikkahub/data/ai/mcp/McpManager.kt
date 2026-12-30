@@ -136,7 +136,7 @@ class McpManager(
         } catch (e: CancellationException) {
             throw e
         } catch (e: McpClientUnavailableException) {
-            throw me.rerere.ai.agent.ToolReviewRequired()
+            throw me.rerere.ai.agent.ToolReviewRequired(e.message.orEmpty())
         }
         return result.content.map { content ->
             when (content) {

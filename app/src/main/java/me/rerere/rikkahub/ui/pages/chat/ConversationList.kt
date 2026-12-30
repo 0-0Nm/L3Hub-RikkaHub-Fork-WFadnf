@@ -548,11 +548,11 @@ internal fun ConversationItem(
             }
             ConversationTitleBadges(conversation.id)
             Text(
+                modifier = Modifier.weight(1f),
                 text = conversation.title.ifBlank { stringResource(id = R.string.chat_page_new_message) },
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
-            Spacer(Modifier.weight(1f))
 
             // 置顶图标
             AnimatedVisibility(conversation.isPinned) {

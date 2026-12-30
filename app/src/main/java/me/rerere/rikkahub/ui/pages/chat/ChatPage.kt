@@ -199,6 +199,7 @@ import me.rerere.rikkahub.ui.components.ai.rememberModelListState
 import me.rerere.rikkahub.ui.components.message.ConversationUsageDetails
 import me.rerere.rikkahub.ui.components.message.tools.LocalToolDetailHost
 import me.rerere.rikkahub.ui.components.message.tools.ToolDetailHostState
+import me.rerere.rikkahub.service.indexAsks
 import me.rerere.rikkahub.service.askTurns
 import me.rerere.rikkahub.service.AskTurn
 import me.rerere.rikkahub.ui.components.message.AskFocus409
@@ -1060,7 +1061,7 @@ private fun ChatPageContent(
             }
             androidx.compose.material3.AlertDialog(
                 onDismissRequest = { reviewId = null },
-                title = { Text(if (valid) "Studio · 仅此一次" else if (failure == "正在核验") "正在核验" else "$failure · 需重新审批") },
+                title = { Text(if (valid) "Studio · 仅此一次" else if (failure == "正在核验") "正在核验" else "$failure · 无法批准") },
                 text = {
                     Column(Modifier.verticalScroll(rememberScrollState())) {
                         if (reviews.size > 1) {
@@ -1322,7 +1323,12 @@ private fun ChatPageContent(
         currentMessages.lastOrNull { it.role == MessageRole.ASSISTANT }
     }
     // Only the active assistant turn owns the composer. Old branch cards must not hide it.
-    val asks = remember(conversation) { conversation.askTurns() }
+    val askNodes = conversation.messageNodes
+    val askHistory = askNodes.subList(0, askNodes.lastIndex.coerceAtLeast(0))
+    val askPrefix = remember(conversation.id, askHistory) { askHistory.indexAsks() }
+    val asks = remember(conversation.id, conversation.assistantId, askNodes) {
+        conversation.askTurns(askNodes.indexAsks(askPrefix, askHistory.size))
+    }
     val askCall = asks.firstOrNull { it.current }?.tool?.toolCallId
     var busyQuestion by remember(conversation.id) { mutableStateOf<AskTurn?>(null) }
     fun openSendChoices() {
@@ -1755,7 +1761,7 @@ private fun ChatPageContent(
                         }
                     }
                     if (missingReview) {
-                        Text("有工具暂无有效申请，不能同意。若已重启，请在工具消息中拒绝后重新申请。",
+                        Text("工具暂无有效申请，不能同意。可在原工具消息中拒绝。",
                             style = MaterialTheme.typography.labelSmall)
                     }
                 }

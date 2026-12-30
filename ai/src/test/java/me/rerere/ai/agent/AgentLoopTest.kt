@@ -133,7 +133,7 @@ class AgentLoopTest {
             })).copy(admitCall = { _, _ -> admissions++; "许可失效" })
             val rejected = runCatching { runToEnd(guarded) }.exceptionOrNull() as ToolReviewRequired
             assertEquals("许可失效", rejected.reason)
-            assertEquals("工具授权失效，需重新审批", ToolReviewRequired("secret input").message)
+            assertEquals("工具授权失效，本轮已停止", ToolReviewRequired("secret input").message)
         }
         assertEquals(2, admissions)
         assertEquals(0, executions)

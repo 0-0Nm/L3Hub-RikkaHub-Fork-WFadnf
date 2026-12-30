@@ -68,6 +68,8 @@ import me.rerere.rikkahub.data.ai.ChatRequestFactory
 import me.rerere.rikkahub.data.ai.ChatRequestPreview
 import me.rerere.rikkahub.data.ai.ChatTurnContext
 import me.rerere.rikkahub.data.ai.ToolScope
+import me.rerere.rikkahub.data.ai.executionAnchor
+import me.rerere.rikkahub.data.ai.executionConfig
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.ai.ConversationMetaGenerator
 import me.rerere.rikkahub.data.ai.MemoryConsolidationScheduler
@@ -2008,13 +2010,14 @@ class ChatService(
         if (!ticket.matches(chat)) return "任务或调用变化"
         return permissionFailure(ticket.scope, chat, ticket.call.toolName) ?: when {
             !ticket.live() -> "申请过期"
-            session.state.value !== chat -> "会话变化"
+            !session.state.value.let { latest -> ticket.matches(latest) &&
+                chat.sameExecutionContext(latest, toolAdmission = true) } -> "会话变化"
             else -> null
         }
     }
 
     private fun reviewError(owner: Uuid, reason: String) {
-        addError(IllegalStateException("$reason，需重新审批；请检查执行会话，不要自动重试"), owner)
+        addError(IllegalStateException("$reason；请检查执行会话，不会自动重试"), owner)
     }
 
     internal fun decideNative(owner: Uuid, ticket: NativeTicket, allow: Boolean) {
@@ -2127,7 +2130,7 @@ class ChatService(
                                 ?.singleOrNull { it.toolCallId == toolCallId && it.isPending } ?: return@tryUpdate null
                             if (pending.toolName == "ask_user") return@tryUpdate null
                             if (newApprovalState == ToolApprovalState.Approved &&
-                                (ticket == null || !ticket.live() || chat !== checked ||
+                                (ticket == null || !ticket.live() || !checked.sameExecutionContext(chat, toolAdmission = true) ||
                                     approvalSettingsFailure(ticket.scope.settings, settingsStore.settingsFlow.value,
                                         ticket.assistant, pending.toolName) != null)
                             ) return@tryUpdate null
@@ -2154,7 +2157,7 @@ class ChatService(
                 } catch (e: Exception) {
                     if (e is CancellationException) throw e
                     ticket?.let { NativeApprovals.revoke(it) }
-                    reportFailure(session, IllegalStateException("审批处理失败，需重新审批"), R.string.error_title_tool_approval)
+                    reportFailure(session, IllegalStateException("审批处理失败，操作已停止"), R.string.error_title_tool_approval)
                     if (owner != conversationId) reviewError(owner, "审批处理失败")
                 }
             }
@@ -2331,7 +2334,7 @@ class ChatService(
                         } ?: session.state.value.let { latest ->
                             // Parallel starts update timestamps while scope checks suspend.
                             if (!live.sameExecutionContext(latest, independentAuto(call.toolName,
-                                    call.approvalState == ToolApprovalState.Auto, fallback)) ||
+                                    call.approvalState == ToolApprovalState.Auto, fallback), toolAdmission = true) ||
                                 (permit != null && !permit.matches(latest, ToolApprovalState.Approved))
                             ) "执行会话变化" else null
                         }
@@ -2453,7 +2456,7 @@ class ChatService(
         } catch (e: me.rerere.ai.agent.ToolReviewRequired) {
             session.noteGenerationFailure(currentCoroutineContext()[Job], e)
             session.inbox.pause()
-            DevelopmentBackup.abandon(context, runId, "工具需重新审批")
+            DevelopmentBackup.abandon(context, runId, "工具授权核验未通过")
             reviewError(conversationId, e.reason)
             return TurnResult.Failed
         } catch (e: InvalidMcpServerNamesException) {
@@ -4058,21 +4061,27 @@ internal fun approvalSettingsFailure(base: Settings, live: Settings, assistant: 
         if (live.mcpServers.singleOrNull { it.id == id } != server) return "MCP 权限变化"
     }
     val display = base.displaySetting
-    val normalized = live.copy(assistants = base.assistants, mcpServers = base.mcpServers,
+    // selectAssistant changes the foreground default only. The owner above must still be unique.
+    if (live.chatModelId != base.chatModelId) return "模型或路由变化"
+    val normalized = live.copy(assistantId = base.assistantId, assistants = base.assistants, mcpServers = base.mcpServers,
         themeId = base.themeId, dynamicColor = base.dynamicColor,
         displaySetting = live.displaySetting.copy(fontSizeRatio = display.fontSizeRatio, uiScale = display.uiScale,
             showAssistantBubble = display.showAssistantBubble, bubbleOpacity = display.bubbleOpacity))
     return if (normalized == base) null else "配置变化"
 }
 
-private fun Conversation.sameExecutionContext(other: Conversation, independent: Boolean = false) =
+internal fun Conversation.sameExecutionContext(other: Conversation, independent: Boolean = false,
+    toolAdmission: Boolean = false) =
     id == other.id && assistantId == other.assistantId && parentConversationId == other.parentConversationId &&
         subAgentTask == other.subAgentTask && folderId == other.folderId &&
-        config == (if (independent) other.config?.copy(mcpServers = config?.mcpServers.orEmpty()) else other.config) &&
+        (if (toolAdmission) config.executionConfig(independent) == other.config.executionConfig(independent) &&
+            config?.workspaceIds?.toList() == other.config?.workspaceIds?.toList()
+        else config == other.config) &&
         customSystemPrompt == other.customSystemPrompt && modeInjectionIds == other.modeInjectionIds &&
         lorebookIds == other.lorebookIds && workspaceCwd == other.workspaceCwd && workspaceCwds == other.workspaceCwds &&
-        currentMessages.lastOrNull { it.role == MessageRole.USER }?.id ==
-        other.currentMessages.lastOrNull { it.role == MessageRole.USER }?.id
+        (if (toolAdmission) executionAnchor() == other.executionAnchor()
+        else messageNodes.lastOrNull { it.currentMessage.role == MessageRole.USER }?.currentMessage?.id ==
+            other.messageNodes.lastOrNull { it.currentMessage.role == MessageRole.USER }?.currentMessage?.id)
 
 internal fun nativeApprovalLive(start: Long, now: Long) = start >= 0 && now >= start && now - start < 600_000L
 
@@ -4081,7 +4090,7 @@ internal fun UIMessagePart.Tool.sameOperation(other: UIMessagePart.Tool) = toolC
 
 internal class NativeTicket(
     val chat: Uuid, val parent: Uuid?, val node: Uuid, val reply: Uuid,
-    val task: String?, val userMessage: Uuid?, val assistant: Assistant, val limit: Set<String>?,
+    val task: String?, val assistant: Assistant, val limit: Set<String>?,
     val cwd: Map<String, String>, val scope: ToolScope,
     val call: UIMessagePart.Tool,
 ) {
@@ -4094,7 +4103,7 @@ internal class NativeTicket(
         val current = last.currentMessage.getTools().singleOrNull { it.toolCallId == call.toolCallId } ?: return false
         return c.id == chat && c.parentConversationId == parent && c.subAgentTask == task &&
             c.config?.dispatchToolLimit == limit && c.assistantId == assistant.id && last.id == node && last.currentMessage.id == reply &&
-            c.currentMessages.lastOrNull { it.role == MessageRole.USER }?.id == userMessage &&
+            c.executionAnchor() == scope.userAnchor &&
             current.approvalState == state && sameCall(current)
     }
 }
@@ -4116,11 +4125,10 @@ internal object NativeApprovals {
     @Synchronized fun publish(c: Conversation, turn: ChatTurnContext, ids: Set<String>) {
         val last = c.messageNodes.lastOrNull() ?: return
         val calls = last.currentMessage.getTools()
-        val fresh = calls.filter { t -> t.isPending && t.toolName != "ask_user" && t.toolCallId in ids &&
+        val fresh = if (c.executionAnchor() != turn.scope.userAnchor) emptyList() else calls.filter { t -> t.isPending && t.toolName != "ask_user" && t.toolCallId in ids &&
             t.toolCallId.isNotBlank() && calls.count { it.toolCallId == t.toolCallId } == 1 &&
             turn.tools.count { it.name == t.toolName } == 1 }.map {
             NativeTicket(c.id, c.parentConversationId, last.id, last.currentMessage.id, c.subAgentTask,
-                c.currentMessages.lastOrNull { m -> m.role == MessageRole.USER }?.id,
                 turn.assistant, c.config?.dispatchToolLimit, turn.workspaceCwds.toMap(), turn.scope, it) to false
         }
         waiting.value = waiting.value.filterNot { it.first.chat == c.id } + fresh
