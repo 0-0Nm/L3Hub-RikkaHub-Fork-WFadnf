@@ -8,7 +8,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkahub.service.HeartbeatOffer
+import me.rerere.rikkahub.service.heartbeatEnabled
 import me.rerere.rikkahub.AppScope
 import me.rerere.rikkahub.HEARTBEAT_NOTIFICATION_CHANNEL_ID
 import me.rerere.rikkahub.RouteActivity
@@ -16,7 +17,6 @@ import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.ConversationConfig
-import me.rerere.rikkahub.data.model.HeartbeatSetting
 import me.rerere.rikkahub.data.repository.ConversationRepository
 import me.rerere.rikkahub.service.ChatService
 import me.rerere.rikkahub.utils.NotificationUtil
@@ -47,6 +47,7 @@ class HeartbeatScheduler(
     private val prefs = context.getSharedPreferences("heartbeat", Context.MODE_PRIVATE)
     private var started = false
 
+    @Synchronized
     fun start() {
         if (started) return
         started = true
@@ -85,42 +86,66 @@ class HeartbeatScheduler(
             val lastFiredAt = prefs.getLong(lastFiredKey(assistant.id), 0L)
             val intervalMs = heartbeat.normalizedIntervalMinutes() * 60_000L
             if (now - lastFiredAt < intervalMs) return@forEach
-            // 先记时间再执行：生成失败也不至于下一个 tick 立刻重试，刷屏
+            // A due interval is a level, not a queue. Busy keeps one due edge for the next tick.
+            // No retry after admission or uncertain failure, including after process restart.
+            if (!current(assistant)) return@forEach
+            val trigger = "last_trigger_${assistant.id}"
+            if (prefs.getLong(trigger, 0L) <= lastFiredAt) prefs.edit().putLong(trigger, now).apply()
+            // Reserve before side effects. Only an explicit refusal may release this interval.
             prefs.edit().putLong(lastFiredKey(assistant.id), now).apply()
-            runCatching { fire(assistant, heartbeat) }
+            runCatching { fire(assistant) }
+                .onSuccess { accepted ->
+                    // Admission, not provider output or notification delivery. Old last_fired stays authoritative.
+                    if (accepted) {
+                        val admitted = System.currentTimeMillis()
+                        prefs.edit().putLong(lastFiredKey(assistant.id), admitted)
+                            .putLong("last_accepted_${assistant.id}", admitted).apply()
+                    } else if (current(assistant)) {
+                        prefs.edit().putLong(lastFiredKey(assistant.id), lastFiredAt).apply()
+                    }
+                }
                 .onFailure { Log.w(TAG, "fire failed for ${assistant.id}", it) }
         }
     }
 
-    private suspend fun fire(assistant: Assistant, heartbeat: HeartbeatSetting) {
-        val modelId = heartbeat.modelId
+    private fun current(owner: Assistant) =
+        heartbeatEnabled(owner, settingsStore.settingsFlow.value, LocalDateTime.now().hour)
+
+    private suspend fun fire(assistant: Assistant): Boolean {
+        val heartbeat = assistant.heartbeat
         val prompt = heartbeat.prompt.ifBlank { DEFAULT_PROMPT }
+        val modelId = heartbeat.modelId
         if (modelId == null) {
+            if (!current(assistant)) return false
             notifyAlarm(assistant, prompt)
-            return
+            return true
         }
-        val conversationId = ensureConversation(assistant, heartbeat, modelId)
-        val chatService = chatServiceProvider()
-        chatService.sendMessage(
-            conversationId = conversationId,
-            content = listOf(UIMessagePart.Text(prompt)),
-            answer = true,
-        )
+        val key = conversationKey(assistant.id)
+        fun mapped() = prefs.getString(key, null)
+        val stored = mapped()
+        val service = chatServiceProvider()
+        suspend fun submit(id: Uuid) = service.offerHeartbeat(HeartbeatOffer(assistant, id, prompt, ::mapped))
+        if (stored == null) {
+            if (!current(assistant)) return false
+            val fresh = createConversation(assistant, modelId)
+            if (mapped() != null || !current(assistant)) return false
+            prefs.edit().putString(key, fresh.toString()).apply()
+            return submit(fresh)
+        }
+        val id = Uuid.parse(stored)
+        val old = conversationRepository.getConversationById(id) ?: return false
+        if (old.messageNodes.size < MAX_HEARTBEAT_MESSAGES && old.config?.chatModelId == modelId) {
+            return submit(id)
+        }
+        // Rotation must not route around a stop, a waiting question or a busy old session.
+        var fresh: Uuid? = null
+        val rotated = service.offerHeartbeat(HeartbeatOffer(assistant, id, prompt, ::mapped),
+            prepareRotation = { fresh = createConversation(assistant, modelId) },
+            publishRotation = { prefs.edit().putString(key, checkNotNull(fresh).toString()).apply() })
+        return rotated && submit(checkNotNull(fresh))
     }
 
-    private suspend fun ensureConversation(
-        assistant: Assistant,
-        heartbeat: HeartbeatSetting,
-        modelId: Uuid,
-    ): Uuid {
-        val stored = prefs.getString(conversationKey(assistant.id), null)
-            ?.let { runCatching { Uuid.parse(it) }.getOrNull() }
-        if (stored != null) {
-            val existing = conversationRepository.getConversationById(stored)
-            if (existing != null && existing.messageNodes.size < MAX_HEARTBEAT_MESSAGES) {
-                return stored
-            }
-        }
+    private suspend fun createConversation(assistant: Assistant, modelId: Uuid): Uuid {
         val conversation = Conversation(
             assistantId = assistant.id,
             title = context.getString(
@@ -140,7 +165,6 @@ class HeartbeatScheduler(
             ),
         )
         conversationRepository.insertConversation(conversation)
-        prefs.edit().putString(conversationKey(assistant.id), conversation.id.toString()).apply()
         return conversation.id
     }
 

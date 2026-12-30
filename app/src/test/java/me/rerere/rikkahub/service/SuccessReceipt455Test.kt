@@ -2,6 +2,7 @@ package me.rerere.rikkahub.service
 
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.test.runTest
+import me.rerere.ai.agent.expandNotices
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.ui.ToolApprovalState
 import me.rerere.ai.ui.UIMessage
@@ -276,5 +277,60 @@ class SuccessReceipt455Test {
         store().discardWakeIntentIds(parent, setOf(id))
         assertEquals(ReceiptEvidence.WRITTEN, store().evidence(parent, child, id))
         assertFalse(store().hasUnsettledContinuationReceipt(parent, child))
+    }
+}
+
+class Heartbeat473Test {
+    @Test fun q6AdmissionAndColdRecheckNeverUseHumanQueuePolicy() {
+        val model = Model(modelId = "fake")
+        val rule = me.rerere.rikkahub.data.model.HeartbeatSetting(enabled = true, modelId = model.id)
+        val owner = Assistant(heartbeat = rule)
+        val id = Uuid.random()
+        var mapped = id.toString()
+        val offer = HeartbeatOffer(owner, id, "same") { mapped }
+        val human = UIMessage.user("same").toMessageNode()
+        val chat = Conversation.ofId(id, owner.id, listOf(human)).copy(config = ConversationConfig(chatModelId = model.id))
+        val history = chat.copy(messageNodes = chat.messageNodes + offer.notice.toMessageNode())
+        val wire = listOf(offer.notice).expandNotices().single()
+        assertEquals(offer.notice.id, wire.id)
+        assertTrue(wire.isSynthetic)
+        assertTrue(offer.notice.isNoticeOnly)
+        assertFalse(offer.notice.isSubAgentNotice)
+        assertEquals(chat.executionAnchor(), history.executionAnchor())
+        assertFalse(GenerationRunOrigin.NOTICE.consumesNextMessageGuidance())
+        for (queue in listOf(false, true)) {
+            val settings = Settings(assistants = listOf(owner), enableMessageQueue = queue,
+                providers = listOf(ProviderSetting.OpenAI(models = listOf(model))))
+            fun ok(c: Conversation = chat, s: Settings = settings, inbox: InboxState = InboxState(),
+                   stop: Boolean = false, busy: Boolean = false, waiting: Boolean = false, rotate: Boolean = false) =
+                offer.allowed(c, s, inbox, stop, busy, waiting, rotate, hour = 10)
+            assertTrue(ok())
+            assertFalse(ok(s = settings.copy(providers = emptyList())))
+            assertFalse(ok(s = settings.copy(assistants = listOf(owner.copy(heartbeat = rule.copy(enabled = false))))))
+            assertFalse(heartbeatEnabled(owner, settings, 1))
+            val alarm = owner.copy(heartbeat = rule.copy(modelId = null))
+            val alarmSettings = settings.copy(assistants = listOf(alarm))
+            assertTrue(heartbeatEnabled(alarm, alarmSettings, 10))
+            assertFalse(HeartbeatOffer(alarm, id, "same") { mapped }.allowed(chat, alarmSettings,
+                InboxState(), false, false, false, hour = 10))
+            for (rotate in listOf(false, true)) {
+                assertFalse(ok(busy = true, rotate = rotate))
+                assertFalse(ok(waiting = true, rotate = rotate))
+                assertFalse(ok(stop = true, rotate = rotate))
+                assertFalse(ok(inbox = InboxState(paused = true), rotate = rotate))
+                val user = QueuedMessage(parts = listOf(UIMessagePart.Text("first")))
+                assertFalse(ok(inbox = InboxState(items = listOf(user)), rotate = rotate))
+                assertFalse(ok(chat.copy(parentConversationId = Uuid.random()), rotate = rotate))
+                assertFalse(ok(chat.copy(assistantId = Uuid.random()), rotate = rotate))
+                for (name in listOf("ask_user", "shell")) {
+                    val pending = UIMessagePart.Tool("q", name, "{}", approvalState = ToolApprovalState.Pending)
+                    val tail = UIMessage(role = MessageRole.ASSISTANT, parts = listOf(pending)).toMessageNode()
+                    assertFalse(ok(chat.copy(messageNodes = listOf(tail)), rotate = rotate))
+                }
+                mapped = Uuid.random().toString()
+                assertFalse(ok(rotate = rotate))
+                mapped = id.toString()
+            }
+        }
     }
 }

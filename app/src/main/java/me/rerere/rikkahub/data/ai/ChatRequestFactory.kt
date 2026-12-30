@@ -80,7 +80,8 @@ internal fun Conversation.executionAnchor(): Pair<Uuid, Uuid>? {
     for (i in messageNodes.indices.reversed()) {
         val node = messageNodes[i]
         val m = node.currentMessage
-        if (m.role == me.rerere.ai.core.MessageRole.USER && !m.isContextCheckpoint && !m.isSubAgentNotice)
+        if (m.role == me.rerere.ai.core.MessageRole.USER && !m.isContextCheckpoint && !m.isSubAgentNotice &&
+            !m.isNoticeOnly)
             return node.id to m.id
     }
     return null
@@ -199,7 +200,7 @@ class ChatRequestFactory(
 
     /** 解析本轮的助手、模型、记忆和工具；MCP 服务名不合法时抛出 InvalidMcpServerNamesException */
     suspend fun createContext(settings: Settings, conversation: Conversation, backupRun: Uuid? = null,
-        proposalOptions: Set<String> = emptySet()): ChatTurnContext {
+        proposalOptions: Set<String> = emptySet(), heartbeatOnly: Boolean = false): ChatTurnContext {
         // 模型、思考级别、搜索、工具等以会话上固定的配置为准；
         // 会话所在文件夹绑了工作区时，那一组盖在上面（工具、提醒、工作目录都跟着走）
         val binding = folderRepository.workspaceBindingOf(conversation)
@@ -228,7 +229,7 @@ class ChatRequestFactory(
             } else {
                 emptyList()
             },
-            tools = chatToolFactory.createTools(
+            tools = if (heartbeatOnly) emptyList() else chatToolFactory.createTools(
                 backupRun = backupRun,
                 proposalOptions = scope.proposalOptions,
                 settings = settings,

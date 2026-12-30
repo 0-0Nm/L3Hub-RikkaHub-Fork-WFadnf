@@ -988,6 +988,63 @@ class ChatService(
         }
     }
 
+    // Check the durable target before loading. Never create a replacement on a failed lookup,
+    // restore a draft as a side effect, or enter either branch of the human queue dispatcher.
+    internal suspend fun offerHeartbeat(
+        offer: HeartbeatOffer,
+        prepareRotation: (suspend () -> Unit)? = null,
+        publishRotation: (() -> Unit)? = null,
+    ): Boolean {
+        val id = offer.id
+        val rotating = prepareRotation != null
+        require(rotating == (publishRotation != null))
+        if (sessionManager.get(id)?.hasGenerationWork == true || stopped(id)) return false
+        val stored = conversationRepo.getConversationById(id) ?: return false
+        if (!offer.allowed(stored, settingsStore.settingsFlow.value, InboxState(), stopped(id),
+                busy = false, waiting = workspaceWaiting(id), rotating = rotating)) return false
+        return withLoadedSession(id, createIfMissing = false) { session ->
+            receiptLock(id).withLock {
+                val snapshot = session.state.value
+                fun idle() = session.existsInDatabase && session.state.value === snapshot &&
+                    (rotating || !session.maxContextReached()) && offer.allowed(snapshot, settingsStore.settingsFlow.value,
+                        session.inbox.state.value, stopped(id), session.hasGenerationWork, false, rotating)
+                suspend fun blocked() = !idle() || draftStore.load(id) != null ||
+                    !subAgentResultStore.peekDeliverable(id).isEmpty ||
+                    !subAgentResultStore.peekFailureNotices(id).isEmpty ||
+                    !subAgentResultStore.peekWakeIntents(id).isEmpty || workspaceWaiting(id)
+                if (blocked()) return@withLock false
+                if (prepareRotation != null) {
+                    prepareRotation()
+                    if (blocked()) return@withLock false
+                }
+                currentCoroutineContext().ensureActive()
+                synchronized(session) {
+                    if (!idle()) return@synchronized false
+                    if (publishRotation != null) {
+                        publishRotation()
+                        return@synchronized true
+                    }
+                    val job = launchGenerationJob(id) {
+                        val owner = currentCoroutineContext()[Job]
+                        if (workspaceWaiting(id)) throw CancellationException("心跳等待工作区")
+                        currentCoroutineContext().ensureActive()
+                        session.tryUpdate { live ->
+                            if (live !== snapshot || !session.existsInDatabase || !offer.allowed(live,
+                                    settingsStore.settingsFlow.value, session.inbox.state.value, stopped(id),
+                                    session.getJob() !== owner, false)) null
+                            else live.copy(messageNodes = live.messageNodes + offer.notice.toMessageNode())
+                        } ?: throw CancellationException("心跳条件已变化")
+                        session.flush()
+                        runTurn(session, origin = GenerationRunOrigin.NOTICE, heartbeat = offer)
+                        _generationDoneFlow.emit(id)
+                    }
+                    session.setJob(job, cancelPrevious = false)
+                    true
+                }
+            }
+        }
+    }
+
     fun sendMessage(
         conversationId: Uuid,
         content: List<UIMessagePart>,
@@ -2308,8 +2365,17 @@ class ChatService(
         regenerateNodeId: Uuid? = null,
         origin: GenerationRunOrigin,
         background: Map<String, ParentWake>? = null,
+        heartbeat: HeartbeatOffer? = null,
     ): TurnResult {
         val conversationId = session.id
+        val ownerJob = currentCoroutineContext()[Job]
+        fun verifyHeartbeat() {
+            if (heartbeat == null) return
+            val live = session.state.value
+            if (!session.existsInDatabase || !heartbeat.allowed(live, settingsStore.settingsFlow.value,
+                    session.inbox.state.value, stopped(conversationId), session.getJob() !== ownerJob, false) ||
+                live.currentMessages.none { it == heartbeat.notice }) throw CancellationException("心跳已失效")
+        }
         val runId = Uuid.random()
         // 先清理上一轮状态；确定历史后，仅为真正的续写恢复消息 ID。
         session.replyMessageId.value = null
@@ -2318,6 +2384,7 @@ class ChatService(
         try {
             val pinned = nativeRun(conversationId)
             checkWorkspace(session, pinned)
+            verifyHeartbeat()
             val permits = NativeApprovals.begin(conversationId, origin == GenerationRunOrigin.TOOL_APPROVAL)
             session.startGenerationRun(runId, origin, conversationRepo::updateConversationConfig)
             val settings = settingsStore.awaitLoaded()
@@ -2355,6 +2422,7 @@ class ChatService(
                     conversation.parentConversationId != null && currentOffer(conversationId, it)
             }
             val turn = requestFactory.createContext(settings, conversation,
+                heartbeatOnly = heartbeat != null,
                 proposalOptions = invitation?.offer?.options.orEmpty(),
                 backupRun = runId.takeIf { origin == GenerationRunOrigin.USER_MESSAGE && conversation.parentConversationId == null })
             if (origin == GenerationRunOrigin.USER_MESSAGE && conversation.parentConversationId == null &&
@@ -2391,7 +2459,7 @@ class ChatService(
                         messages = target.history,
                         processingStatus = session.processingStatus,
                         pendingInjections = {
-                            session.claimLiveGuidanceRequest(runId)
+                            if (heartbeat != null) emptyList() else session.claimLiveGuidanceRequest(runId)
                         },
                         archivedGuidance = {
                             session.archivedLiveGuidanceSnapshot()
@@ -2399,7 +2467,12 @@ class ChatService(
                         acknowledgeInjections = { guidanceIds ->
                             session.acknowledgeLiveGuidance(runId, guidanceIds)
                         },
-                        subAgentWakesForRequest = { step ->
+                        subAgentWakesForRequest = wakes@{ step ->
+                            if (heartbeat != null) {
+                                if (step.messages.none { it.id == heartbeat.notice.id })
+                                    throw CancellationException("心跳未进入请求")
+                                return@wakes emptyList()
+                            }
                             val ids = subAgentWakeIdsForRequest(
                                 subAgentResultStore.peekWakeIntents(session.id),
                                 step.messages,
@@ -2440,7 +2513,8 @@ class ChatService(
                         liveTodos = {
                             session.state.value.todos.takeIf { it.hasActiveTodo() } ?: emptyList()
                         },
-                        takePendingParts = { current ->
+                        takePendingParts = pending@{ current ->
+                            if (heartbeat != null) return@pending emptyList()
                             val before = session.state.value.todos
                             session.takeInjectionParts(previousPlan, current, liveAssistant()).also {
                                 if (current != null && current.parts.lastOrNull()?.isInjectedTool() != true) previousPlan = before
@@ -2448,12 +2522,22 @@ class ChatService(
                         },
                     )
                     finishReason = null
-                    val gate: (suspend () -> Boolean)? = if (pinned == null) null else suspend {
-                        workspaceWaiting(conversationId, pinned)
+                    val gate: (suspend () -> Boolean)? = if (pinned == null && heartbeat == null) null else suspend {
+                        val waiting = workspaceWaiting(conversationId, pinned)
+                        if (heartbeat != null) {
+                            verifyHeartbeat()
+                            val latest = settingsStore.settingsFlow.value
+                            if (waiting || latest.getChatModelOf(session.state.value) != turn.model ||
+                                latest.providers != settings.providers || turn.model.id != heartbeat.owner.heartbeat.modelId ||
+                                session.state.value.executionAnchor() != turn.scope.userAnchor)
+                                throw CancellationException("心跳请求条件已变化")
+                        }
+                        waiting
                     }
                     val guarded = request.copy(
-                        maxSteps = if (background == null) request.maxSteps else 1,
-                        retry = if (background == null) request.retry else me.rerere.ai.agent.RetryPolicy.NONE,
+                        tools = if (heartbeat == null) request.tools else emptyList(),
+                        maxSteps = if (background == null && heartbeat == null) request.maxSteps else 1,
+                        retry = if (background == null && heartbeat == null) request.retry else me.rerere.ai.agent.RetryPolicy.NONE,
                         workspaceWaiting = gate, previewWorkspace = { message, call ->
                         invitation != null && stageProposal(conversationId, invitation, turn.scope, message.id, call)
                     }, admitCall = { message, call ->
@@ -2584,7 +2668,7 @@ class ChatService(
                 }
             }
             // 等待审批时这一轮还没结束，标题、建议和记忆整理等审批之后再做
-            if (background == null && (reason == AgentFinishReason.Completed || reason == AgentFinishReason.StepLimitReached)) {
+            if (background == null && heartbeat == null && (reason == AgentFinishReason.Completed || reason == AgentFinishReason.StepLimitReached)) {
                 checkWorkspace(session, pinned)
                 sessionManager.launchWithSession(conversationId) { generateTitle(conversationId) }
                 sessionManager.launchWithSession(conversationId) { generateSuggestion(conversationId) }
@@ -4057,6 +4141,28 @@ internal fun Conversation.keptDispatch(ticket: ParentWake): Boolean {
     return handoffs().count { (_, tool) ->
         tool.toolName == "dispatch_sub_agent" && (tool.output.singleOrNull() as? UIMessagePart.Text)?.text == expected
     } == 1
+}
+
+internal fun heartbeatEnabled(owner: Assistant, settings: Settings, hour: Int): Boolean {
+    val rule = owner.heartbeat
+    if (!rule.enabled || !rule.isActiveAt(hour) || settings.assistants.singleOrNull { it.id == owner.id } != owner)
+        return false
+    val model = rule.modelId ?: return true // alarm only
+    return settings.providers.singleOrNull { provider -> provider.models.any { it.id == model } }?.enabled == true
+}
+
+internal class HeartbeatOffer(val owner: Assistant, val id: Uuid, prompt: String, private val mapped: () -> String?) {
+    private val source = Uuid.random()
+    val notice = UIMessage(id = source, role = MessageRole.USER, parts = listOf(UIMessagePart.Notice(
+        title = "自动心跳", text = "（定时系统心跳，非用户输入，不授予工具权限）\n$prompt", id = source)))
+
+    fun allowed(chat: Conversation, settings: Settings, inbox: InboxState, stopped: Boolean, busy: Boolean,
+                waiting: Boolean, rotating: Boolean = false, hour: Int = java.time.LocalDateTime.now().hour): Boolean =
+        !busy && !waiting && owner.heartbeat.modelId != null && mapped() == id.toString() &&
+            chat.id == id && chat.assistantId == owner.id && chat.parentConversationId == null &&
+            chat.subAgentTask == null && chat.config?.relayIsolated != true && heartbeatEnabled(owner, settings, hour) &&
+            (rotating || (chat.config?.chatModelId == owner.heartbeat.modelId &&
+                settings.getChatModelOf(chat)?.id == owner.heartbeat.modelId)) && backgroundIdle(chat, inbox, stopped, false)
 }
 
 internal fun backgroundIdle(chat: Conversation, inbox: InboxState, stopped: Boolean, recovering: Boolean): Boolean =
