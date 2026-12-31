@@ -210,3 +210,36 @@ internal fun narrowDispatchTools(inherited: Set<String>?, requested: Set<String>
     requested == null -> inherited.toSet()
     else -> inherited.intersect(requested)
 }
+
+// A proposal is not an authorization. Keep it out of Settings and conversation backups.
+internal data class ModelProposal(val id: Uuid, val route: String, val description: String)
+
+internal fun Settings.proposeModel(chat: Conversation, selected: Uuid?): ModelProposal? {
+    val config = chat.config
+    val id = selected ?: getChatModelOf(chat)?.id ?: return null
+    val route = modelRouteFor(id) ?: return null
+    if (config == null && getChatModelOf(chat)?.id == id ||
+        config?.chatModelId == id && config.modelRoute == route) return null
+    fun label(key: Uuid?, fingerprint: String?): String {
+        val provider = providers.singleOrNull { p -> p.models.any { it.id == key } }
+        val model = provider?.models?.singleOrNull { it.id == key }
+        fun String.safe() = filterNot { it.isISOControl() || Character.getType(it) == Character.FORMAT.toInt() }.take(96)
+        val suffix = fingerprint?.takeIf { it.matches(Regex("[a-f0-9]{64}")) }?.take(10) ?: "未验证"
+        return if (provider == null || model == null || fingerprint != modelRouteFor(key))
+            "旧提供商未核实 · ${key ?: "未知模型"} · $suffix"
+        else "${provider.name.safe()} · ${model.displayName.safe()} (${model.modelId.safe()}) · $suffix"
+    }
+    val prior = config?.chatModelId ?: getChatModelOf(chat)?.id
+    val old = if (config == null) modelRouteFor(prior) else config.modelRoute
+    return ModelProposal(id, route, label(prior, old) + "\n→ " + label(id, route))
+}
+
+internal fun Settings.confirmedModel(chat: Conversation, choice: ModelProposal): Conversation {
+    require(proposeModel(chat, choice.id) == choice && assistants.singleOrNull { it.id == chat.assistantId } != null)
+    val bound = if (chat.config == null) chat.bindConfig(this) else chat
+    val config = checkNotNull(bound.config)
+    val next = config.copy(chatModelId = choice.id, modelRoute = choice.route,
+        builtInSearch = if (config.chatModelId == choice.id) config.builtInSearch
+            else findModelById(choice.id)?.tools?.contains(BuiltInTools.Search) == true)
+    return bound.copy(config = next)
+}

@@ -325,7 +325,8 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null) {
     val conversationId = conversation.id
     val loadingJob by vm.conversationJob.collectAsStateWithLifecycle()
     val processingStatus by vm.processingStatus.collectAsStateWithLifecycle()
-    val currentChatModel by vm.currentChatModel.collectAsStateWithLifecycle()
+    val committedModel by vm.currentChatModel.collectAsStateWithLifecycle()
+    val currentChatModel = vm.pendingModel ?: committedModel
     val assistant by vm.assistant.collectAsStateWithLifecycle()
     val errors by vm.errors.collectAsStateWithLifecycle()
 
@@ -1056,7 +1057,9 @@ private fun ChatPageContent(
     // 上下文已经爆了且开了自动压缩：点发送先确认，确认后由 ChatService 先压缩再发送
     var showCompressAndSendDialog by remember { mutableStateOf(false) }
     val submitInput: () -> Unit = {
-        if (inputState.isEditing()) {
+        if (inputState.isEditing() && vm.pendingModel != null) {
+            toaster.show("编辑消息时不能同时切换模型。请先退出编辑或选回原模型。", type = ToastType.Error)
+        } else if (inputState.isEditing()) {
             vm.handleMessageEdit(
                 parts = inputState.getContents(),
                 messageId = inputState.editingMessage!!,
@@ -1064,7 +1067,7 @@ private fun ChatPageContent(
             inputState.clearInput()
         } else {
             val snapshot = inputState.captureSendSnapshot(conversation.id)
-            if (vm.handleMessageSend(snapshot.parts)) {
+            if (!vm.reviewSend(snapshot) && vm.handleMessageSend(snapshot.parts)) {
                 clearAcceptedComposerSnapshot(snapshot)
                 scope.launch {
                     delay(100.milliseconds)
@@ -1075,6 +1078,38 @@ private fun ChatPageContent(
             }
         }
         // 没被受理（关闭队列后正在压缩上下文、或队列暂停还压着旧消息）则保留输入框内容
+    }
+
+    vm.modelDialog?.let { (review, draft) ->
+        val resume = draft == null
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = vm::dismissSwitch,
+            title = { Text(if (resume) "已暂停，继续生成？" else "切换本会话模型？") },
+            text = {
+                Text(review.choice.description + "\n\n仅本会话。将向目标提供商发送对话上下文。" +
+                    if (resume) "保留已输出内容，另发一次纯文本续接请求，不运行本地工具。" else "取消会保留草稿和附件。",
+                    modifier = Modifier.verticalScroll(rememberScrollState()))
+            },
+            confirmButton = {
+                androidx.compose.material3.TextButton(onClick = {
+                    scope.launch {
+                        val accepted = vm.confirmSwitch(review) {
+                            composerOwnerActive.value && latestConversation.id == review.shown.id &&
+                                latestInputState === inputState && (draft == null ||
+                                inputState.captureSendSnapshot(latestConversation.id).let { now ->
+                                    now == draft && now.textVersion === draft.textVersion &&
+                                        now.attachmentVersion === draft.attachmentVersion
+                                })
+                        }
+                        if (accepted && draft != null) clearAcceptedComposerSnapshot(draft)
+                        if (!accepted) toaster.show("会话、配置、输入或权限已变化，或队列、上下文、存储受限。未受理，请核对后重试。", type = ToastType.Error)
+                    }
+                }) { Text(if (resume) "按新配置继续" else "切换并发送") }
+            },
+            dismissButton = {
+                androidx.compose.material3.TextButton(onClick = vm::dismissSwitch) { Text(if (resume) "停止" else "取消") }
+            },
+        )
     }
 
     var previewMode by rememberSaveable(conversation.id) { mutableStateOf(false) }
@@ -1198,7 +1233,7 @@ private fun ChatPageContent(
     var showTaskTree by remember { mutableStateOf(false) }
     var showUsageSheet by remember { mutableStateOf(false) }
     val chatModelListState = rememberModelListState(
-        modelId = assistant.chatModelId,
+        modelId = vm.pendingModel?.id ?: assistant.chatModelId,
         providers = setting.providers,
         type = ModelType.CHAT,
     )

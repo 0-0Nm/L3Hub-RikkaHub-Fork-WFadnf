@@ -75,6 +75,9 @@ import me.rerere.rikkahub.data.ai.ChatRequestFactory
 import me.rerere.rikkahub.data.ai.ChatRequestPreview
 import me.rerere.rikkahub.data.ai.ChatTurnContext
 import me.rerere.rikkahub.data.ai.ToolScope
+import me.rerere.rikkahub.data.model.ModelProposal
+import me.rerere.rikkahub.data.model.proposeModel
+import me.rerere.rikkahub.data.model.confirmedModel
 import me.rerere.rikkahub.data.model.modelRouteFor
 import me.rerere.rikkahub.data.ai.subagent.enabledDispatcher
 import me.rerere.rikkahub.data.ai.subagent.parallelDispatchReceipt
@@ -1093,7 +1096,7 @@ class ChatService(
         if (content.isEmptyInputMessage()) return false
         val session = sessionManager.getOrCreate(conversationId)
         return synchronized(session) {
-            if (session.movingFolder) return@synchronized false
+            if (session.movingFolder || session.generationSlotReserved) return@synchronized false
             val stop = session.state.value.currentMessages.toolStopReason()
             if (stop != null && !session.hasGenerationWork) {
                 reviewError(conversationId, stop)
@@ -2454,6 +2457,7 @@ class ChatService(
         origin: GenerationRunOrigin,
         background: Map<String, ParentWake>? = null,
         heartbeat: HeartbeatOffer? = null,
+        continuation: Pair<Conversation, ToolScope>? = null,
     ): TurnResult {
         val conversationId = session.id
         val ownerJob = currentCoroutineContext()[Job]
@@ -2491,7 +2495,15 @@ class ChatService(
                 ).withoutUnresumableToolCalls(untilNode)
             }
 
-            var target = replyTargetOf(conversation, regenerateNodeId)
+            var target = if (continuation == null) replyTargetOf(conversation, regenerateNodeId) else {
+                val (expected, old) = continuation
+                check(expected.messageNodes == conversation.messageNodes && expected.sameExecutionContext(conversation) &&
+                    approvalSettingsFailure(old.settings, settings, old.assistant, "dispatch_sub_agent") == null) {
+                    "分支或权限已变化，未继续生成"
+                }
+                // Request-only hint. The old assistant node and its provider attribution remain intact.
+                ReplyTarget(conversation.currentMessages + UIMessage.user("从上一条已输出的正文末尾继续，不重复已有内容，也不调用工具。"), Uuid.random())
+            }
             val resumed = target.history.lastOrNull()?.takeIf {
                 origin == GenerationRunOrigin.TOOL_APPROVAL && conversation.parentConversationId == null &&
                     it.role == MessageRole.ASSISTANT && !conversation.isAwaitingToolApproval
@@ -2527,6 +2539,10 @@ class ChatService(
                 turn.assistant.name.ifEmpty { context.getString(R.string.assistant_page_default_assistant) }
             } else {
                 turn.model.displayName
+            }
+            continuation?.second?.let { old ->
+                check(old.binding == turn.scope.binding && old.workspaces == turn.scope.workspaces && old.cwd == turn.scope.cwd &&
+                    old.userAnchor == turn.scope.userAnchor) { "工作区或轮次已变化，未继续生成" }
             }
             warnIfToolsUnavailable(turn, conversationId)
 
@@ -2628,12 +2644,31 @@ class ChatService(
                         waiting
                     }
                     val guarded = request.copy(
+                        beforeProvider = {
+                            val live = settingsStore.settingsFlow.value
+                            val now = session.state.value
+                            val route = live.modelRouteFor(turn.model.id)
+                            check(session.modelPause?.run != runId) { "切换时还没有安全的流式正文，已停止，未请求新模型" }
+                            check(now.assistantId == conversation.assistantId && live.assistants.count { it.id == now.assistantId } == 1 &&
+                                now.config?.chatModelId == turn.model.id && now.config?.modelRoute == route && route != null &&
+                                settings.modelRouteFor(turn.model.id) == route) { "模型或路由变化，请回到聊天页确认后发送" }
+                            if (continuation != null) check(now.messageNodes == conversation.messageNodes &&
+                                now.sameExecutionContext(conversation) && nativeRun(conversationId) == null && !stopped(conversationId) &&
+                                approvalSettingsFailure(settings, live, turn.assistant, "dispatch_sub_agent") == null) {
+                                "会话或权限已变化，未继续生成"
+                            }
+                        },
+                        pauseAfterText = {
+                            session.modelPause?.run == runId && origin == GenerationRunOrigin.USER_MESSAGE &&
+                                heartbeat == null && background == null && pinned == null && conversation.parentConversationId == null
+                        },
                         beginTrace = { name ->
                             if (RuntimeDiary.view.value.enabled) RuntimeDiary.trace(incidentTag(session), name, diaryOwner(session)) else null
                         },
-                        tools = if (heartbeat == null) request.tools else emptyList(),
-                        maxSteps = if (background == null && heartbeat == null) request.maxSteps else 1,
-                        retry = if (background == null && heartbeat == null) request.retry else me.rerere.ai.agent.RetryPolicy.NONE,
+                        tools = if (heartbeat == null && continuation == null) request.tools else emptyList(),
+                        executorOnlyTools = if (continuation == null) request.executorOnlyTools else emptyList(),
+                        maxSteps = if (continuation == null && background == null && heartbeat == null) request.maxSteps else 1,
+                        retry = if (continuation == null && background == null && heartbeat == null) request.retry else me.rerere.ai.agent.RetryPolicy.NONE,
                         workspaceWaiting = gate, previewWorkspace = { message, call ->
                         invitation != null && stageProposal(conversationId, invitation, turn.scope, message.id, call)
                     }, admitCall = { message, call ->
@@ -2643,6 +2678,7 @@ class ChatService(
                         val fallback = turn.tools.none { it.name == call.toolName } &&
                             request.executorOnlyTools.count { it.name == call.toolName } == 1
                         val failure = when {
+                            continuation != null || session.modelPause?.run == runId -> "模型或路由变化"
                             !fallback && turn.tools.count { it.name == call.toolName } != 1 -> "工具不可用或不唯一"
                             live.id != conversationId || live.parentConversationId != conversation.parentConversationId ||
                                 live.assistantId != conversation.assistantId || live.subAgentTask != conversation.subAgentTask -> "执行身份变化"
@@ -2650,7 +2686,7 @@ class ChatService(
                             permit == null -> "缺少一次性许可"
                             fallback || permit.node != replyNodeId || permit.reply != message.id ||
                                 !permit.matches(live, ToolApprovalState.Approved) || !permit.sameCall(call) -> "任务或调用变化"
-                            permit.assistant != turn.assistant || permit.cwd != turn.workspaceCwds ||
+                            permit.assistant.executionView() != turn.assistant.executionView() || permit.cwd != turn.workspaceCwds ||
                                 permit.scope.workspaces != turn.scope.workspaces -> "执行范围变化"
                             else -> approvalSettingsFailure(permit.scope.settings, settings, turn.assistant, call.toolName)
                                 ?: permissionFailure(permit.scope, live, call.toolName)
@@ -2666,7 +2702,12 @@ class ChatService(
                     })
                     // Drain all prior MessageUpdated frames before propagating the terminal gate.
                     var blockedTurn: me.rerere.ai.agent.ToolReviewRequired? = null
+                    var textPaused = false
                     runAgent(guarded, hooks).catch { failure ->
+                        if (failure is me.rerere.ai.agent.ModelTextPaused) {
+                            textPaused = true
+                            return@catch
+                        }
                         if (failure !is me.rerere.ai.agent.ToolReviewRequired) throw failure
                         blockedTurn = failure
                     }.flowOn(Dispatchers.IO).collect { event ->
@@ -2714,6 +2755,12 @@ class ChatService(
                     }
                     currentCoroutineContext().ensureActive()
                     blockedTurn?.let { throw it }
+                    if (textPaused) {
+                        terminal = ReplyPhase.Stopped
+                        session.inbox.pause()
+                        session.modelPause?.takeIf { it.run == runId }?.scope = turn.scope
+                        return TurnResult.Failed
+                    }
                     if (finishReason == AgentFinishReason.WaitingForWorkspace) throw WorkspaceHold()
                     checkWorkspace(session, pinned)
                     if (finishReason != AgentFinishReason.Paused) {
@@ -2742,6 +2789,8 @@ class ChatService(
                     val finished = session.finishGeneration(displayedReply,
                         if (active) terminal else ReplyPhase.Stopped)
                     savedTurn = finished
+                    session.modelPause?.takeIf { it.scope === turn.scope && it.run == runId && active &&
+                        finished.currentMessages.lastOrNull()?.id == displayedReply }?.saved = finished
                     // A later provider error must not turn a flushed await into a second notice.
                     val claims = synchronized(claimedInRound) { claimedInRound[conversationId]?.toList().orEmpty() }
                     for (claim in claims) if (finished.containsHandoff(claim)) {
@@ -2796,7 +2845,7 @@ class ChatService(
                 }
             }
             // 等待审批时这一轮还没结束，标题、建议和记忆整理等审批之后再做
-            if (background == null && heartbeat == null && (reason == AgentFinishReason.Completed || reason == AgentFinishReason.StepLimitReached)) {
+            if (continuation == null && background == null && heartbeat == null && (reason == AgentFinishReason.Completed || reason == AgentFinishReason.StepLimitReached)) {
                 checkWorkspace(session, pinned)
                 sessionManager.launchWithSession(conversationId) { generateTitle(conversationId) }
                 sessionManager.launchWithSession(conversationId) { generateSuggestion(conversationId) }
@@ -3197,8 +3246,86 @@ class ChatService(
     suspend fun updateChatAssistant(conversationId: Uuid, update: (Assistant) -> Assistant) =
         updateChatAssistant(conversationId, false, update)
 
-    internal suspend fun selectChatModel(conversationId: Uuid, modelId: Uuid) =
-        updateChatAssistant(conversationId, true) { it.copy(chatModelId = modelId) }
+    internal fun modelReview(chat: Conversation, selected: Uuid?): ModelReview? {
+        val settings = settingsStore.settingsFlow.value
+        return settings.proposeModel(chat, selected)?.let { ModelReview(chat, it, settings) }
+    }
+
+    internal suspend fun pauseForModel(review: ModelReview): ModelReview {
+        val chat = review.shown
+        val session = checkNotNull(sessionManager.get(chat.id))
+        check(nativeRun(chat.id) == null)
+        val pause = synchronized(session) {
+            val job = session.getJob() ?: return review
+            check(chat.currentMessages.lastOrNull()?.getTools().isNullOrEmpty())
+            check(job.isActive && session.modelPause == null && chat.parentConversationId == null &&
+                !chat.isAwaitingToolApproval && session.state.value.sameExecutionContext(chat))
+            ModelPause(checkNotNull(session.generationRunId), job).also { session.modelPause = it }
+        }
+        try {
+            pause.job.join()
+            val saved = checkNotNull(pause.saved)
+            val scope = checkNotNull(pause.scope)
+            check(!pause.job.isCancelled && saved === session.state.value && saved.sameExecutionContext(chat, toolAdmission = true) &&
+                saved.currentMessages.lastOrNull()?.replyPhase == ReplyPhase.Stopped &&
+                saved.messageNodes.dropLast(1) == chat.messageNodes.let { nodes ->
+                    if (nodes.lastOrNull()?.currentMessage?.role == MessageRole.ASSISTANT) nodes.dropLast(1) else nodes
+                } &&
+                saved.currentMessages.last().toText().isNotBlank() && !saved.isAwaitingToolApproval &&
+                saved.currentMessages.none { m -> m.getTools().any { !it.isExecuted || it.localStop != null } } &&
+                approvalSettingsFailure(scope.settings, review.settings, scope.assistant, "dispatch_sub_agent") == null)
+            return ModelReview(saved, review.choice, review.settings, scope)
+        } finally {
+            synchronized(session) { if (session.modelPause === pause) session.modelPause = null }
+        }
+    }
+
+    internal suspend fun acceptModel(review: ModelReview, parts: List<UIMessagePart>?, stillCurrent: () -> Boolean): Boolean {
+        val before = review.shown
+        val id = before.id
+        val session = sessionManager.get(id) ?: return false
+        val next = review.settings.confirmedModel(before, review.choice)
+        val old = review.paused
+        fun valid(): Boolean {
+            val live = settingsStore.settingsFlow.value
+            return stillCurrent() && sessionManager.get(id) === session && !session.movingFolder &&
+                !before.isAwaitingToolApproval && before.currentMessages.toolStopReason() == null &&
+                (old == null || before.currentMessages.lastOrNull()?.getTools().isNullOrEmpty()) &&
+                !before.receiptBlocked() && live.getChatModelOf(next)?.let { model ->
+                    !model.enforceMaxContext || !isContextLimitReached(next.lastContextTokens(), model.maxContextTokens)
+                } == true &&
+                session.inbox.state.value.items.isEmpty() && (old == null || (!stopped(id) &&
+                    old.assistant.contextMessageLimit !in 1..2 && session.inbox.state.value.guidances.isEmpty())) &&
+                live.proposeModel(before, review.choice.id) == review.choice &&
+                approvalSettingsFailure(review.settings, live, review.settings.getAssistantOf(before), "dispatch_sub_agent") == null
+        }
+        if (nativeRun(id) != null || !valid() || !session.reserveGenerationSlot()) return false
+        var reserved = true
+        try {
+            if (old != null) {
+                val scope = requestFactory.createContext(settingsStore.awaitLoaded(), before).scope
+                if (scope.binding != old.binding || scope.workspaces != old.workspaces || scope.cwd != old.cwd ||
+                    scope.userAnchor != old.userAnchor || scope.model != old.model || old.workspaces.any { it == null }) return false
+            }
+            if (session.state.value !== before || nativeRun(id) != null ||
+                !session.commitModel(before, next, conversationRepo::updateConversationConfig, ::valid)) return false
+            return synchronized(session) {
+                if (!session.generationSlotReserved || session.state.value !== next || !valid()) return@synchronized false
+                session.releaseGenerationSlot()
+                reserved = false
+                if (old == null) return@synchronized sendMessage(id, checkNotNull(parts))
+                val job = launchGenerationJob(id) {
+                    if (session.state.value !== next || nativeRun(id) != null || stopped(id)) {
+                        addError(IllegalStateException("会话已变化，未继续生成"), id)
+                    } else runTurn(session, origin = GenerationRunOrigin.REGENERATION, continuation = next to old)
+                }
+                session.setJob(job)
+                true
+            }
+        } finally {
+            if (reserved) session.releaseGenerationSlot()
+        }
+    }
 
     private suspend fun updateChatAssistant(
         conversationId: Uuid,
@@ -4652,14 +4779,33 @@ private val independentTools = setOf(
 internal fun independentAuto(name: String, auto: Boolean, fallback: Boolean) =
     auto && !fallback && name in independentTools
 
+internal class ModelPause(val run: Uuid, val job: Job) {
+    @Volatile var saved: Conversation? = null
+    @Volatile var scope: ToolScope? = null
+}
+
+internal class ModelReview(val shown: Conversation, val choice: ModelProposal, val settings: Settings,
+    val paused: ToolScope? = null)
+
+private fun Assistant.executionView() = copy(avatar = me.rerere.rikkahub.data.model.Avatar.Dummy, useAssistantAvatar = false,
+    tags = emptyList(), background = null, backgroundOpacity = 1f, backgroundBlur = 0f,
+    useGradientBackground = false, enableNotification = false)
+
 internal fun approvalSettingsFailure(base: Settings, live: Settings, assistant: Assistant, name: String,
     auto: Boolean = false, fallback: Boolean = false): String? {
     val independent = independentAuto(name, auto, fallback)
     val owner = base.assistants.singleOrNull { it.id == assistant.id } ?: return "助手身份失效"
     val current = live.assistants.singleOrNull { it.id == assistant.id } ?: return "助手身份失效"
-    if ((if (independent) current.copy(mcpServers = owner.mcpServers) else current) != owner) return "助手权限变化"
+    if ((if (independent) current.copy(mcpServers = owner.mcpServers) else current).executionView() != owner.executionView()) return "助手权限变化"
     if (name in setOf("dispatch_sub_agent", "await_sub_agent", "request_child_review") &&
-        live.assistants != base.assistants) return "派发权限变化"
+        live.assistants != base.assistants) {
+        fun candidates(settings: Settings) = me.rerere.rikkahub.data.ai.subagent.dispatchableSubAgents(owner, settings.assistants)
+            .map { it.executionView() }
+        val targets = candidates(base)
+        if (targets != candidates(live) || targets.any { target ->
+                live.assistants.count { it.id == target.id } != 1 || base.assistants.count { it.id == target.id } != 1
+            }) return "派发权限变化"
+    }
     if (!independent) for (id in assistant.mcpServers + owner.mcpServers) {
         val server = base.mcpServers.singleOrNull { it.id == id } ?: return "MCP 配置失效"
         if (live.mcpServers.singleOrNull { it.id == id } != server) return "MCP 权限变化"
@@ -4669,8 +4815,11 @@ internal fun approvalSettingsFailure(base: Settings, live: Settings, assistant: 
     if (live.chatModelId != base.chatModelId) return "模型或路由变化"
     val normalized = live.copy(assistantId = base.assistantId, assistants = base.assistants, mcpServers = base.mcpServers,
         themeId = base.themeId, dynamicColor = base.dynamicColor,
-        displaySetting = live.displaySetting.copy(fontSizeRatio = display.fontSizeRatio, uiScale = display.uiScale,
-            showAssistantBubble = display.showAssistantBubble, bubbleOpacity = display.bubbleOpacity))
+        customThemes = base.customThemes, palette = base.palette, favoriteModels = base.favoriteModels,
+        providerGroups = base.providerGroups, providerGroupAssignments = base.providerGroupAssignments,
+        assistantTags = base.assistantTags,
+        displaySetting = display.copy(userNickname = live.displaySetting.userNickname,
+            userAvatar = live.displaySetting.userAvatar))
     return if (normalized == base) null else "配置变化"
 }
 

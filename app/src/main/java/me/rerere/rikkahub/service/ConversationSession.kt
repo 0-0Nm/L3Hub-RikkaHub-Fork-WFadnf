@@ -192,6 +192,37 @@ class ConversationSession(
         expectedIncarnation = expectedIncarnation,
     )
 
+    internal suspend fun commitModel(before: Conversation, next: Conversation, persist: suspend (Conversation) -> Boolean,
+        valid: () -> Boolean): Boolean =
+        writeMutex.withLock {
+            if (state.value !== before || !isInitialized || !valid()) return@withLock false
+            withContext(NonCancellable) {
+                // Publish only after storage succeeded; never expose an uncommitted provider to senders.
+                if (existsInDatabase) {
+                    if (!persist(next)) return@withContext false
+                    if (lastWritten === before) lastWritten = next
+                } else {
+                    store.write(previous = null, current = next)
+                    existsInDatabase = true
+                    lastWritten = next
+                }
+                val published = synchronized(this@ConversationSession) {
+                    if (state.value !== before || !valid()) false else {
+                        update { next }
+                        true
+                    }
+                }
+                if (!published) {
+                    val current = state.value
+                    check(persist(current)) { "会话变化，需重新核对保存的模型" }
+                    if (current === before && lastWritten === next) lastWritten = before
+                }
+                published
+            }
+        }
+
+    @Volatile internal var modelPause: ModelPause? = null
+
     // Keep a brand-new chat reachable in the drawer, without exposing unsent text as a message or title.
     internal suspend fun retainDraftEntry(generation: Int) {
         writeMutex.withLock {

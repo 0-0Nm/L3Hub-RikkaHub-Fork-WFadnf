@@ -256,6 +256,7 @@ internal class AgentLoop(
                 var attempt = stepStart
                 var firstChunk: TimeMark? = null
                 checkpoint()
+                request.beforeProvider?.invoke()
                 request.provider.streamText(request.providerSetting, messages, params).collect { chunk ->
                     try {
                         val mark = firstChunk ?: TimeSource.Monotonic.markNow().also { firstChunk = it }
@@ -267,6 +268,9 @@ internal class AgentLoop(
                             onProviderOutput()
                         }
                         preview(attempt.withStepStats(base, mark.elapsedNow()), newPartsFrom = base.parts.size, streaming = true)
+                        if (request.pauseAfterText != null && attempt.parts.lastOrNull() is UIMessagePart.Text &&
+                            attempt.parts.size > base.parts.size && attempt.getTools().isEmpty() &&
+                            request.pauseAfterText.invoke()) throw ModelTextPaused()
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Throwable) {
@@ -292,6 +296,7 @@ internal class AgentLoop(
         val result = withRetry(request.retry, onRetry = { checkpoint(); events.emit(AgentEvent.Retrying(it)) }) {
             requestMark = TimeSource.Monotonic.markNow()
             checkpoint()
+            request.beforeProvider?.invoke()
             request.provider.generateText(request.providerSetting, messages, params)
         }
         val requestTime = requestMark.elapsedNow()

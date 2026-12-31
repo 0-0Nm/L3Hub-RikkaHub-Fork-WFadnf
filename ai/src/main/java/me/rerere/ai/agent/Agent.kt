@@ -40,8 +40,13 @@ data class AgentRequest(
     // Name is consumed synchronously for aliasing. No arguments, outputs or call IDs.
     val beginTrace: ((String) -> ToolTrace?)? = null,
     // Studio binds approvals to a live turn, never just the serialized Approved flag.
+    // Called only at provider boundaries, never inside a tool executor.
+    val beforeProvider: (suspend () -> Unit)? = null,
+    val pauseAfterText: (() -> Boolean)? = null,
     val admitCall: (suspend (UIMessage, UIMessagePart.Tool) -> String?)? = null,
 )
+
+class ModelTextPaused : RuntimeException()
 
 enum class ToolPhase { BLOCKED, ENTER, BLOCKED_INSIDE, RETURNED, MCP_OK, MCP_ERROR, UNKNOWN, CANCELLED,
     MCP_BEFORE, MCP_UNCONFIRMED, MCP_RESPONSE, MCP_OUTPUT_LOST, MCP_CANCELLED }

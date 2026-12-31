@@ -35,6 +35,39 @@ import org.junit.Test
 import java.io.IOException
 
 class AgentLoopTest {
+    @Test fun `native switch drains text without retry or subsequent tool`() = runTest {
+        var calls = 0
+        provider.stream { text("partial"); toolCall("late", "write"); finish() }
+        val req = request(tools = listOf(tool("write") { calls++; ok() }), retry = RetryPolicy.NETWORK)
+        val events = mutableListOf<AgentEvent>()
+        val result = runCatching { runAgent(req.copy(pauseAfterText = { true }), hooks).toList(events) }
+        assertTrue(result.exceptionOrNull() is ModelTextPaused)
+        assertEquals(listOf("partial"), events.filterIsInstance<AgentEvent.MessageUpdated>().last().message.texts())
+        assertEquals(1, provider.requests.size)
+        assertEquals(0, calls)
+    }
+
+    @Test fun `fresh continuation keeps the stopped answer in history and never executes old tools`() = runTest {
+        var executed = 0
+        val prior = assistant(UIMessagePart.Text("partial"))
+        provider.stream { text("suffix"); finish() }
+        val req = request(messages = listOf(UIMessage.user("task"), prior, UIMessage.user("continue")),
+            maxSteps = 1, tools = listOf(tool("write") { executed++; ok() }))
+        val result = runToEnd(req.copy(tools = emptyList(), executorOnlyTools = emptyList())).finished()
+        assertEquals(listOf("partial"), prior.texts())
+        assertEquals(listOf("suffix"), result.message.texts())
+        assertTrue(prior.id != result.message.id)
+        assertEquals(1, provider.requests.size)
+        assertEquals(0, executed)
+    }
+
+    @Test fun `stale route stops both provider paths`() = runTest {
+        for (stream in listOf(true, false)) {
+            assertTrue(runCatching { runToEnd(request(stream = stream).copy(beforeProvider = { error("changed") })) }.isFailure)
+        }
+        assertTrue(provider.requests.isEmpty())
+    }
+
     @Test fun `MCP live channel stays empty until SDK and clears on failure`() = runTest {
         val name = "mcp__Spoof__private"
         var observed = emptyList<String?>()

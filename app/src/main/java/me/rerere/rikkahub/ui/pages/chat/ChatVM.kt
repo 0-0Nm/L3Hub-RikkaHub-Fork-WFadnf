@@ -38,6 +38,9 @@ import me.rerere.rikkahub.data.files.FilesManager
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.Avatar
 import me.rerere.rikkahub.data.model.Conversation
+import me.rerere.rikkahub.data.model.modelRouteFor
+import me.rerere.rikkahub.service.ModelReview
+import me.rerere.rikkahub.ui.hooks.ComposerSendSnapshot
 import me.rerere.rikkahub.data.model.Folder
 import me.rerere.rikkahub.data.model.Guidance
 import me.rerere.rikkahub.data.model.GuidanceMode
@@ -323,11 +326,67 @@ class ChatVM(
     internal suspend fun folderMove(request: me.rerere.rikkahub.service.FolderRequest,
         confirmed: me.rerere.rikkahub.service.FolderPlan?) = chatService.folderMove(request, confirmed)
 
-    // 设置聊天模型
+    // Selection is page-local until an explicit send or a safe text continuation.
+    internal var pendingModel by mutableStateOf<Model?>(null)
+        private set
+    internal var modelDialog by mutableStateOf<Pair<ModelReview, ComposerSendSnapshot?>?>(null)
+        private set
+    private var switching = false
+
     fun setChatModel(model: Model) {
-        viewModelScope.launch {
-            chatService.selectChatModel(_conversationId, model.id)
+        if (switching || modelDialog != null) return
+        pendingModel = null
+        val live = settingsStore.settingsFlow.value
+        if (live.modelRouteFor(model.id) == null || live.providers.flatMap { it.models }.singleOrNull { it.id == model.id } != model) {
+            chatService.addError(IllegalStateException("无法唯一核实模型与提供商，未切换"), _conversationId)
+            return
         }
+        val review = chatService.modelReview(conversation.value, model.id) ?: return
+        switching = true
+        viewModelScope.launch {
+            try {
+                val ready = chatService.pauseForModel(review)
+                if (ready.paused == null) pendingModel = model else modelDialog = ready to null
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                chatService.addError(IllegalStateException("未找到可安全续接的流式正文，或任务、工具审批及权限有变化。未切换，请核对现有进度。"), _conversationId)
+            } finally { switching = false }
+        }
+    }
+
+    internal fun reviewSend(snapshot: ComposerSendSnapshot): Boolean {
+        if (switching || modelDialog != null || snapshot.conversationId != _conversationId) return true
+        val chat = conversation.value
+        val settings = settingsStore.settingsFlow.value
+        val target = pendingModel?.id ?: settings.getChatModelOf(chat)?.id
+        if (settings.modelRouteFor(target) == null || settings.assistants.count { it.id == chat.assistantId } != 1) {
+            chatService.addError(IllegalStateException("模型、提供商或助手身份不可核实，未发送。请重新选择。"), _conversationId)
+            return true
+        }
+        val review = chatService.modelReview(chat, target) ?: run {
+            pendingModel = null
+            return false
+        }
+        modelDialog = review to snapshot
+        return true
+    }
+
+    internal fun dismissSwitch() {
+        modelDialog = null
+        pendingModel = null
+    }
+
+    internal suspend fun confirmSwitch(shown: ModelReview, active: () -> Boolean): Boolean {
+        val dialog = modelDialog ?: return false
+        if (switching || dialog.first !== shown) return false
+        switching = true
+        dismissSwitch()
+        return try {
+            chatService.acceptModel(shown, dialog.second?.parts, active)
+        } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+        catch (_: Exception) { false }
+        finally { switching = false }
     }
 
     // 切换搜索方式
@@ -373,6 +432,8 @@ class ChatVM(
     ): Boolean {
         if (content.isEmptyInputMessage()) return false
 
+        if (switching || modelDialog != null || pendingModel != null) return false
+        if (chatService.modelReview(conversation.value, null) != null) return false
         return chatService.sendMessage(_conversationId, content, answer, interject)
     }
 

@@ -222,4 +222,39 @@ class ConversationConfigTest {
         assertEquals(setOf(conversationInjection), bound.modeInjectionIds)
         assertEquals(setOf(lorebook), bound.lorebookIds)
     }
+    @Test fun `switch preserves limits and never mutates defaults or asks twice`() {
+        val s = settings()
+        val draft = conversation()
+        val chat = draft.bindConfig(s).let { it.copy(config = it.config!!.copy(dispatchToolLimit = emptySet())) }
+        val change = checkNotNull(s.proposeModel(chat, modelB.id))
+        assertTrue(change.description.contains("model-a") && change.description.contains("model-b"))
+        val accepted = s.confirmedModel(chat, change)
+        assertNull(s.proposeModel(accepted, modelB.id))
+        assertEquals(emptySet<String>(), accepted.config?.dispatchToolLimit)
+        assertEquals(modelA.id, s.getChatModelOf(draft)?.id)
+        assertTrue(runCatching { s.confirmedModel(accepted, change) }.isFailure)
+        assertEquals(modelB.id, s.confirmedModel(draft, change).config?.chatModelId)
+    }
+
+    @Test fun `same UUID on another provider requires review and stale choice fails`() {
+        val first = settings()
+        val chat = conversation().bindConfig(first)
+        val changed = settings()
+        val review = checkNotNull(changed.proposeModel(chat, null))
+        assertTrue(runCatching { first.confirmedModel(chat, review) }.isFailure)
+        assertNull(changed.proposeModel(changed.confirmedModel(chat, review), null))
+    }
+
+    @Test fun `dispatch compares reachable identities not all assistant preferences`() {
+        val child = Assistant(isSubAgent = true)
+        val unrelated = Assistant(isSubAgent = true)
+        val owner = Assistant(allowedSubAgentIds = setOf(child.id))
+        val base = settings().copy(assistants = listOf(owner, child, unrelated))
+        fun failure(live: Settings) = me.rerere.rikkahub.service.approvalSettingsFailure(base, live, owner, "dispatch_sub_agent")
+        assertNull(failure(base.copy(assistants = listOf(owner, child.copy(backgroundOpacity = .5f),
+            unrelated.copy(chatModelId = modelB.id)), displaySetting = base.displaySetting.copy(showModelIcon = false))))
+        assertEquals("派发权限变化", failure(base.copy(assistants = listOf(owner, unrelated))))
+        assertEquals("助手权限变化", failure(base.copy(assistants = listOf(owner.copy(planMode = true), child))))
+        assertEquals("助手身份失效", failure(base.copy(assistants = listOf(child))))
+    }
 }
