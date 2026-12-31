@@ -268,7 +268,8 @@ internal class AgentLoop(
                             onProviderOutput()
                         }
                         preview(attempt.withStepStats(base, mark.elapsedNow()), newPartsFrom = base.parts.size, streaming = true)
-                        if (request.pauseAfterText != null && attempt.parts.lastOrNull() is UIMessagePart.Text &&
+                        if (request.pauseAfterText != null &&
+                            (attempt.parts.lastOrNull() as? UIMessagePart.Text)?.text?.isNotBlank() == true &&
                             attempt.parts.size > base.parts.size && attempt.getTools().isEmpty() &&
                             request.pauseAfterText.invoke()) throw ModelTextPaused()
                     } catch (e: CancellationException) {
