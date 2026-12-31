@@ -14,6 +14,7 @@ import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.toMessageNode
 import me.rerere.rikkahub.service.endReviewedBatch
 import me.rerere.rikkahub.service.receiptBlocked
+import me.rerere.rikkahub.service.reviewTarget
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -38,6 +39,73 @@ class Studio482Test {
         assertTrue(record.isExecuted)
         assertEquals(ToolStop.UNCONFIRMED, record.localStop)
         assertTrue((record.output.single() as UIMessagePart.Text).text.contains("结果未知"))
+    }
+
+    @Test fun exitPinsDisplayedRevisionAndRejectsReplayAndPendingApproval() {
+        val call = UIMessagePart.Tool("a", "write", "{}", localStop = ToolStop.UNCONFIRMED)
+        val reply = UIMessage(role = MessageRole.ASSISTANT, parts = listOf(call))
+        val node = reply.toMessageNode()
+        val shown = Conversation(assistantId = kotlin.uuid.Uuid.random(), messageNodes = listOf(node))
+        val end = listOf(UIMessagePart.Text("已核对，结束本轮"))
+        assertEquals(reply.id, shown.reviewTarget()?.reply?.id)
+        assertNull(shown.copy(id = kotlin.uuid.Uuid.random()).endReviewedBatch(end, shown))
+        assertNull(shown.copy().endReviewedBatch(end, shown)) // equal-looking replacement
+        fun changed(tool: UIMessagePart.Tool) = shown.copy(messageNodes = listOf(
+            node.copy(messages = listOf(reply.copy(parts = listOf(tool))))))
+        assertNull(changed(call.copy(localStop = ToolStop.RESPONSE_LOST)).endReviewedBatch(end, shown))
+        val pending = changed(call.copy(approvalState = me.rerere.ai.ui.ToolApprovalState.Pending))
+        assertNull(pending.reviewTarget())
+        assertNull(pending.endReviewedBatch(end))
+        assertNull(shown.endReviewedBatch(end + UIMessagePart.Text("extra")))
+        val closed = checkNotNull(shown.endReviewedBatch(end, shown))
+        assertNull(closed.reviewTarget())
+        assertNull(closed.endReviewedBatch(end, shown))
+    }
+
+    @Test fun exitUsesSelectedStopNotLaterNoticeOrHiddenSibling() {
+        val call = UIMessagePart.Tool("a", "write", "{}", localStop = ToolStop.UNCONFIRMED)
+        val reply = UIMessage(role = MessageRole.ASSISTANT, parts = listOf(call))
+        val sibling = UIMessage.user("other")
+        val node = reply.toMessageNode().copy(messages = listOf(reply, sibling))
+        val notice = UIMessage(role = MessageRole.ASSISTANT, parts = listOf(call), isSubAgentNotice = true)
+        val chat = Conversation(assistantId = kotlin.uuid.Uuid.random(),
+            messageNodes = listOf(node, notice.toMessageNode()))
+        val hidden = chat.copy(messageNodes = listOf(node.copy(selectIndex = 1), chat.messageNodes.last()))
+        val end = listOf(UIMessagePart.Text("已核对，结束本轮"))
+        assertNull(hidden.reviewTarget())
+        assertNull(hidden.endReviewedBatch(end, chat))
+        val closed = checkNotNull(chat.endReviewedBatch(end, chat))
+        assertTrue(closed.currentMessages.first().getTools().single().isExecuted)
+        assertEquals(sibling, closed.messageNodes.first().messages[1])
+        assertEquals(notice, closed.currentMessages[1])
+        assertNull(closed.reviewTarget())
+    }
+
+    @Test fun exitNeverSettlesPendingQuestionsOrPermissionsAlongsideStop() {
+        val stop = UIMessagePart.Tool("s", "write", "{}", localStop = ToolStop.UNCONFIRMED)
+        val ask = UIMessagePart.Tool("q", "ask_user", "{}",
+            approvalState = me.rerere.ai.ui.ToolApprovalState.Pending)
+        val permit = ask.copy(toolCallId = "p", toolName = "delete")
+        val end = listOf(UIMessagePart.Text("已核对，结束本轮"))
+        for (waiting in listOf(listOf(ask), listOf(permit), listOf(ask, permit))) {
+            val reply = UIMessage(role = MessageRole.ASSISTANT, parts = waiting + stop)
+            val chat = Conversation(assistantId = kotlin.uuid.Uuid.random(), messageNodes = listOf(reply.toMessageNode()))
+            assertTrue(chat.currentMessages.toolStopReason() != null)
+            assertNull(chat.reviewTarget())
+            assertNull(chat.endReviewedBatch(end))
+            assertTrue(waiting.all { it.isPending })
+        }
+    }
+
+    @Test fun exitRejectsAmbiguousNodeOrMessageAndUnmarkedErrors() {
+        val tool = UIMessagePart.Tool("a", "write", "{}", localStop = ToolStop.REVIEW)
+        val reply = UIMessage(role = MessageRole.ASSISTANT, parts = listOf(tool))
+        val node = reply.toMessageNode()
+        val plain = reply.copy(parts = listOf(tool.copy(localStop = null)))
+        val chat = Conversation(assistantId = kotlin.uuid.Uuid.random(), messageNodes = listOf(node))
+        assertNull(chat.copy(messageNodes = listOf(plain.toMessageNode())).reviewTarget())
+        assertNull(chat.copy(messageNodes = listOf(node.copy(messages = listOf(reply, plain)))).reviewTarget())
+        assertNull(chat.copy(messageNodes = listOf(node.copy(messages = listOf(plain)), node)).reviewTarget())
     }
 
     private val block = toolRow(10, ToolPhase.BLOCKED, "许可过期", 1, 2, 3)

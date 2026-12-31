@@ -13,6 +13,8 @@ class Navigator(private val backStack: MutableList<NavKey>) {
 
     private fun throttle(now: Long, last: Long) = now - last >= NAVIGATION_THROTTLE_MS
 
+    internal fun topChat(): Screen.Chat? = backStack.lastOrNull() as? Screen.Chat
+
     fun navigate(screen: Screen, builder: NavigateOptionsBuilder.() -> Unit = {}) {
         val now = SystemClock.uptimeMillis()
         if (!throttle(now, lastNavigateAt)) return

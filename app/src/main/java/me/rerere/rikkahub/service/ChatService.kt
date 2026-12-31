@@ -52,6 +52,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.withLock
 import me.rerere.ai.agent.AgentEvent
 import me.rerere.ai.agent.AgentFinishReason
+import me.rerere.ai.agent.activeToolStop
 import me.rerere.ai.agent.toolStopReason
 import me.rerere.ai.agent.RetryAttempt
 import me.rerere.ai.agent.runAgent
@@ -1060,14 +1061,17 @@ class ChatService(
         }
     }
 
-    // Direct composer gesture only. Never queue, invoke the model, issue a permit or resume old work.
-    internal fun endReviewedBatch(shown: Conversation, content: List<UIMessagePart>): Boolean {
+    // Direct native gesture only. Never queue, invoke the model, issue a permit or resume old work.
+    internal fun endReviewedBatch(
+        shown: Conversation, content: List<UIMessagePart>, owner: StateFlow<Conversation>,
+    ): Boolean {
         val session = sessionManager.get(shown.id) ?: return false
         synchronized(session) {
             if (session.movingFolder || !session.isInitialized || session.hasGenerationWork ||
                 session.submittingMessage != null) return false
             session.tryUpdate { live ->
-                if (shown.messageNodes != live.messageNodes) null else live.endReviewedBatch(content)
+                if (sessionManager.get(shown.id) !== session || session.state !== owner) null
+                else live.endReviewedBatch(content, shown)
             } ?: return false
             session.inbox.pause()
         }
@@ -4442,13 +4446,26 @@ internal fun earlierResult(text: String) =
 
 internal const val END_REVIEW = "已核对，结束本轮"
 
-internal fun Conversation.endReviewedBatch(content: List<UIMessagePart>): Conversation? {
-    if ((content.singleOrNull() as? UIMessagePart.Text)?.text?.trim() != END_REVIEW ||
-        isAwaitingToolApproval) return null
-    val reason = currentMessages.toolStopReason() ?: return null
-    val node = messageNodes.lastOrNull { it.currentMessage.getTools().any { call -> call.localStop != null } }
-        ?: return null
-    val reply = node.currentMessage
+internal class ReviewTarget(val nodeId: Uuid, val reply: UIMessage, val reason: String)
+
+internal fun Conversation.reviewTarget(): ReviewTarget? {
+    val stop = currentMessages.activeToolStop() ?: return null
+    if (isAwaitingToolApproval) return null
+    // upsertMessage addresses a node then a message by id. Reject ambiguous imports.
+    val node = messageNodes.singleOrNull { it.currentMessage === stop.message } ?: return null
+    if (messageNodes.count { it.id == node.id } != 1 ||
+        node.messages.count { it.id == stop.message.id } != 1) return null
+    return ReviewTarget(node.id, stop.message, stop.reason)
+}
+
+internal fun Conversation.endReviewedBatch(
+    content: List<UIMessagePart>, shown: Conversation = this,
+): Conversation? {
+    // Pin the immutable displayed revision (including branch, message, calls and stop), not just ids.
+    if (this !== shown || (content.singleOrNull() as? UIMessagePart.Text)?.text?.trim() != END_REVIEW) return null
+    val target = reviewTarget() ?: return null
+    val reason = target.reason
+    val reply = target.reply
     val closed = reply.copy(parts = reply.parts.map { part ->
         if (part !is UIMessagePart.Tool || part.isExecuted) part else {
             val text = when (val state = part.approvalState) {
@@ -4459,7 +4476,7 @@ internal fun Conversation.endReviewedBatch(content: List<UIMessagePart>): Conver
             part.copy(output = listOf(UIMessagePart.Text(text)), liveMcp = null)
         }
     })
-    val settled = upsertMessage(node.id, closed)
+    val settled = upsertMessage(target.nodeId, closed)
     return settled.copy(messageNodes = settled.messageNodes + UIMessage.user(END_REVIEW).toMessageNode())
 }
 

@@ -32,6 +32,10 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListItemInfo
 import androidx.compose.foundation.lazy.LazyListState
@@ -191,6 +195,7 @@ fun ChatList(
     errors: List<ChatError> = emptyList(),
     onDismissError: (Uuid) -> Unit = {},
     onClearAllErrors: () -> Unit = {},
+    reviewExit: (@Composable () -> Unit)? = null,
     onRegenerate: (UIMessage) -> Unit = {},
     onEdit: (UIMessage) -> Unit = {},
     // 子代理通知的编辑/删除；都不传时通知只读（预览、导出这类复用）
@@ -263,6 +268,7 @@ fun ChatList(
                 errors = errors,
                 onDismissError = onDismissError,
                 onClearAllErrors = onClearAllErrors,
+                reviewExit = reviewExit,
                 onRegenerate = onRegenerate,
                 onEdit = onEdit,
                 onEditSubAgentNotice = onEditSubAgentNotice,
@@ -341,6 +347,7 @@ private fun ChatListNormal(
     errors: List<ChatError>,
     onDismissError: (Uuid) -> Unit,
     onClearAllErrors: () -> Unit,
+    reviewExit: (@Composable () -> Unit)?,
     onRegenerate: (UIMessage) -> Unit,
     onEdit: (UIMessage) -> Unit,
     onEditSubAgentNotice: ((UIMessage, String) -> Unit)?,
@@ -368,6 +375,8 @@ private fun ChatListNormal(
     // Archived steering is metadata anchored to a reply node, not an extra message in the list.
     val archivedByNode = remember(conversation.config) { conversation.config.archivedGuidanceByNode() }
     val density = LocalDensity.current
+    val showExit = reviewExit != null && !inMap && !loading && !compressing && !selectionState.selecting
+    var panelPx by remember(showExit, conversation.id) { mutableIntStateOf(0) }
     val activity = LocalContext.current as? me.rerere.rikkahub.RouteActivity
 
     DisposableEffect(Unit) {
@@ -635,7 +644,7 @@ private fun ChatListNormal(
                     vertical = 16.dp,
                 ) + PaddingValues(
                     top = innerPadding.calculateTopPadding(),
-                    bottom = 32.dp + innerPadding.calculateBottomPadding(),
+                    bottom = 32.dp + innerPadding.calculateBottomPadding() + with(density) { panelPx.toDp() },
                 ),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(0.dp),
@@ -844,14 +853,21 @@ private fun ChatListNormal(
                 .padding(innerPadding),
         ) {
             // 错误消息卡片
-            if (!selectionState.selecting) ErrorCardsDisplay(
-                errors = errors,
-                onDismissError = onDismissError,
-                onClearAllErrors = onClearAllErrors,
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .zIndex(5f)
-            )
+            if (!selectionState.selecting) {
+                val panel = Modifier.align(Alignment.BottomCenter).zIndex(5f)
+                if (reviewExit == null || !showExit) {
+                    ErrorCardsDisplay(errors, onDismissError, onClearAllErrors, modifier = panel)
+                } else {
+                    androidx.compose.foundation.layout.BoxWithConstraints(panel) {
+                        val cap = minOf(208.dp, maxOf(48.dp, maxHeight * 0.5f))
+                        Column(Modifier.heightIn(max = cap).onSizeChanged { panelPx = it.height }
+                            .verticalScroll(rememberScrollState())) {
+                            reviewExit()
+                            ErrorCardsDisplay(errors, onDismissError, onClearAllErrors)
+                        }
+                    }
+                }
+            }
 
             // 导出对话框
             ChatExportSheet(

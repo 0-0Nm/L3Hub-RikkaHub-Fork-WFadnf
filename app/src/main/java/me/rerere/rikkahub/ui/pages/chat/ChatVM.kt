@@ -364,7 +364,7 @@ class ChatVM(
      * 或者队列暂停还压着旧消息时会拒绝，不再退化成排队）
      */
     internal fun endReviewedBatch(shown: me.rerere.rikkahub.data.model.Conversation, parts: List<UIMessagePart>) =
-        shown.id == _conversationId && chatService.endReviewedBatch(shown, parts)
+        shown.id == _conversationId && chatService.endReviewedBatch(shown, parts, conversation)
 
     fun handleMessageSend(
         content: List<UIMessagePart>,

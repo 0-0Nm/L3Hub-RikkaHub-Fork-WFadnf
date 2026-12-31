@@ -180,6 +180,8 @@ import me.rerere.rikkahub.data.model.liveGuidanceEntries
 import me.rerere.rikkahub.data.repository.WorkspaceRepository
 import me.rerere.rikkahub.service.BackgroundShellStatus
 import me.rerere.rikkahub.service.ChatError
+import me.rerere.rikkahub.service.END_REVIEW
+import me.rerere.rikkahub.service.reviewTarget
 import me.rerere.rikkahub.service.SessionActivity
 import me.rerere.rikkahub.ui.components.ai.BackgroundTasksContent
 import me.rerere.rikkahub.ui.components.ai.BackgroundTasksSheet
@@ -240,6 +242,72 @@ import org.koin.core.parameter.parametersOf
 import kotlin.math.roundToInt
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.uuid.Uuid
+
+@Composable
+private fun ReviewExit(vm: ChatVM, shown: Conversation, nav: Navigator, target: me.rerere.rikkahub.service.ReviewTarget) {
+    val route = nav.topChat() ?: return
+    if (route.id != shown.id.toString()) return
+    val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
+    val toaster = LocalToaster.current
+    val attached = remember(route, lifecycle) { java.util.concurrent.atomic.AtomicBoolean(false) }
+    var prompt by remember(route, lifecycle) { mutableStateOf<Any?>(null) }
+    DisposableEffect(attached) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_PAUSE) prompt = null
+        }
+        lifecycle.addObserver(observer)
+        attached.set(true)
+        onDispose {
+            attached.set(false)
+            lifecycle.removeObserver(observer)
+        }
+    }
+    fun current() = attached.get() && nav.topChat() === route &&
+        lifecycle.currentState == androidx.lifecycle.Lifecycle.State.RESUMED && vm.conversation.value === shown
+
+    androidx.compose.material3.FilledTonalButton(
+        modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp).fillMaxWidth().heightIn(min = 48.dp),
+        shape = MaterialTheme.shapes.medium,
+        onClick = { if (prompt == null && current()) prompt = Any() },
+    ) {
+        Column {
+            val warning = if (target.reply.getTools().any { it.localStop == me.rerere.ai.ui.ToolStop.UNCONFIRMED })
+                "结果未知，请先核对原操作" else target.reason
+            Text(warning, style = MaterialTheme.typography.bodyMedium)
+            Text("核对后结束本轮…", style = MaterialTheme.typography.titleSmall)
+        }
+    }
+    val attempt = prompt ?: return
+    androidx.compose.runtime.key(attempt) {
+        fun dismiss() { if (prompt === attempt) prompt = null }
+        androidx.compose.ui.window.Dialog(onDismissRequest = { dismiss() }) {
+            androidx.compose.material3.Surface(shape = MaterialTheme.shapes.large) {
+                Column(Modifier.verticalScroll(rememberScrollState()).padding(20.dp)) {
+                    Text("结束本轮？", style = MaterialTheme.typography.titleLarge)
+                    Text(target.reason, modifier = Modifier.padding(vertical = 12.dp))
+                    Text("请先到目标端核对原操作。只在本机结束，不重试，不代表操作成功，不恢复旧队列。保留原记录、草稿和附件。")
+                    androidx.compose.material3.TextButton(
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                        onClick = { dismiss() },
+                    ) { Text("取消，继续核对") }
+                    androidx.compose.material3.Button(
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                        onClick = {
+                            if (prompt === attempt) {
+                                dismiss()
+                                if (current() && vm.endReviewedBatch(shown, listOf(UIMessagePart.Text(END_REVIEW)))) {
+                                    toaster.show("本机已结束本轮，未重试；旧队列仍暂停")
+                                } else if (attached.get() && nav.topChat() === route) {
+                                    toaster.show("会话有变化或正忙，未结束；请重新核对", type = ToastType.Error)
+                                }
+                            }
+                        },
+                    ) { Text(END_REVIEW) }
+                }
+            }
+        }
+    }
+}
 
 @Composable
 fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null) {
@@ -1931,7 +1999,16 @@ private fun ChatPageContent(
                             vm.deleteMessage(message)
                         }
                     }
+                    val review = remember(conversation, loadingJob) {
+                        if (loadingJob == null) conversation.reviewTarget() else null
+                    }
+                    val exitPanel: (@Composable () -> Unit)? = if (review == null) null else ({
+                        androidx.compose.runtime.key(review, vm) {
+                            ReviewExit(vm, conversation, navController, review)
+                        }
+                    })
                     ChatList(
+                        reviewExit = exitPanel,
                         innerPadding = innerPadding,
                         conversation = conversation,
                         state = chatListState,

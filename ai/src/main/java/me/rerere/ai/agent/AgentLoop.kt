@@ -38,18 +38,23 @@ private const val LOST = "MCP 已返回但本地结果不完整；请先核对�
 private const val STOPPED = "原批次已停止，请先核对各项结果"
 
 // Notices are not a new user instruction and cannot lift a stop.
-fun List<UIMessage>.toolStopReason(): String? {
+fun List<UIMessage>.toolStopReason(): String? = activeToolStop()?.reason
+
+class ActiveToolStop(val message: UIMessage, val reason: String)
+
+fun List<UIMessage>.activeToolStop(): ActiveToolStop? {
     val last = lastOrNull { !it.isSubAgentNotice && !it.isNoticeOnly && !it.isSynthetic &&
         !it.isContextCheckpoint && (it.role == MessageRole.USER || it.getTools().any { t -> t.localStop != null })
     } ?: return null
     if (last.role != MessageRole.ASSISTANT) return null
     val calls = last.getTools()
-    return when {
+    val reason = when {
         calls.any { it.localStop == ToolStop.UNCONFIRMED } -> VERIFY
         calls.any { it.localStop == ToolStop.RESPONSE_LOST } -> LOST
         calls.any { it.localStop == ToolStop.REVIEW } -> STOPPED
-        else -> null
+        else -> return null
     }
+    return ActiveToolStop(last, reason)
 }
 
 private val reviewReasons = setOf(VERIFY, LOST, STOPPED, "MCP 调用准备失败",
