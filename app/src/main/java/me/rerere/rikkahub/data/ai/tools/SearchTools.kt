@@ -18,16 +18,20 @@ import java.time.LocalDate
 import kotlin.time.Clock
 import kotlin.uuid.Uuid
 
-fun createSearchTools(settings: Settings): Set<Tool> {
+internal fun Settings.activeSearchOptions(): List<SearchServiceOptions> {
+    val settings = this
     val selectedOptions = settings.searchServices.getOrElse(
         index = settings.searchServiceSelected,
         defaultValue = { SearchServiceOptions.DEFAULT },
     )
     // 勾选了多个引擎时全部查询；一个都没勾时沿用当前默认引擎
-    val activeOptions = settings.searchServices
+    return settings.searchServices
         .filter { it.id.toString() in settings.enabledSearchServiceIds }
         .ifEmpty { listOf(selectedOptions) }
+}
 
+fun createSearchTools(settings: Settings): Set<Tool> {
+    val activeOptions = settings.activeSearchOptions()
     return buildSet {
         add(
             Tool(

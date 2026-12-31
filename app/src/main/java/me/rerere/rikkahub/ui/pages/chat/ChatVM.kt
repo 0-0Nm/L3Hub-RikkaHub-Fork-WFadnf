@@ -355,6 +355,24 @@ class ChatVM(
         }
     }
 
+    internal fun reviewConfiguration() {
+        if (switching || modelDialog != null) return
+        val chat = conversation.value
+        val review = chatService.modelReview(chat, pendingModel?.id) ?: run {
+            chatService.addError(IllegalStateException("请核实助手和提供商，重新选择模型或刷新配置"), _conversationId)
+            return
+        }
+        switching = true
+        viewModelScope.launch {
+            try {
+                modelDialog = chatService.pauseForModel(review) to null
+            } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+            catch (_: Exception) {
+                chatService.addError(IllegalStateException("未找到安全正文边界，或权限与任务已变化。请核对现有输出，不会自动重发。"), _conversationId)
+            } finally { switching = false }
+        }
+    }
+
     internal fun reviewSend(snapshot: ComposerSendSnapshot): Boolean {
         if (switching || modelDialog != null || snapshot.conversationId != _conversationId) return true
         val chat = conversation.value
@@ -433,7 +451,6 @@ class ChatVM(
         if (content.isEmptyInputMessage()) return false
 
         if (switching || modelDialog != null || pendingModel != null) return false
-        if (chatService.modelReview(conversation.value, null) != null) return false
         return chatService.sendMessage(_conversationId, content, answer, interject)
     }
 

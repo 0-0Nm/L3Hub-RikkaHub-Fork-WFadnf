@@ -77,6 +77,12 @@ import me.rerere.rikkahub.data.ai.ChatTurnContext
 import me.rerere.rikkahub.data.ai.ToolScope
 import me.rerere.rikkahub.data.model.ModelProposal
 import me.rerere.rikkahub.data.model.proposeModel
+import me.rerere.rikkahub.data.model.requestFailure
+import me.rerere.rikkahub.data.model.activeModesFor
+import me.rerere.rikkahub.data.model.activeBooksFor
+import me.rerere.rikkahub.data.ai.tools.shouldUseExternalWebSearch
+import me.rerere.rikkahub.data.model.requestBranch
+import me.rerere.rikkahub.data.ai.tools.activeSearchOptions
 import me.rerere.rikkahub.data.model.confirmedModel
 import me.rerere.rikkahub.data.model.modelRouteFor
 import me.rerere.rikkahub.data.ai.subagent.enabledDispatcher
@@ -875,11 +881,18 @@ class ChatService(
      * queue preference is disabled. Existing pause/context admission failures still return false
      * so the composer can preserve the complete parts, including attachments.
      */
+    private fun blockedConfig(session: ConversationSession): Boolean {
+        if (!session.isInitialized) return false // checked again after load, before publishing a queued node
+        val reason = settingsStore.settingsFlow.value.requestFailure(session.state.value) ?: return false
+        addError(IllegalStateException(reason), session.id)
+        return true
+    }
+
     fun sendAfterCurrent(conversationId: Uuid, content: List<UIMessagePart>): Boolean {
         if (content.isEmptyInputMessage()) return false
         val session = sessionManager.getOrCreate(conversationId)
         return synchronized(session) {
-            if (!canEnqueueAfterCurrent(session)) return@synchronized false
+            if (blockedConfig(session) || !canEnqueueAfterCurrent(session)) return@synchronized false
             enqueueAfterCurrentAdmitted(session, content)
             dispatchInbox(conversationId)
             true
@@ -1097,6 +1110,7 @@ class ChatService(
         val session = sessionManager.getOrCreate(conversationId)
         return synchronized(session) {
             if (session.movingFolder || session.generationSlotReserved) return@synchronized false
+            if (blockedConfig(session)) return@synchronized false
             val stop = session.state.value.currentMessages.toolStopReason()
             if (stop != null && !session.hasGenerationWork) {
                 reviewError(conversationId, stop)
@@ -1555,6 +1569,7 @@ class ChatService(
         synchronized(session) {
             check(!session.movingFolder) { "正在移动会话" }
             check(text.isNotBlank()) { context.getString(R.string.chat_page_voice_empty) }
+            if (session.isInitialized) settingsStore.settingsFlow.value.requestFailure(session.state.value)?.let { error(it) }
             check(!session.inbox.state.value.paused || session.inbox.state.value.messages.isEmpty()) {
                 context.getString(R.string.chat_page_voice_resume_queue)
             }
@@ -1911,6 +1926,11 @@ class ChatService(
                 hasUserMessage = session.inbox.state.value.messages.isNotEmpty(),
             )
             if (!canDispatch) return null
+            if (session.inbox.state.value.messages.firstOrNull()?.reply == null &&
+                session.inbox.state.value.messages.isNotEmpty() && !session.inbox.state.value.paused && blockedConfig(session)) {
+                session.inbox.pause()
+                return null
+            }
             if (session.state.value.currentMessages.toolStopReason() != null) {
                 session.inbox.pause()
                 return null
@@ -1956,6 +1976,11 @@ class ChatService(
                 if (session.state.value.isAwaitingToolApproval) {
                     session.inbox.holdForReview(queued)
                     reportUnqueueableSend(conversationId, R.string.chat_page_voice_tool_approval)
+                    return@launchGenerationJob
+                }
+                if (blockedConfig(session)) {
+                    if (queued.reply != null) queued.reply?.completeExceptionally(IllegalStateException("配置有变化，请先在聊天页核对"))
+                    else session.inbox.holdForReview(queued)
                     return@launchGenerationJob
                 }
                 if (!queued.notice) { interactive[session] = true; resumeReceipts(session.id) }
@@ -2064,6 +2089,10 @@ class ChatService(
                     return@launchGenerationJob
                 }
                 checkWorkspace(session)
+                if (blockedConfig(session)) {
+                    session.inbox.pause()
+                    return@launchGenerationJob
+                }
                 val notices = session.inbox.takeNotices()
                 if (notices.isEmpty()) return@launchGenerationJob
                 // 存成 user 节点：重新生成和分支都和普通消息一样
@@ -2191,6 +2220,7 @@ class ChatService(
                     session.replyMessageId.value = null
                     ensureInitialized(session)
                     checkWorkspace(session)
+                    if (blockedConfig(session)) return@launchGenerationJob
                     val node = session.state.value.getMessageNodeByMessageId(messageId)
                         ?: return@launchGenerationJob
 
@@ -2205,6 +2235,9 @@ class ChatService(
                             // 查找之后这条消息被删掉了
                             if (index == -1) return@tryUpdate null
                             val keptNodes = conversation.messageNodes.take(index + 1)
+                            settingsStore.settingsFlow.value.requestFailure(conversation.copy(messageNodes = keptNodes))?.let {
+                                error("$it；未截断原分支")
+                            }
                             // 截掉的消息里就有清单的来源时，清单一起清掉
                             val ownerRemoved = conversation.todosOwnerNodeId?.let { owner ->
                                 keptNodes.none { it.id == owner }
@@ -2261,7 +2294,7 @@ class ChatService(
             else -> kotlinx.coroutines.withContext(Dispatchers.IO) {
                 requestFactory.scopeFailure(scope, chat, name, fallback, independent)
             }
-                ?: approvalSettingsFailure(scope.settings, settingsStore.settingsFlow.value, scope.assistant, name, auto, fallback)
+                ?: approvalSettingsFailure(scope.settings, settingsStore.settingsFlow.value, scope.assistant, name, auto, fallback, chat)
         }
     } catch (e: CancellationException) {
         throw e
@@ -2387,6 +2420,7 @@ class ChatService(
                         }
 
                         val checked = session.state.value
+                        if (approved && blockedConfig(session)) return@afterPreviousGeneration
                         if (ticket != null && approved) {
                             nativeReviewFailure(owner, ticket)?.let {
                                 reviewError(owner, it)
@@ -2401,7 +2435,7 @@ class ChatService(
                             if (newApprovalState == ToolApprovalState.Approved &&
                                 (ticket == null || !ticket.live() || !checked.sameExecutionContext(chat, toolAdmission = true) ||
                                     approvalSettingsFailure(ticket.scope.settings, settingsStore.settingsFlow.value,
-                                        ticket.assistant, pending.toolName) != null)
+                                        ticket.assistant, pending.toolName, bound = chat) != null)
                             ) return@tryUpdate null
                             val next = chat.withToolApproval(toolCallId, newApprovalState) ?: return@tryUpdate null
                             if (ticket != null && !NativeApprovals.take(ticket)) return@tryUpdate null
@@ -2477,6 +2511,7 @@ class ChatService(
             val pinned = nativeRun(conversationId)
             checkWorkspace(session, pinned)
             verifyHeartbeat()
+            settingsStore.awaitLoaded().requestFailure(session.state.value)?.let { error(it) }
             val permits = NativeApprovals.begin(conversationId, origin == GenerationRunOrigin.TOOL_APPROVAL)
             session.startGenerationRun(runId, origin, conversationRepo::updateConversationConfig)
             val settings = settingsStore.awaitLoaded()
@@ -2524,6 +2559,7 @@ class ChatService(
                 it.offer.input.run == pinned && it.intent == null && origin != GenerationRunOrigin.TOOL_APPROVAL &&
                     conversation.parentConversationId != null && currentOffer(conversationId, it)
             }
+            settings.requestFailure(conversation)?.let { error(it) }
             val turn = requestFactory.createContext(settings, conversation,
                 heartbeatOnly = heartbeat != null,
                 proposalOptions = invitation?.offer?.options.orEmpty(),
@@ -2647,6 +2683,7 @@ class ChatService(
                         beforeProvider = {
                             val live = settingsStore.settingsFlow.value
                             val now = session.state.value
+                            checkRequest(turn.scope, conversation, now, live)
                             val route = live.modelRouteFor(turn.model.id)
                             check(session.modelPause?.run != runId) { "切换时还没有安全的流式正文，已停止，未请求新模型" }
                             check(now.assistantId == conversation.assistantId && live.assistants.count { it.id == now.assistantId } == 1 &&
@@ -2688,7 +2725,7 @@ class ChatService(
                                 !permit.matches(live, ToolApprovalState.Approved) || !permit.sameCall(call) -> "任务或调用变化"
                             permit.assistant.executionView() != turn.assistant.executionView() || permit.cwd != turn.workspaceCwds ||
                                 permit.scope.workspaces != turn.scope.workspaces -> "执行范围变化"
-                            else -> approvalSettingsFailure(permit.scope.settings, settings, turn.assistant, call.toolName)
+                            else -> approvalSettingsFailure(permit.scope.settings, settings, turn.assistant, call.toolName, bound = live)
                                 ?: permissionFailure(permit.scope, live, call.toolName)
                                 ?: if (!permit.live()) "许可过期" else null
                         } ?: session.state.value.let { latest ->
@@ -3199,7 +3236,9 @@ class ChatService(
         }) { context.getString(R.string.chat_page_compress_handle_pending_tools) }
 
         // 必须和对话用同一个模型、同一套请求组装，才能命中提示词缓存
-        val turn = requestFactory.createContext(settingsStore.awaitLoaded(), conversation)
+        val compressionSettings = settingsStore.awaitLoaded()
+        compressionSettings.requestFailure(conversation)?.let { error(it) }
+        val turn = requestFactory.createContext(compressionSettings, conversation)
         // 上一个检查点本身要进摘要输入，否则上次压缩之前的信息全丢；
         // 但它之前的原文已经由它替代，再发一遍既重复付费，也可能把压缩请求顶出模型窗口
         val checkpointMessage = nodes.getOrNull(checkpointIndex)?.currentMessage
@@ -3211,6 +3250,7 @@ class ChatService(
         val summary = requestFactory.generateCompressionSummary(
             turn = turn,
             messages = summaryMessages,
+            checkRequestLive = { checkRequest(turn.scope, conversation, session.state.value, settingsStore.settingsFlow.value) },
             compressPrompt = buildCompressPrompt(
                 additionalPrompt = additionalPrompt,
                 locale = Locale.getDefault().displayName,
@@ -3246,8 +3286,17 @@ class ChatService(
     suspend fun updateChatAssistant(conversationId: Uuid, update: (Assistant) -> Assistant) =
         updateChatAssistant(conversationId, false, update)
 
+    private fun checkRequest(scope: ToolScope, start: Conversation, now: Conversation, live: Settings) {
+        check(start.sameExecutionContext(now, toolAdmission = true) && start.requestBranch() == now.requestBranch()) {
+            "会话、分支、工作区或工具范围已变化，已阻止新请求"
+        }
+        live.requestFailure(now)?.let { error(it) }
+        approvalSettingsFailure(scope.settings, live, scope.assistant, "<provider-request>", bound = start)?.let { error(it) }
+    }
+
     internal fun modelReview(chat: Conversation, selected: Uuid?): ModelReview? {
         val settings = settingsStore.settingsFlow.value
+        if (settings.assistants.count { it.id == chat.assistantId } != 1) return null
         return settings.proposeModel(chat, selected)?.let { ModelReview(chat, it, settings) }
     }
 
@@ -3274,6 +3323,7 @@ class ChatService(
                 saved.currentMessages.last().toText().isNotBlank() && !saved.isAwaitingToolApproval &&
                 saved.currentMessages.none { m -> m.getTools().any { !it.isExecuted || it.localStop != null } } &&
                 approvalSettingsFailure(scope.settings, review.settings, scope.assistant, "dispatch_sub_agent") == null)
+            check(review.settings.proposeModel(saved, review.choice.id) == review.choice)
             return ModelReview(saved, review.choice, review.settings, scope)
         } finally {
             synchronized(session) { if (session.modelPause === pause) session.modelPause = null }
@@ -3290,11 +3340,14 @@ class ChatService(
             val live = settingsStore.settingsFlow.value
             return stillCurrent() && sessionManager.get(id) === session && !session.movingFolder &&
                 !before.isAwaitingToolApproval && before.currentMessages.toolStopReason() == null &&
+                before.currentMessages.none { m -> m.getTools().any { !it.isExecuted && it.canResumeExecution } } &&
                 (old == null || before.currentMessages.lastOrNull()?.getTools().isNullOrEmpty()) &&
                 !before.receiptBlocked() && live.getChatModelOf(next)?.let { model ->
-                    !model.enforceMaxContext || !isContextLimitReached(next.lastContextTokens(), model.maxContextTokens)
+                    (old == null || BuiltInTools.Search !in model.tools) &&
+                        (old == null && parts == null || !model.enforceMaxContext ||
+                            !isContextLimitReached(next.lastContextTokens(), model.maxContextTokens))
                 } == true &&
-                session.inbox.state.value.items.isEmpty() && (old == null || (!stopped(id) &&
+                (old == null && parts == null || session.inbox.state.value.items.isEmpty()) && (old == null || (!stopped(id) &&
                     old.assistant.contextMessageLimit !in 1..2 && session.inbox.state.value.guidances.isEmpty())) &&
                 live.proposeModel(before, review.choice.id) == review.choice &&
                 approvalSettingsFailure(review.settings, live, review.settings.getAssistantOf(before), "dispatch_sub_agent") == null
@@ -3304,7 +3357,14 @@ class ChatService(
         try {
             if (old != null) {
                 val scope = requestFactory.createContext(settingsStore.awaitLoaded(), before).scope
-                if (scope.binding != old.binding || scope.workspaces != old.workspaces || scope.cwd != old.cwd ||
+                if (scope.assistant.id != old.assistant.id || scope.parent != old.parent || scope.task != old.task ||
+                    scope.folder != old.folder || scope.config?.dispatchToolLimit != old.config?.dispatchToolLimit ||
+                    scope.config?.relayIsolated != old.config?.relayIsolated || scope.config?.mcpServers != old.config?.mcpServers ||
+                    scope.assistant.mcpServers != old.assistant.mcpServers ||
+                    scope.assistant.enabledSkills != old.assistant.enabledSkills ||
+                    scope.config?.workspaceIds?.toList() != old.config?.workspaceIds?.toList() ||
+                    scope.config?.workspaceId != old.config?.workspaceId ||
+                    scope.binding != old.binding || scope.workspaces != old.workspaces || scope.cwd != old.cwd ||
                     scope.userAnchor != old.userAnchor || scope.model != old.model || old.workspaces.any { it == null }) return false
             }
             if (session.state.value !== before || nativeRun(id) != null ||
@@ -3313,7 +3373,7 @@ class ChatService(
                 if (!session.generationSlotReserved || session.state.value !== next || !valid()) return@synchronized false
                 session.releaseGenerationSlot()
                 reserved = false
-                if (old == null) return@synchronized sendMessage(id, checkNotNull(parts))
+                if (old == null) return@synchronized parts == null || sendMessage(id, parts)
                 val job = launchGenerationJob(id) {
                     if (session.state.value !== next || nativeRun(id) != null || stopped(id)) {
                         addError(IllegalStateException("会话已变化，未继续生成"), id)
@@ -4792,12 +4852,21 @@ private fun Assistant.executionView() = copy(avatar = me.rerere.rikkahub.data.mo
     useGradientBackground = false, enableNotification = false)
 
 internal fun approvalSettingsFailure(base: Settings, live: Settings, assistant: Assistant, name: String,
-    auto: Boolean = false, fallback: Boolean = false): String? {
+    auto: Boolean = false, fallback: Boolean = false, bound: Conversation? = null): String? {
     val independent = independentAuto(name, auto, fallback)
     val owner = base.assistants.singleOrNull { it.id == assistant.id } ?: return "助手身份失效"
     val current = live.assistants.singleOrNull { it.id == assistant.id } ?: return "助手身份失效"
-    if ((if (independent) current.copy(mcpServers = owner.mcpServers) else current).executionView() != owner.executionView()) return "助手权限变化"
-    if (name in setOf("dispatch_sub_agent", "await_sub_agent", "request_child_review") &&
+    // Only known local tools / request assembly use the pinned defaults. Dispatch and unknown
+    // operations can consult other assistants and global defaults. Keep those comparisons strict.
+    val cfg = bound?.config
+    val pinned = !fallback && (name in independentTools || name == "<provider-request>") && bound != null && cfg != null &&
+        bound.assistantId == owner.id && cfg.chatModelId != null && cfg.modelRoute != null &&
+        cfg.modelRoute == base.modelRouteFor(cfg.chatModelId) && cfg.modelRoute == live.modelRouteFor(cfg.chatModelId)
+    var effective = if (independent) current.copy(mcpServers = owner.mcpServers) else current
+    if (pinned) effective = effective.copy(chatModelId = owner.chatModelId, reasoningLevel = owner.reasoningLevel,
+        enableWebSearch = owner.enableWebSearch, modeInjectionIds = owner.modeInjectionIds, lorebookIds = owner.lorebookIds)
+    if (effective.executionView() != owner.executionView()) return "助手权限变化"
+    if (name in setOf("dispatch_sub_agent", "await_sub_agent", "request_child_review", "<provider-request>") &&
         live.assistants != base.assistants) {
         fun candidates(settings: Settings) = me.rerere.rikkahub.data.ai.subagent.dispatchableSubAgents(owner, settings.assistants)
             .map { it.executionView() }
@@ -4812,7 +4881,18 @@ internal fun approvalSettingsFailure(base: Settings, live: Settings, assistant: 
     }
     val display = base.displaySetting
     // selectAssistant changes the foreground default only. The owner above must still be unique.
-    if (live.chatModelId != base.chatModelId) return "模型或路由变化"
+    if (!pinned && live.chatModelId != base.chatModelId) return "模型或路由变化"
+    if (pinned) {
+        val chat = checkNotNull(bound)
+        val active = base.getAssistantOf(chat)
+        val latest = live.getAssistantOf(chat)
+        if (base.activeModesFor(active) != live.activeModesFor(latest) ||
+            base.activeBooksFor(active) != live.activeBooksFor(latest)) return "模式或世界书变化"
+        val model = base.getChatModelOf(chat) ?: return "模型失效"
+        if (shouldUseExternalWebSearch(active, model) &&
+            (base.activeSearchOptions() != live.activeSearchOptions() || base.searchCommonOptions != live.searchCommonOptions))
+            return "搜索服务变化"
+    }
     val normalized = live.copy(assistantId = base.assistantId, assistants = base.assistants, mcpServers = base.mcpServers,
         themeId = base.themeId, dynamicColor = base.dynamicColor,
         customThemes = base.customThemes, palette = base.palette, favoriteModels = base.favoriteModels,
@@ -4820,7 +4900,12 @@ internal fun approvalSettingsFailure(base: Settings, live: Settings, assistant: 
         assistantTags = base.assistantTags,
         displaySetting = display.copy(userNickname = live.displaySetting.userNickname,
             userAvatar = live.displaySetting.userAvatar))
-    return if (normalized == base) null else "配置变化"
+    // Unknown future settings stay in the residual guard; never derive approval from a UI digest.
+    val residual = if (!pinned) normalized else normalized.copy(chatModelId = base.chatModelId,
+        modeInjections = base.modeInjections, lorebooks = base.lorebooks, searchServices = base.searchServices,
+        searchCommonOptions = base.searchCommonOptions, enabledSearchServiceIds = base.enabledSearchServiceIds,
+        searchServiceSelected = base.searchServiceSelected)
+    return if (residual == base) null else "配置变化"
 }
 
 internal fun Conversation.sameExecutionContext(other: Conversation, independent: Boolean = false,

@@ -57,6 +57,7 @@ import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.ConversationConfig
 import me.rerere.rikkahub.data.model.MemoryFile
 import me.rerere.rikkahub.data.model.PromptInjection
+import me.rerere.rikkahub.data.model.requestPrompt
 import me.rerere.rikkahub.data.model.TodoItem
 import me.rerere.rikkahub.data.model.effectiveContextWindow
 import me.rerere.rikkahub.data.model.estimateMessageTokens
@@ -426,10 +427,11 @@ class ChatRequestFactory(
         turn: ChatTurnContext,
         messages: List<UIMessage>,
         compressPrompt: String,
+        checkRequestLive: () -> Unit,
     ): String {
         // 组装请求要把全部历史过一遍输入转换器，长对话要算好几秒：不能放在调用方的主线程上，
         // 这段纯计算里也检查不到取消。放进独立的协程，调用方取消时 await 立刻返回、不用等它算完。
-        val work = CoroutineScope(Dispatchers.IO).async { buildCompressionSummary(turn, messages, compressPrompt) }
+        val work = CoroutineScope(Dispatchers.IO).async { buildCompressionSummary(turn, messages, compressPrompt, checkRequestLive) }
         return try {
             work.await()
         } finally {
@@ -441,9 +443,10 @@ class ChatRequestFactory(
         turn: ChatTurnContext,
         messages: List<UIMessage>,
         compressPrompt: String,
+        checkRequestLive: () -> Unit,
     ): String {
         // 首条不是 user 的会话（比如助手预设消息开头的会话）要补一条，否则 Claude/Gemini 会拒绝
-        val summary = requestCompressionSummary(turn, messages.withLeadingUserTurn(), compressPrompt)
+        val summary = requestCompressionSummary(turn, messages.withLeadingUserTurn(), compressPrompt, checkRequestLive)
         // 模型拒绝或答非所问时不满足七段结构，宁可压缩失败也别拿无效文本替换历史
         if (!summary.isUsableCompressionSummary()) {
             error(context.getString(R.string.chat_page_compress_malformed))
@@ -462,6 +465,7 @@ class ChatRequestFactory(
         turn: ChatTurnContext,
         messages: List<UIMessage>,
         prompt: String,
+        checkRequestLive: () -> Unit,
         transformers: List<InputMessageTransformer> = inputTransformers,
         includeTools: Boolean = true,
     ): String {
@@ -497,6 +501,7 @@ class ChatRequestFactory(
                 context, java.util.UUID.fromString(turn.conversationId.toString()))
             if (native?.phase?.fenced == true)
                 throw kotlinx.coroutines.CancellationException("等待工作区")
+            checkRequestLive()
             usageRecorder.wrap(
                 providerManager.getProviderByType(turn.providerSetting),
                 UsageTag(UsageSource.COMPRESSION, turn.assistant.id, turn.conversationId),
@@ -600,12 +605,7 @@ private fun buildSystemPrompt(
 ): String {
     val assistant = turn.assistant
     return buildString {
-        val effectiveSystemPrompt =
-            if (assistant.allowConversationSystemPrompt && !turn.conversationSystemPrompt.isNullOrBlank()) {
-                turn.conversationSystemPrompt
-            } else {
-                assistant.systemPrompt
-            }
+        val effectiveSystemPrompt = assistant.requestPrompt(turn.conversationSystemPrompt)
         if (effectiveSystemPrompt.isNotBlank()) {
             append(effectiveSystemPrompt)
         }

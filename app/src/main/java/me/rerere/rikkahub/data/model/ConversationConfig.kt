@@ -1,6 +1,10 @@
 package me.rerere.rikkahub.data.model
 
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import me.rerere.rikkahub.data.ai.tools.activeSearchOptions
+import me.rerere.rikkahub.data.ai.tools.shouldUseExternalWebSearch
 import me.rerere.ai.core.ReasoningLevel
 import me.rerere.ai.provider.BuiltInTools
 import me.rerere.ai.provider.Model
@@ -38,6 +42,8 @@ data class ConversationConfig(
     val relayIsolated: Boolean = false,
     // Null means no extra restriction. Empty means no Studio tools, including nested dispatch.
     val dispatchToolLimit: Set<String>? = null,
+    // Branch-local request preferences only; never grants or raw prompt text.
+    val requestBaselines: Map<String, Map<String, String>> = emptyMap(),
 )
 
 /** Ordered active entries, including a legacy singleton that predates the multi-card field. */
@@ -102,6 +108,7 @@ fun Conversation.withAssistantUpdate(
     } else {
         copy(
             config = updated.toConversationConfig().copy(
+                requestBaselines = config.requestBaselines,
                 relayIsolated = config.relayIsolated,
                 dispatchToolLimit = config.dispatchToolLimit,
                 modelRoute = if (!explicitModelSelection && updated.chatModelId == config.chatModelId) {
@@ -202,7 +209,7 @@ fun Conversation.bindConfig(settings: Settings): Conversation {
         // 旧版本允许会话单独绑定注入，这类会话保留自己的绑定
         modeInjectionIds = modeInjectionIds.ifEmpty { assistant.modeInjectionIds },
         lorebookIds = lorebookIds.ifEmpty { assistant.lorebookIds },
-    )
+    ).let { if (newConversation) settings.seedRequest(it) else it }
 }
 
 internal fun narrowDispatchTools(inherited: Set<String>?, requested: Set<String>?): Set<String>? = when {
@@ -212,14 +219,87 @@ internal fun narrowDispatchTools(inherited: Set<String>?, requested: Set<String>
 }
 
 // A proposal is not an authorization. Keep it out of Settings and conversation backups.
-internal data class ModelProposal(val id: Uuid, val route: String, val description: String)
+internal data class ModelProposal(val id: Uuid, val route: String, val description: String,
+    val branch: String, val snapshot: Map<String, String>, val previous: Map<String, String>?)
+
+private fun fingerprint(text: String) = java.security.MessageDigest.getInstance("SHA-256")
+    .digest(text.encodeToByteArray()).joinToString("") { (it.toInt() and 255).toString(16).padStart(2, '0') }
+
+// Appending a turn is not a fork. Changing a selected variant is.
+internal fun Conversation.requestBranch() = fingerprint(buildString {
+    append("488:$id:$assistantId:$parentConversationId")
+    for (node in messageNodes) if (node.messages.size > 1) append(":${node.id}:${node.currentMessage.id}")
+})
+
+internal fun Assistant.requestPrompt(custom: String?): String =
+    if (allowConversationSystemPrompt && !custom.isNullOrBlank()) custom else systemPrompt
+
+internal fun Settings.activeModesFor(a: Assistant) = modeInjections.filter { it.enabled && it.id in a.modeInjectionIds }
+internal fun Settings.activeBooksFor(a: Assistant) = lorebooks.filter { it.enabled && it.id in a.lorebookIds }
+
+private fun Settings.requestSnapshot(chat: Conversation): Map<String, String> {
+    val a = getAssistantOf(chat)
+    val model = checkNotNull(getChatModelOf(chat))
+    val source = if (a.allowConversationSystemPrompt && !chat.customSystemPrompt.isNullOrBlank()) "会话" else "助手"
+    val modes = activeModesFor(a)
+    val books = activeBooksFor(a)
+    return linkedMapOf(
+        "模型路由" to checkNotNull(chat.config?.modelRoute),
+        "会话推理" to a.reasoningLevel.name,
+        "系统提示" to "$source:${fingerprint(a.requestPrompt(chat.customSystemPrompt))}",
+        "助手模板" to fingerprint(a.messageTemplate),
+        "模式" to "${modes.size}:${fingerprint(Json.encodeToString(modes))}",
+        "世界书" to "${books.size}:${fingerprint(Json.encodeToString(books))}",
+        "技能选择" to "${a.enabledSkills.size}:${fingerprint(Json.encodeToString(a.enabledSkills.sorted()))}",
+        "搜索" to when {
+            BuiltInTools.Search in model.tools -> "模型内置"
+            shouldUseExternalWebSearch(a, model) -> {
+                val engines = activeSearchOptions()
+                "外部×${engines.size}:" + fingerprint(Json.encodeToString(engines) + ":" + Json.encodeToString(searchCommonOptions))
+            }
+            else -> "关闭"
+        },
+        "助手采样与输出" to fingerprint("${a.temperature}:${a.topP}:${a.topK}:${a.maxTokens}:${a.streamOutput}:${a.contextMessageLimit}"),
+    )
+}
+
+private fun Conversation.recordRequest(branch: String, values: Map<String, String>): Conversation {
+    val cfg = checkNotNull(config)
+    // Eviction requires another review, never implicit consent.
+    val retained = (cfg.requestBaselines - branch).entries.toList().takeLast(31).associate { it.toPair() }
+    return copy(config = cfg.copy(requestBaselines = retained + (branch to values)))
+}
+
+internal fun Settings.seedRequest(bound: Conversation): Conversation {
+    val cfg = bound.config ?: return bound
+    if (cfg.modelRoute == null || cfg.modelRoute != modelRouteFor(cfg.chatModelId) ||
+        assistants.count { it.id == bound.assistantId } != 1) return bound
+    return bound.recordRequest(bound.requestBranch(), requestSnapshot(bound))
+}
+
+internal fun Settings.requestFailure(chat: Conversation): String? {
+    if (assistants.count { it.id == chat.assistantId } != 1) return "助手身份不可核实"
+    val model = getChatModelOf(chat) ?: return "模型失效，请重新选择提供商和模型"
+    val route = modelRouteFor(model.id) ?: return "提供商不可核实，请重新选择模型"
+    val cfg = chat.config ?: return if (chat.newConversation) null else "旧会话未绑定，请先在聊天页确认配置"
+    if (cfg.chatModelId != model.id || cfg.modelRoute != route) return "模型或路由变化，请先在聊天页确认"
+    if (cfg.requestBaselines[chat.requestBranch()] != requestSnapshot(chat))
+        return "本分支配置变化或尚未核对，请在聊天页确认配置后发送"
+    return null
+}
 
 internal fun Settings.proposeModel(chat: Conversation, selected: Uuid?): ModelProposal? {
+    if (assistants.count { it.id == chat.assistantId } != 1) return null
     val config = chat.config
     val id = selected ?: getChatModelOf(chat)?.id ?: return null
     val route = modelRouteFor(id) ?: return null
-    if (config == null && getChatModelOf(chat)?.id == id ||
-        config?.chatModelId == id && config.modelRoute == route) return null
+    if (config == null && chat.newConversation && getChatModelOf(chat)?.id == id) return null
+    val branch = chat.requestBranch()
+    val previous = config?.requestBaselines?.get(branch)
+    val target = targetChat(chat, id, route)
+    if (getChatModelOf(target) == null) return null
+    val snapshot = requestSnapshot(target)
+    if (config?.chatModelId == id && config.modelRoute == route && previous == snapshot) return null
     fun label(key: Uuid?, fingerprint: String?): String {
         val provider = providers.singleOrNull { p -> p.models.any { it.id == key } }
         val model = provider?.models?.singleOrNull { it.id == key }
@@ -231,15 +311,43 @@ internal fun Settings.proposeModel(chat: Conversation, selected: Uuid?): ModelPr
     }
     val prior = config?.chatModelId ?: getChatModelOf(chat)?.id
     val old = if (config == null) modelRouteFor(prior) else config.modelRoute
-    return ModelProposal(id, route, label(prior, old) + "\n→ " + label(id, route))
+    val description = buildList {
+        if (previous == null) add("本分支没有已核对的配置记录")
+        add(if (id != prior || route != old) label(prior, old) + "\n→ " + label(id, route) else label(id, route))
+        for ((key, value) in snapshot) {
+            val before = previous?.get(key)
+            if (value == before || key == "模型路由") continue
+            // Never render strings from imported baseline maps.
+            val priorHint = before?.substringBefore(':')?.takeIf { oldValue ->
+                when (key) {
+                    "会话推理" -> ReasoningLevel.entries.any { it.name == oldValue }
+                    "搜索" -> oldValue in setOf("模型内置", "关闭") || oldValue.matches(Regex("外部×[0-9]{1,6}"))
+                    "系统提示" -> oldValue in setOf("会话", "助手")
+                    "模式", "世界书", "技能选择" -> oldValue.matches(Regex("[0-9]{1,6}"))
+                    else -> false
+                }
+            }?.let { "$it → " }.orEmpty()
+            val summary = when (key) {
+                "会话推理", "搜索", "系统提示" -> value.substringBefore(':')
+                "模式", "世界书", "技能选择" -> value.substringBefore(':') + " 项"
+                else -> "内容隐藏"
+            }
+            add("$key · ${if (before == null) "当前" else "已变更"}：$priorHint$summary")
+        }
+    }.joinToString("\n")
+    return ModelProposal(id, route, description, branch, snapshot, previous)
 }
 
 internal fun Settings.confirmedModel(chat: Conversation, choice: ModelProposal): Conversation {
     require(proposeModel(chat, choice.id) == choice && assistants.singleOrNull { it.id == chat.assistantId } != null)
+    return targetChat(chat, choice.id, choice.route).recordRequest(choice.branch, choice.snapshot)
+}
+
+private fun Settings.targetChat(chat: Conversation, id: Uuid, route: String): Conversation {
     val bound = if (chat.config == null) chat.bindConfig(this) else chat
     val config = checkNotNull(bound.config)
-    val next = config.copy(chatModelId = choice.id, modelRoute = choice.route,
-        builtInSearch = if (config.chatModelId == choice.id) config.builtInSearch
-            else findModelById(choice.id)?.tools?.contains(BuiltInTools.Search) == true)
+    val next = config.copy(chatModelId = id, modelRoute = route,
+        builtInSearch = if (config.chatModelId == id) config.builtInSearch
+            else findModelById(id)?.tools?.contains(BuiltInTools.Search) == true)
     return bound.copy(config = next)
 }

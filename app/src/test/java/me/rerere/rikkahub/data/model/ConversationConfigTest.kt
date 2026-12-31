@@ -257,4 +257,63 @@ class ConversationConfigTest {
         assertEquals("助手权限变化", failure(base.copy(assistants = listOf(owner.copy(planMode = true), child))))
         assertEquals("助手身份失效", failure(base.copy(assistants = listOf(child))))
     }
+
+    @Test fun mergedReviewUsesEffectiveInputsAndRejectsStalePrompt() {
+        val s = settings(assistant.copy(allowConversationSystemPrompt = true))
+        val initial = s.seedRequest(conversation().bindConfig(s))
+        val chat = initial.copy(customSystemPrompt = "private-A", config = initial.config!!.copy(
+            reasoningLevel = ReasoningLevel.OFF, enabledSkills = setOf("private-B")))
+        val live = s.copy(modeInjections = listOf(s.modeInjections.single().copy(content = "private-C")),
+            lorebooks = listOf(s.lorebooks.single().copy(name = "private-D")))
+        val proposal = checkNotNull(live.proposeModel(chat, modelB.id))
+        for (name in listOf("推理", "系统提示", "模式", "世界书", "技能", "搜索", "model-b"))
+            assertTrue(proposal.description.contains(name))
+        assertFalse(proposal.description.contains("private-"))
+        assertFalse(proposal.snapshot.toString().contains("private-"))
+        assertTrue(runCatching { live.confirmedModel(chat.copy(customSystemPrompt = "changed"), proposal) }.isFailure)
+        val next = live.confirmedModel(chat, proposal)
+        assertNull(live.requestFailure(next))
+        assertNull(live.proposeModel(next, null))
+        assertTrue(live.requestFailure(chat) != null)
+        assertEquals(initial.config?.mcpServers, next.config?.mcpServers)
+    }
+
+    @Test fun legacyAndForkRequireIndependentReview() {
+        val s = settings()
+        val legacy = conversation().bindConfig(s)
+        assertTrue(s.requestFailure(legacy) != null)
+        val node = MessageNode(messages = listOf(me.rerere.ai.ui.UIMessage.user("a"), me.rerere.ai.ui.UIMessage.user("b")))
+        val first = legacy.copy(messageNodes = listOf(node))
+        val verified = s.confirmedModel(first, checkNotNull(s.proposeModel(first, null)))
+        val other = verified.copy(messageNodes = listOf(node.copy(selectIndex = 1)))
+        assertTrue(s.requestFailure(other) != null)
+        val saved = s.confirmedModel(other, checkNotNull(s.proposeModel(other, null)))
+        val encoded = kotlinx.serialization.json.Json.encodeToString(ConversationConfig.serializer(), saved.config!!)
+        val restored = saved.copy(config = kotlinx.serialization.json.Json.decodeFromString(ConversationConfig.serializer(), encoded))
+        assertNull(s.requestFailure(restored))
+        assertNull(s.requestFailure(restored.copy(messageNodes = first.messageNodes)))
+        assertTrue(s.requestFailure(saved.copy(id = Uuid.random())) != null)
+        assertTrue(s.copy(assistants = emptyList()).requestFailure(saved) != null)
+        assertTrue(s.requestFailure(saved.copy(config = saved.config!!.copy(modelRoute = UNVERIFIED_ROUTE))) != null)
+    }
+
+    @Test fun pinnedDefaultsAndInactiveSearchAreNotRevocation() {
+        val s = settings()
+        val chat = s.seedRequest(conversation().bindConfig(s))
+        fun failure(next: Settings, name: String = "todo_write") = me.rerere.rikkahub.service.approvalSettingsFailure(
+            s, next, s.getAssistantOf(chat), name, bound = chat)
+        val drift = s.copy(chatModelId = Uuid.random(), assistants = listOf(assistant.copy(reasoningLevel = ReasoningLevel.OFF)),
+            searchCommonOptions = s.searchCommonOptions.copy(resultSize = 42),
+            lorebooks = s.lorebooks + Lorebook())
+        assertNull(failure(drift))
+        assertNull(drift.requestFailure(chat.copy(customSystemPrompt = "ignored")))
+        assertTrue(failure(drift, "dispatch_sub_agent") != null)
+        assertTrue(failure(drift, "unknown") != null)
+        assertTrue(failure(s.copy(developerMode = !s.developerMode)) != null)
+        assertTrue(failure(s.copy(mcpServers = emptyList())) != null)
+        assertTrue(failure(s.copy(assistants = listOf(assistant.copy(planMode = true)))) != null)
+        val external = s.confirmedModel(chat, checkNotNull(s.proposeModel(chat, modelB.id)))
+        assertTrue(drift.requestFailure(external) != null)
+        assertTrue(drift.proposeModel(external, null)!!.description.contains("搜索"))
+    }
 }

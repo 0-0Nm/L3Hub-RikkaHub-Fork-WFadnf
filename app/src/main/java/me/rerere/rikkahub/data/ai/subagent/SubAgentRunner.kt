@@ -11,6 +11,7 @@ import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.bindConfig
+import me.rerere.rikkahub.data.model.seedRequest
 import me.rerere.rikkahub.data.model.narrowDispatchTools
 import me.rerere.rikkahub.data.repository.ConversationRepository
 import me.rerere.rikkahub.service.ChatService
@@ -153,7 +154,7 @@ class SubAgentRunner(
             subAgentTask = task,
             subAgentState = SUB_AGENT_STATE_RUNNING,
         )
-        val child = if (limit == null) initial else initial.bindConfig(settings).let { bound ->
+        val child = settings.seedRequest(initial.bindConfig(settings)).let { bound ->
             bound.copy(config = checkNotNull(bound.config).copy(dispatchToolLimit = limit))
         }
         // Depth lookup suspends. Recheck both the owner and the live grant before insertion.

@@ -164,6 +164,7 @@ import me.rerere.rikkahub.data.files.FilesManager
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.Avatar
 import me.rerere.rikkahub.data.model.Conversation
+import me.rerere.rikkahub.data.model.requestFailure
 import me.rerere.rikkahub.data.model.Folder
 import me.rerere.rikkahub.data.model.GuidanceMode
 import me.rerere.rikkahub.data.model.TodoItem
@@ -1056,9 +1057,15 @@ private fun ChatPageContent(
 
     // 上下文已经爆了且开了自动压缩：点发送先确认，确认后由 ChatService 先压缩再发送
     var showCompressAndSendDialog by remember { mutableStateOf(false) }
+    // Avoid serializing enabled books on every streaming text frame.
+    val configurationWarning = remember(setting, conversation.id, conversation.assistantId, conversation.config,
+        conversation.customSystemPrompt, conversation.modeInjectionIds, conversation.lorebookIds, loadingJob,
+        if (loadingJob == null) conversation.messageNodes else null) {
+        setting.requestFailure(conversation)
+    }
     val submitInput: () -> Unit = {
-        if (inputState.isEditing() && vm.pendingModel != null) {
-            toaster.show("编辑消息时不能同时切换模型。请先退出编辑或选回原模型。", type = ToastType.Error)
+        if (inputState.isEditing() && (vm.pendingModel != null || configurationWarning != null)) {
+            toaster.show("请先核对本分支配置，再提交编辑。", type = ToastType.Error)
         } else if (inputState.isEditing()) {
             vm.handleMessageEdit(
                 parts = inputState.getContents(),
@@ -1081,13 +1088,16 @@ private fun ChatPageContent(
     }
 
     vm.modelDialog?.let { (review, draft) ->
-        val resume = draft == null
+        val resume = review.paused != null
+        val saveOnly = !resume && draft == null
         androidx.compose.material3.AlertDialog(
             onDismissRequest = vm::dismissSwitch,
-            title = { Text(if (resume) "已暂停，继续生成？" else "切换本会话模型？") },
+            title = { Text(if (resume) "已暂停，继续生成？" else "确认本分支配置？") },
             text = {
-                Text(review.choice.description + "\n\n仅本会话。将向目标提供商发送对话上下文。" +
-                    if (resume) "保留已输出内容，另发一次纯文本续接请求，不运行本地工具。" else "取消会保留草稿和附件。",
+                Text(review.choice.description + "\n\n不授予工具权限，不替代审批。" +
+                    (if (saveOnly) "仅更新本会话，不发送消息，不恢复队列。" else "将向目标提供商发送对话上下文。") +
+                    (if (resume) "保留原文，另发一次续接请求，不运行本地工具。技能变化或目标启用内置搜索时不能续接。"
+                    else "取消保留草稿和附件，不撤销此前已保存的设置。"),
                     modifier = Modifier.verticalScroll(rememberScrollState()))
             },
             confirmButton = {
@@ -1104,7 +1114,7 @@ private fun ChatPageContent(
                         if (accepted && draft != null) clearAcceptedComposerSnapshot(draft)
                         if (!accepted) toaster.show("会话、配置、输入或权限已变化，或队列、上下文、存储受限。未受理，请核对后重试。", type = ToastType.Error)
                     }
-                }) { Text(if (resume) "按新配置继续" else "切换并发送") }
+                }) { Text(if (resume) "按新配置继续" else if (saveOnly) "仅确认配置" else "确认并发送") }
             },
             dismissButton = {
                 androidx.compose.material3.TextButton(onClick = vm::dismissSwitch) { Text(if (resume) "停止" else "取消") }
@@ -1945,6 +1955,11 @@ private fun ChatPageContent(
                                     relayReviewLabel(previousLink, inputState.editingMessage == null, inputState.textContent.text)?.let { label ->
                                         Text(label, modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
                                             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+                                    }
+                                }
+                                if (configurationWarning != null && !conversation.isAwaitingToolApproval) {
+                                    TextButton(onClick = vm::reviewConfiguration) {
+                                        Text(if (loadingJob == null) "核对本分支配置" else "暂停并核对配置")
                                     }
                                 }
                                 suggestionUndo?.let { ticket ->
